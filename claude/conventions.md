@@ -129,7 +129,7 @@ Planned work across the suite is an issue in the `workspace` repository, with th
 
 - In the browser, open an issue from a form. The form asks for the repositories and areas, and
   `.github/workflows/issue-labels.yml` turns the answers into labels.
-- With gh, pass the labels: `gh issue create -R phosphor-works/workspace --label "repo: NAME" --label enhancement`.
+- With gh, pass the labels: `gh issue create -R phosphorworks/workspace --label "repo: NAME" --label enhancement`.
   The command guard blocks a workspace issue with no `repo:` label or no type label.
 - An issue that still has no `repo:` label or no type label gets `needs-triage`, until someone adds them.
 

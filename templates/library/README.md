@@ -27,7 +27,7 @@ one commit by its archive URL and SHA-256:
 
 ```cmake
 CPMAddPackage(NAME @REPO@
-              URL "https://github.com/phosphor-works/@REPO@/archive/<commit>.tar.gz"
+              URL "https://github.com/phosphorworks/@REPO@/archive/<commit>.tar.gz"
               URL_HASH SHA256=<sha256>)
 ```
 

@@ -14,7 +14,7 @@ Clone this repository and import the other repositories:
 
 ```sh
 mkdir phosphor-works && cd phosphor-works
-git clone git@github.com:phosphor-works/workspace.git
+git clone git@github.com:phosphorworks/workspace.git
 cd workspace
 vcs import --skip-existing --input workspace.repos ..
 ```

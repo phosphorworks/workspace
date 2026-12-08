@@ -5,7 +5,7 @@
 # qmlformat, the Conventional Commits check) come from the workspace repository.
 # `lefthook install` sets them up, and workspace/tools/setup runs it.
 remotes:
-  - git_url: https://github.com/phosphor-works/workspace
+  - git_url: https://github.com/phosphorworks/workspace
     ref: v9
     configs:
       - lefthook/common.yml

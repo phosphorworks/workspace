@@ -6,7 +6,7 @@
     "phosphor-works": {
       "source": {
         "source": "github",
-        "repo": "phosphor-works/workspace"
+        "repo": "phosphorworks/workspace"
       }
     }
   }

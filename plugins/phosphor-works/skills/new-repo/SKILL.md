@@ -67,7 +67,7 @@ Creating a repository publishes it. Ask the user: public or private, and confirm
 
 ```sh
 gh repo create phosphor-works/<repo> --public --description "<sentence>" --source . --push
-gh api -X PATCH repos/phosphor-works/<repo> -F allow_merge_commit=false -F allow_squash_merge=false \
+gh api -X PATCH repos/phosphorworks/<repo> -F allow_merge_commit=false -F allow_squash_merge=false \
   -F allow_rebase_merge=true -F delete_branch_on_merge=true
 ```
 

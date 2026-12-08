@@ -35,7 +35,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/cpp-ci.yml
     with:
-      repository: phosphor-works/phosphor-components
+      repository: phosphorworks/phosphor-components
       pin-file: cmake/PhosphorComponentsDependencies.cmake
       ci-images: true
       fedora: true

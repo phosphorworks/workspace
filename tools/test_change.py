@@ -43,7 +43,7 @@ class FakeGitHub:
             title = cmd[cmd.index('--title') + 1] if '--title' in cmd else f'subject of {repo}'
             self.prs[repo] = {'number': len(self.prs) + 1, 'state': 'OPEN', 'title': title,
                               'body': f'body of {repo}'}
-            return mock.Mock(stdout=f'https://github.com/phosphor-works/{repo}/pull/{self.prs[repo]["number"]}\n')
+            return mock.Mock(stdout=f'https://github.com/phosphorworks/{repo}/pull/{self.prs[repo]["number"]}\n')
         if cmd[:3] == ['gh', 'pr', 'edit']:
             self.prs[repo]['body'] = cmd[cmd.index('--body') + 1]
             self.edited[repo] = self.prs[repo]['body']
@@ -69,7 +69,7 @@ class FakeGitHub:
                 mock.patch.object(ch, 'ahead', lambda repo, name, local: self.branches[repo]), \
                 mock.patch.object(ch, 'unpushed', lambda repo, name, local, remote: 0 if remote else 1), \
                 mock.patch.object(ch, 'pull_request', lambda repo, name: self.prs.get(repo)), \
-                mock.patch.object(ch, 'slug', lambda repo: f'phosphor-works/{repo}'), \
+                mock.patch.object(ch, 'slug', lambda repo: f'phosphorworks/{repo}'), \
                 mock.patch.object(ch, 'checkout', lambda repo, name: f'/w/{repo}'), \
                 mock.patch.object(ch, 'run', self.run), \
                 mock.patch.object(ch, 'git', self.git), \
@@ -141,7 +141,7 @@ class Push(unittest.TestCase):
             body = gh.prs[repo]['body']
             self.assertTrue(body.startswith(f'body of {repo}'))
             for other in REPOS:
-                self.assertIn(f'phosphor-works/{other}#{gh.prs[other]["number"]}', body)
+                self.assertIn(f'phosphorworks/{other}#{gh.prs[other]["number"]}', body)
 
 
 if __name__ == '__main__':

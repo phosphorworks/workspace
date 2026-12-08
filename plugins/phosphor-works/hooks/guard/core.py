@@ -367,7 +367,7 @@ ISSUE_TYPES = ('bug', 'enhancement', 'documentation', 'decision')
 
 MESSAGES = {
     'issue_labels': ('A workspace issue needs a `repo: NAME` label for each repository it changes and a type label '
-                     '(bug, enhancement, documentation or decision): gh issue create -R phosphor-works/workspace '
+                     '(bug, enhancement, documentation or decision): gh issue create -R phosphorworks/workspace '
                      '--label "repo: NAME" --label enhancement. Add an area label and the milestone where they fit. '
                      'See "Issues" in claude/conventions.md.'),
     'broad': 'Stage files by name (git add path...), not with -A, -u, ., *, :/ or commit -a.',

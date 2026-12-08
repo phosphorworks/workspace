@@ -9,8 +9,8 @@ phosphor-works repository has this page. Only the table of licenses is different
 
 ## Propose a change
 
-1. Look for an issue about the change in the [workspace issues](https://github.com/phosphor-works/workspace/issues).
-2. If there is no issue, open one from a [form](https://github.com/phosphor-works/workspace/issues/new/choose).
+1. Look for an issue about the change in the [workspace issues](https://github.com/phosphorworks/workspace/issues).
+2. If there is no issue, open one from a [form](https://github.com/phosphorworks/workspace/issues/new/choose).
 3. Before you start large work, wait for a maintainer to answer the issue.
 4. Fork each repository that the change touches.
 5. Make your commits on a branch of each fork.
@@ -102,19 +102,19 @@ lines of other people.
 
 ## Rules for a pull request
 
-The [phosphor-works conventions](https://github.com/phosphor-works/workspace/blob/main/claude/conventions.md) give
+The [phosphor-works conventions](https://github.com/phosphorworks/workspace/blob/main/claude/conventions.md) give
 all the rules. A pull request must meet these rules:
 
 | Rule | Conventions |
 | --- | --- |
-| Each commit is one complete change, with a [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) message and a `Signed-off-by:` line. | [Commits](https://github.com/phosphor-works/workspace/blob/main/claude/conventions.md#commits) |
-| The pull request merges by rebase, so each commit goes into `main` as it is. To update the branch, rebase it onto `main` of the phosphor-works repository. Do not merge `main` into the branch. | [How to work](https://github.com/phosphor-works/workspace/blob/main/claude/conventions.md#how-to-work) |
-| A change in two or more repositories is a change set, with the same branch name in each repository. The `tools/change` script of the workspace repository makes the branches and links the pull requests. The libraries merge first. | [The repositories](https://github.com/phosphor-works/workspace/blob/main/claude/conventions.md#the-repositories) |
-| A change to what a library does adds a line under `Unreleased` in the `CHANGELOG.md` of the library repository. | [The repositories](https://github.com/phosphor-works/workspace/blob/main/claude/conventions.md#the-repositories) |
-| The change builds with no warnings, and all tests pass. | [How to work](https://github.com/phosphor-works/workspace/blob/main/claude/conventions.md#how-to-work) |
-| Each new file starts with the SPDX lines of "Copyright lines". | [Licenses](https://github.com/phosphor-works/workspace/blob/main/claude/conventions.md#licenses) |
-| All text is in controlled English, after ASD-STE100. This includes comments, commit messages and the text of the pull request. | [Writing](https://github.com/phosphor-works/workspace/blob/main/claude/conventions.md#writing) |
-| The C++ and QML have the shared format. The shared Git hooks format the staged files and check the commit message. To set them up, run `lefthook install` one time in each checkout. | [C++ and QML](https://github.com/phosphor-works/workspace/blob/main/claude/conventions.md#c-and-qml) |
+| Each commit is one complete change, with a [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) message and a `Signed-off-by:` line. | [Commits](https://github.com/phosphorworks/workspace/blob/main/claude/conventions.md#commits) |
+| The pull request merges by rebase, so each commit goes into `main` as it is. To update the branch, rebase it onto `main` of the phosphor-works repository. Do not merge `main` into the branch. | [How to work](https://github.com/phosphorworks/workspace/blob/main/claude/conventions.md#how-to-work) |
+| A change in two or more repositories is a change set, with the same branch name in each repository. The `tools/change` script of the workspace repository makes the branches and links the pull requests. The libraries merge first. | [The repositories](https://github.com/phosphorworks/workspace/blob/main/claude/conventions.md#the-repositories) |
+| A change to what a library does adds a line under `Unreleased` in the `CHANGELOG.md` of the library repository. | [The repositories](https://github.com/phosphorworks/workspace/blob/main/claude/conventions.md#the-repositories) |
+| The change builds with no warnings, and all tests pass. | [How to work](https://github.com/phosphorworks/workspace/blob/main/claude/conventions.md#how-to-work) |
+| Each new file starts with the SPDX lines of "Copyright lines". | [Licenses](https://github.com/phosphorworks/workspace/blob/main/claude/conventions.md#licenses) |
+| All text is in controlled English, after ASD-STE100. This includes comments, commit messages and the text of the pull request. | [Writing](https://github.com/phosphorworks/workspace/blob/main/claude/conventions.md#writing) |
+| The C++ and QML have the shared format. The shared Git hooks format the staged files and check the commit message. To set them up, run `lefthook install` one time in each checkout. | [C++ and QML](https://github.com/phosphorworks/workspace/blob/main/claude/conventions.md#c-and-qml) |
 
 ## Questions
 

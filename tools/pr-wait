@@ -74,7 +74,7 @@ import subprocess
 import sys
 import time
 
-OWNER = 'phosphor-works'
+OWNER = 'phosphorworks'
 FAILED = {'FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'ERROR', 'STALE'}
 PASSED = {'SUCCESS', 'SKIPPED', 'NEUTRAL'}
 QUERY = '''

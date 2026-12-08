@@ -11,67 +11,67 @@ repositories:
   # Libraries
   phosphor-libs:
     type: git
-    url: git@github.com:phosphor-works/phosphor-libs.git
+    url: git@github.com:phosphorworks/phosphor-libs.git
     version: main
   phosphor-engine-libs:
     type: git
-    url: git@github.com:phosphor-works/phosphor-engine-libs.git
+    url: git@github.com:phosphorworks/phosphor-engine-libs.git
     version: main
   phosphor-shell-libs:
     type: git
-    url: git@github.com:phosphor-works/phosphor-shell-libs.git
+    url: git@github.com:phosphorworks/phosphor-shell-libs.git
     version: main
   phosphor-components:
     type: git
-    url: git@github.com:phosphor-works/phosphor-components.git
+    url: git@github.com:phosphorworks/phosphor-components.git
     version: main
   phosphor-shader-packs:
     type: git
-    url: git@github.com:phosphor-works/phosphor-shader-packs.git
+    url: git@github.com:phosphorworks/phosphor-shader-packs.git
     version: main
   # Apps
   PlasmaZones:
     type: git
-    url: git@github.com:phosphor-works/PlasmaZones.git
+    url: git@github.com:phosphorworks/PlasmaZones.git
     version: main
   Lambent:
     type: git
-    url: git@github.com:phosphor-works/Lambent.git
+    url: git@github.com:phosphorworks/Lambent.git
     version: main
   Afterglow:
     type: git
-    url: git@github.com:phosphor-works/Afterglow.git
+    url: git@github.com:phosphorworks/Afterglow.git
     version: main
   Facet:
     type: git
-    url: git@github.com:phosphor-works/Facet.git
+    url: git@github.com:phosphorworks/Facet.git
     version: main
   Phosphor:
     type: git
-    url: git@github.com:phosphor-works/Phosphor.git
+    url: git@github.com:phosphorworks/Phosphor.git
     version: main
   # In the manifest, not in the superbuild
   branding:
     type: git
-    url: git@github.com:phosphor-works/branding.git
+    url: git@github.com:phosphorworks/branding.git
     version: main
   packaging:
     type: git
-    url: git@github.com:phosphor-works/packaging.git
+    url: git@github.com:phosphorworks/packaging.git
     version: main
   design-language:
     type: git
-    url: git@github.com:phosphor-works/design-language.git
+    url: git@github.com:phosphorworks/design-language.git
     version: main
   phosphor-bots:
     type: git
-    url: git@github.com:phosphor-works/phosphor-bots.git
+    url: git@github.com:phosphorworks/phosphor-bots.git
     version: main
   website:
     type: git
-    url: git@github.com:phosphor-works/website.git
+    url: git@github.com:phosphorworks/website.git
     version: main
   afterglow-packages:
     type: git
-    url: git@github.com:phosphor-works/afterglow-packages.git
+    url: git@github.com:phosphorworks/afterglow-packages.git
     version: main

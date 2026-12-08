@@ -30,7 +30,7 @@ jobs:
     permissions:
       actions: write
       contents: read
-    uses: phosphor-works/workspace/.github/workflows/cpp-ci.yml@@REF@
+    uses: phosphorworks/workspace/.github/workflows/cpp-ci.yml@@REF@
     with:
       pin-file: cmake/@PROJECT@Dependencies.cmake
       nix: false
