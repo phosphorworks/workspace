@@ -10,7 +10,7 @@
 #       permissions:
 #         actions: write
 #         contents: read
-#       uses: phosphorworks/workspace/.github/workflows/cpp-ci.yml@v9
+#       uses: phosphorworks/workspace/.github/workflows/cpp-ci.yml@v10
 #       with:
 #         pin-file: cmake/LambentDependencies.cmake
 #         nix-verify: test -x result/bin/lambent
