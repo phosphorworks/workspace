@@ -36,11 +36,11 @@ def pr(state='OPEN', draft=False, mergeable='MERGEABLE'):
 
 class Parse(unittest.TestCase):
     def test_forms(self):
-        self.assertEqual(pw.parse('Lambent#26'), ('phosphor-works', 'Lambent', 26))
-        self.assertEqual(pw.parse('phosphor-libs:75'), ('phosphor-works', 'phosphor-libs', 75))
+        self.assertEqual(pw.parse('Lambent#26'), ('phosphorworks', 'Lambent', 26))
+        self.assertEqual(pw.parse('phosphor-libs:75'), ('phosphorworks', 'phosphor-libs', 75))
         self.assertEqual(pw.parse('someone/thing#3'), ('someone', 'thing', 3))
-        self.assertEqual(pw.parse('https://github.com/phosphor-works/workspace/pull/88'),
-                         ('phosphor-works', 'workspace', 88))
+        self.assertEqual(pw.parse('https://github.com/phosphorworks/workspace/pull/88'),
+                         ('phosphorworks', 'workspace', 88))
 
     def test_bad(self):
         with self.assertRaises(SystemExit):

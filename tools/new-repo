@@ -43,7 +43,7 @@ HERE = Path(__file__).resolve().parent.parent
 ROOT = HERE.parent
 TEMPLATES = HERE / 'templates'
 LICENSE_SOURCE = HERE / 'LICENSES'
-PHOSPHOR_LIBS = 'https://github.com/phosphor-works/phosphor-libs'
+PHOSPHOR_LIBS = 'https://github.com/phosphorworks/phosphor-libs'
 
 
 def words(name):
@@ -135,7 +135,7 @@ def register(name, kind):
     text = repos.read_text()
     if re.search(rf'^  {re.escape(name)}:$', text, re.M):
         sys.exit(f'{name} is in workspace.repos already.')
-    entry = (f'  {name}:\n    type: git\n    url: git@github.com:phosphor-works/{name}.git\n    version: main\n')
+    entry = (f'  {name}:\n    type: git\n    url: git@github.com:phosphorworks/{name}.git\n    version: main\n')
     marker = '  # Apps\n' if kind == 'library' else '  # In the manifest, not in the superbuild\n'
     repos.write_text(text.replace(marker, entry + marker, 1))
 

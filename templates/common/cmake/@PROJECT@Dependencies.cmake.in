@@ -43,11 +43,11 @@ include_guard(GLOBAL)
 # ─── Pins ────────────────────────────────────────────────────────────────────
 set(@PREFIX@_DEPS phosphor-libs)
 
-# The phosphor-libs commit (LGPL-2.1-or-later, phosphor-works/phosphor-libs)
+# The phosphor-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-libs)
 # @REPO@ builds against. A commit, not a release, so VERSION is
 # the commit hash.
 set(@PREFIX@_DEP_phosphor-libs_VERSION "@PIN_COMMIT@")
-set(@PREFIX@_DEP_phosphor-libs_URL "https://github.com/phosphor-works/phosphor-libs/archive/@PIN_COMMIT@.tar.gz")
+set(@PREFIX@_DEP_phosphor-libs_URL "https://github.com/phosphorworks/phosphor-libs/archive/@PIN_COMMIT@.tar.gz")
 set(@PREFIX@_DEP_phosphor-libs_FILE "phosphor-libs-@PIN_COMMIT@.tar.gz")
 set(@PREFIX@_DEP_phosphor-libs_SHA256 "@PIN_SHA256@")
 
@@ -182,7 +182,7 @@ macro(@prefix@_add_phosphor_libs)
             "Build phosphor-libs from this git branch, tag or commit instead of the pinned archive. Empty: the pin")
         if(PHOSPHOR_LIBS_GIT_REF)
             CPMAddPackage(NAME phosphor-libs
-                          GIT_REPOSITORY "https://github.com/phosphor-works/phosphor-libs.git"
+                          GIT_REPOSITORY "https://github.com/phosphorworks/phosphor-libs.git"
                           GIT_TAG "${PHOSPHOR_LIBS_GIT_REF}"
                           GIT_SHALLOW NO)
         else()

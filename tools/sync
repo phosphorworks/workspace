@@ -50,7 +50,7 @@ sync/repos.json says what goes where:
   to the shapes of "Documents" in claude/conventions.md, each with the shape
   of its own README.md ("app", "collection" or "other").
 - "ref": the tag of this repository that every repository uses the shared
-  CI workflows (`phosphor-works/workspace/.github/workflows/<name>.yml@<ref>`)
+  CI workflows (`phosphorworks/workspace/.github/workflows/<name>.yml@<ref>`)
   and the shared hooks (the `ref:` of the lefthook remote) at. tools/sync
   writes it into each workflow and lefthook.yml.
 
@@ -70,7 +70,7 @@ HERE = Path(__file__).resolve().parent.parent
 ROOT = HERE.parent
 MANIFEST = json.loads((HERE / 'sync/repos.json').read_text())
 
-REMOTE_URL = 'https://github.com/phosphor-works/workspace'
+REMOTE_URL = 'https://github.com/phosphorworks/workspace'
 REMOTE_CONFIG = 'lefthook/common.yml'
 REF = MANIFEST['ref']
 CLAUDE_HEADER = HERE / 'sync' / 'claude-header.md'
@@ -98,7 +98,7 @@ DOCUMENT_SHAPES = {
 # generated or published content.
 DOCUMENT_SKIP = re.compile(r'^(\.agents|\.claude|\.github|LICENSES|templates|plugins|src/content|node_modules)/'
                            r'|(^|/)(AGENTS|CLAUDE|CHANGELOG|CHANGES|CONTRIBUTING|SKILL)\.md$')
-WORKFLOW_USE = re.compile(r'(phosphor-works/workspace/\.github/workflows/[\w.-]+\.ya?ml)@([\w./-]+)')
+WORKFLOW_USE = re.compile(r'(phosphorworks/workspace/\.github/workflows/[\w.-]+\.ya?ml)@([\w./-]+)')
 REMOTE_REF = re.compile(r'(git_url: ' + re.escape(REMOTE_URL) + r'\n\s+ref: )(\S+)')
 # REUSE-IgnoreStart: SPDX lines of the files that this script writes or checks.
 LEFTHOOK_MINIMAL = f"""# SPDX-FileCopyrightText: 2026 Phosphor Works Team

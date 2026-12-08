@@ -10,7 +10,7 @@
 #       permissions:
 #         actions: write
 #         contents: read
-#       uses: phosphor-works/workspace/.github/workflows/cpp-ci.yml@v9
+#       uses: phosphorworks/workspace/.github/workflows/cpp-ci.yml@v9
 #       with:
 #         pin-file: cmake/LambentDependencies.cmake
 #         nix-verify: test -x result/bin/lambent
@@ -116,7 +116,7 @@ on:
         default: variant
       ci-images:
         description: >-
-          Run the Arch, Fedora and lint jobs in the suite's CI images (ghcr.io/phosphor-works/ci-arch and ci-fedora,
+          Run the Arch, Fedora and lint jobs in the suite's CI images (ghcr.io/phosphorworks/ci-arch and ci-fedora,
           built by the packaging repository), which hold every repository's packages. The job still installs the
           repository's own list.
         type: boolean
@@ -200,7 +200,7 @@ jobs:
     container:
       image: >-
         ${{ inputs.ci-images
-            && (matrix.distro == 'fedora' && format('ghcr.io/phosphor-works/ci-fedora:{0}', inputs.fedora-version) || 'ghcr.io/phosphor-works/ci-arch:latest')
+            && (matrix.distro == 'fedora' && format('ghcr.io/phosphorworks/ci-fedora:{0}', inputs.fedora-version) || 'ghcr.io/phosphorworks/ci-arch:latest')
             || (matrix.distro == 'fedora' && format('fedora:{0}', inputs.fedora-version) || 'archlinux:latest') }}
     env:
       PRESET: ${{ inputs.preset }}
@@ -422,7 +422,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container:
-      image: ${{ inputs.ci-images && 'ghcr.io/phosphor-works/ci-arch:latest' || 'archlinux:latest' }}
+      image: ${{ inputs.ci-images && 'ghcr.io/phosphorworks/ci-arch:latest' || 'archlinux:latest' }}
     steps:
       - name: Bootstrap git
         run: pacman -Syu --noconfirm --needed git

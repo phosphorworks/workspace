@@ -166,16 +166,16 @@ class SharedRules(Case):
         self.allowed("git commit -F - <<'EOF'\ngit add -A\nEOF")
 
     def test_workspace_issue_labels(self):
-        ws = 'gh issue create -R phosphor-works/workspace --title T --body B'
+        ws = 'gh issue create -R phosphorworks/workspace --title T --body B'
         self.blocked(ws, self.msg('issue_labels'))
         self.blocked(ws + ' --label enhancement', self.msg('issue_labels'))
         self.blocked(ws + ' --label "repo: Lambent"', self.msg('issue_labels'))
         self.allowed(ws + ' --label "repo: Lambent" --label enhancement')
         self.allowed(ws + ' -l "repo: Lambent,area: ci" -l bug')
         self.allowed(ws + ' --label="repo: PlasmaZones" --label=decision')
-        self.allowed('gh issue create -R phosphor-works/workspace --web')
-        self.allowed('gh issue create -R phosphor-works/PlasmaZones --title T --body B')
-        self.allowed('gh issue list -R phosphor-works/workspace')
+        self.allowed('gh issue create -R phosphorworks/workspace --web')
+        self.allowed('gh issue create -R phosphorworks/PlasmaZones --title T --body B')
+        self.allowed('gh issue list -R phosphorworks/workspace')
         with tempfile.TemporaryDirectory() as tmp:
             checkout = git_repo(os.path.join(tmp, 'workspace'))
             self.blocked('gh issue create --title T --body B', self.msg('issue_labels'), cwd=checkout)

@@ -3,7 +3,7 @@
 //
 // Checks that the Vulkan driver can import a dma-buf as an image with a DRM
 // format modifier. The Phosphor compositor imports client buffers in this way,
-// and its CI tests the import on lavapipe. Issue phosphor-works/workspace#66
+// and its CI tests the import on lavapipe. Issue https://git.phosphor-works.org/phosphor-works/workspace/issues/66
 // has the design.
 //
 // The probe does what a client and the compositor do:

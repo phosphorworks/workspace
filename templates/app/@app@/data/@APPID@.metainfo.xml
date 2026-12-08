@@ -13,9 +13,9 @@
   <description>
     <p>@DESCRIPTION@</p>
   </description>
-  <url type="homepage">https://github.com/phosphor-works/@REPO@</url>
-  <url type="bugtracker">https://github.com/phosphor-works/@REPO@/issues</url>
-  <url type="vcs-browser">https://github.com/phosphor-works/@REPO@</url>
+  <url type="homepage">https://github.com/phosphorworks/@REPO@</url>
+  <url type="bugtracker">https://github.com/phosphorworks/@REPO@/issues</url>
+  <url type="vcs-browser">https://github.com/phosphorworks/@REPO@</url>
   <launchable type="desktop-id">@APPID@.desktop</launchable>
   <provides>
     <binary>@app@</binary>

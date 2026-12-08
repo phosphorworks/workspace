@@ -3,6 +3,6 @@
 
 -- The entry module of @id@. These pages of Afterglow tell the manifest
 -- fields and the API:
--- https://github.com/phosphor-works/Afterglow/blob/main/docs/PACKAGES.md
--- https://github.com/phosphor-works/Afterglow/blob/main/docs/SCRIPTING.md
+-- https://github.com/phosphorworks/Afterglow/blob/main/docs/PACKAGES.md
+-- https://github.com/phosphorworks/Afterglow/blob/main/docs/SCRIPTING.md
 @body@
