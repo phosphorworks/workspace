@@ -134,5 +134,6 @@
       }
     }
   },
-  "ref": "v10"
+  "ref": "v10",
+  "forge": "https://github.com/phosphorworks"
 }

@@ -43,7 +43,9 @@ HERE = Path(__file__).resolve().parent.parent
 ROOT = HERE.parent
 TEMPLATES = HERE / 'templates'
 LICENSE_SOURCE = HERE / 'LICENSES'
-PHOSPHOR_LIBS = 'https://github.com/phosphorworks/phosphor-libs'
+# The address that serves the phosphor-works repositories, which tools/sync also writes into each pin file.
+FORGE = json.loads((HERE / 'sync/repos.json').read_text())['forge']
+PHOSPHOR_LIBS = f'{FORGE}/phosphor-libs'
 
 
 def words(name):
