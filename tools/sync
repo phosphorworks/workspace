@@ -49,6 +49,12 @@ sync/repos.json says what goes where:
 - "documents": the repositories whose READMEs and docs/ pages --check holds
   to the shapes of "Documents" in claude/conventions.md, each with the shape
   of its own README.md ("app", "collection" or "other").
+- "forge": the address that serves the phosphor-works repositories. Each pin
+  file (cmake/*Dependencies.cmake) names it once, as the default of
+  PHOSPHOR_FORGE, and every pin of a repository in workspace.repos names its
+  archive under ${PHOSPHOR_FORGE}. tools/sync writes the default, and --check
+  reports a pin file that names the address in any other place. When the
+  repositories move, change "forge" and run tools/sync.
 - "ref": the tag of this repository that every repository uses the shared
   CI workflows (`phosphorworks/workspace/.github/workflows/<name>.yml@<ref>`)
   and the shared hooks (the `ref:` of the lefthook remote) at. tools/sync
@@ -70,7 +76,8 @@ HERE = Path(__file__).resolve().parent.parent
 ROOT = HERE.parent
 MANIFEST = json.loads((HERE / 'sync/repos.json').read_text())
 
-REMOTE_URL = 'https://github.com/phosphorworks/workspace'
+FORGE = MANIFEST['forge']
+REMOTE_URL = f'{FORGE}/workspace'
 REMOTE_CONFIG = 'lefthook/common.yml'
 REF = MANIFEST['ref']
 CLAUDE_HEADER = HERE / 'sync' / 'claude-header.md'
@@ -100,6 +107,12 @@ DOCUMENT_SKIP = re.compile(r'^(\.agents|\.claude|\.github|LICENSES|templates|plu
                            r'|(^|/)(AGENTS|CLAUDE|CHANGELOG|CHANGES|CONTRIBUTING|SKILL)\.md$')
 WORKFLOW_USE = re.compile(r'(phosphorworks/workspace/\.github/workflows/[\w.-]+\.ya?ml)@([\w./-]+)')
 REMOTE_REF = re.compile(r'(git_url: ' + re.escape(REMOTE_URL) + r'\n\s+ref: )(\S+)')
+# The default of PHOSPHOR_FORGE in a pin file, and a pin's URL.
+FORGE_DEFAULT = re.compile(r'^(    set\(PHOSPHOR_FORGE ")([^"]*)("\))$', re.M)
+FORGE_USE = '${PHOSPHOR_FORGE}'
+PIN_URL = re.compile(r'^set\(\w+?_DEP_([\w.-]+)_URL "([^"]*)"\)', re.M)
+# The pin file that tools/new-repo writes into a new repository.
+PIN_TEMPLATE = 'templates/common/cmake/@PROJECT@Dependencies.cmake.in'
 # REUSE-IgnoreStart: SPDX lines of the files that this script writes or checks.
 LEFTHOOK_MINIMAL = f"""# SPDX-FileCopyrightText: 2026 Phosphor Works Team
 # SPDX-License-Identifier: CC0-1.0
@@ -211,6 +224,45 @@ def pin_refs(root):
         if pinned != text:
             out[str(path.relative_to(root))] = pinned
     return out
+
+
+def pin_files(root):
+    """The pin files of the checkout @p root: cmake/*Dependencies.cmake, and in workspace the template of one."""
+    files = sorted((root / 'cmake').glob('*Dependencies.cmake'))
+    if (root / PIN_TEMPLATE).is_file():
+        files.append(root / PIN_TEMPLATE)
+    return files
+
+
+def pin_forge(root):
+    """{relative path: content with the default of PHOSPHOR_FORGE set to FORGE} for the pin files that differ."""
+    out = {}
+    for path in pin_files(root):
+        text = path.read_text()
+        pinned = FORGE_DEFAULT.sub(lambda m: m.group(1) + FORGE + m.group(3), text)
+        if pinned != text:
+            out[str(path.relative_to(root))] = pinned
+    return out
+
+
+def forge_problems(root):
+    """Each pin file of @p root that names FORGE outside the default of PHOSPHOR_FORGE, that pins the archive of a
+    phosphor-works repository at another address, or that uses PHOSPHOR_FORGE with no default. A pin file that pins
+    no phosphor-works repository needs no default."""
+    problems = []
+    repos = set(all_repos())
+    for path in pin_files(root):
+        rel = path.relative_to(root)
+        text = path.read_text()
+        if FORGE_USE in text and not FORGE_DEFAULT.search(text):
+            problems.append(f'{rel}: uses {FORGE_USE} with no default: copy the block of {PIN_TEMPLATE}')
+        for number, line in enumerate(text.splitlines(), 1):
+            if FORGE in line and not FORGE_DEFAULT.fullmatch(line):
+                problems.append(f'{rel}:{number}: names {FORGE}: write {FORGE_USE} in its place')
+        for name, url in PIN_URL.findall(text):
+            if name in repos and not url.startswith(FORGE_USE + '/'):
+                problems.append(f'{rel}: the URL of the pin of {name} does not start with {FORGE_USE}/')
+    return problems
 
 
 def claude_block(repo):
@@ -535,6 +587,13 @@ def main():
         if readme_kind:
             for rel, doc_problems in document_problems(root, readme_kind).items():
                 problems += [f'{repo}/{rel}: {p}' for p in doc_problems]
+        problems += [f'{repo}/{p}' for p in forge_problems(root)]
+        for rel, content in pin_forge(root).items():
+            if args.check:
+                problems.append(f'{repo}/{rel}: the default of PHOSPHOR_FORGE is not {FORGE}')
+            else:
+                (root / rel).write_text(content)
+                written.append(f'{repo}/{rel}')
         for rel, content in pin_refs(root).items():
             if args.check:
                 problems.append(f'{repo}/{rel}: uses the shared workflows or hooks at a ref other than {REF}')

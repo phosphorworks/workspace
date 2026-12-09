@@ -27,7 +27,11 @@ of order.
   `path` says where each one is. Merge the
   libraries first. Then move the pins to the merged commit with `tools/change pin LIBRARY COMMIT`: it changes the
   VERSION, URL, FILE and SHA256 together in `cmake/<Project>Dependencies.cmake`, and the same archive in each Nix
-  or packaging recipe. `tools/change clean` removes the worktrees and branches of a merged set. `-DCPM_<library>_SOURCE=<dir>` builds an app against a local checkout before the pin moves.
+  or packaging recipe. `tools/change clean` removes the worktrees and branches of a merged set. A pin of a
+  phosphor-works repository names its archive under `${PHOSPHOR_FORGE}`, never under the address itself.
+  `tools/sync` writes the default address into each pin file from `"forge"` in `sync/repos.json`. When the
+  repositories move, change it there. `-DPHOSPHOR_FORGE=<url>` fetches from another address that serves the same
+  archives. `-DCPM_<library>_SOURCE=<dir>` builds an app against a local checkout before the pin moves.
   An app pins phosphor-libs at the commit that each library it builds pins, because the app's pin wins in the
   build. `workspace/tools/sync --check` reports two pins that differ.
 - Each library repository has its own version, in `project()` of its `CMakeLists.txt` and in a `vX.Y.Z` tag, after
