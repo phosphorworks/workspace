@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Tests the shared C++ CI (cpp-ci.yml) on a pull request that changes it. The
-# pull request's own cpp-ci.yml runs against phosphor-components at its main
-# branch. That repository is the smallest one that has every job: Arch with
+# pull request's own cpp-ci.yml runs against phosphor-components at the
+# branch of the same name when it has one (a change set), and at main otherwise. That repository is the smallest one that has every job: Arch with
 # GCC and with Clang, Fedora, lint, and Nix on x86_64 and aarch64 with
 # passthru.dependencies, so the steps around cache-nix-action run too.
 #
@@ -26,8 +26,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  branch:
+    name: Branch
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.pick.outputs.ref }}
+    steps:
+      - name: Pick the phosphor-components branch
+        id: pick
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          if git ls-remote --exit-code --heads https://github.com/phosphorworks/phosphor-components.git "$BRANCH" >/dev/null; then
+            echo "ref=$BRANCH" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
+
   ci:
     name: CI
+    needs: branch
     # cpp-ci.yml asks for it in its build and Nix jobs. A pull request saves
     # and deletes no cache.
     permissions:
@@ -36,6 +54,7 @@ jobs:
     uses: ./.github/workflows/cpp-ci.yml
     with:
       repository: phosphorworks/phosphor-components
+      ref: ${{ needs.branch.outputs.ref }}
       pin-file: cmake/PhosphorComponentsDependencies.cmake
       ci-images: true
       fedora: true
