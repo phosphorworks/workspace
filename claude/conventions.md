@@ -39,7 +39,14 @@ of order.
   API or the ABI increases the minor version, and any other release increases the patch version. Each library
   repository records its releases in `CHANGELOG.md`: a pull request that changes what the library does adds a line
   under `Unreleased`. To release, move `Unreleased` to the new version, set `project()` to it, and tag that commit
-  on `main`. The `packaging` repository packages each tag. The apps still pin a commit, normally a tagged one.
+  on `main`, or on the release branch for a patch release. The `packaging` repository packages each tag. The apps
+  still pin a commit, normally a tagged one.
+- Each repository with numbered releases has a release branch `vX.Y` for each minor release that ships, cut at its
+  tag `vX.Y.0`. A patch release `vX.Y.Z` comes from that branch, because `main` can already hold changes that break
+  the API. Merge a fix to `main` first. Then cherry-pick it to `vX.Y` in a pull request from a branch of its own,
+  because a merge deletes the head branch of its pull request. Tag the patch release on `vX.Y`. A release branch
+  takes changes through pull requests only, as `main` does. The CI of each repository runs on pushes to `main` and
+  to each branch that matches `v[0-9]+.[0-9]+`.
 - A library repository names no app: not in code, tests, CMake, documents or comments. What is specific to an app
   is a parameter or a registration that the app supplies. `tools/check-app-names.py`, which `workspace/tools/sync`
   writes, fails the CI of each library repository on an app name. The release history of `CHANGELOG.md` is the only
