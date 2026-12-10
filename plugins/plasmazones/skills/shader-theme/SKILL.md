@@ -34,7 +34,7 @@ parser.
   Local skill tests stay out of bundled inventories.
 - `--into repo`: explicitly requested bundled packs go under `packs/<family>/` and `curves/` of a
   phosphor-shader-packs worktree, licensed and checked like the packs there, as a pull request there,
-  followed by a pin bump in PlasmaZones and every recipe. Prototype in scratchpad first. Respect an existing destination supplied by the user.
+  followed by a pin bump in PlasmaZones and every Nix recipe. Prototype in scratchpad first. Respect an existing destination supplied by the user.
 - `--scope full` (default) builds every row of the coverage matrix. `minimal` builds only
   the rows marked core (seven pack rows plus the curves and profiles).
 - `--name` overrides the theme slug derived from the description.

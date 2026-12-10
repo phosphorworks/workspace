@@ -33,10 +33,10 @@ superbuild of that worktree builds the set. The other commands find each reposit
 branch where it is checked out. Edit the files in the directory that path prints.
 
 pin moves every repository of the set that pins DEP (a phosphor-works repository, by
-commit archive) to COMMIT: the commit, the archive's SHA-256 and its Nix SRI hash in
-every tracked file, and the pins of DEP itself that changed between the two commits,
-for a recipe that bundles DEP's archives. A repository with no pin file of its own
-(packaging) is matched by the archive URLs of its recipes.
+commit archive) in its cmake/*Dependencies.cmake to COMMIT: the commit, the archive's
+SHA-256 and its Nix SRI hash in every tracked file, and the pins of DEP itself that
+changed between the two commits, for a Nix recipe that bundles DEP's archives. The
+recipes of the packaging repository name no pin, so a pin move never changes them.
 
 A pull request on workspace builds the superbuild with every repository that has the
 same branch, so a change set that includes workspace builds there on its own. Use
@@ -376,19 +376,14 @@ def own_pins(dep, rev):
 
 
 def old_pin(where, dep):
-    """(commit, SHA-256 or None) that the checkout WHERE pins DEP at: its pin file, or else its archive URLs."""
+    """(commit, SHA-256 or None) that the pin file of the checkout WHERE pins DEP at, or (None, None)."""
     for pinfile in (where / 'cmake').glob('*Dependencies.cmake'):
         text = pinfile.read_text()
         version = re.search(PIN_VALUE.format(dep=re.escape(dep), kind='VERSION'), text)
         if version:
             sha = re.search(PIN_VALUE.format(dep=re.escape(dep), kind='SHA256'), text)
             return version.group(1), sha.group(1) if sha else None
-    found = run(['git', 'grep', '-h', '-o', '-E', rf'/{re.escape(dep)}/archive/[0-9a-f]{{40}}'], cwd=where,
-                check=False).stdout.split()
-    commits = sorted({f.rsplit('/', 1)[1] for f in found})
-    if len(commits) > 1:
-        sys.exit(f'{where}: names several archives of {dep} ({", ".join(c[:8] for c in commits)}): move them by hand')
-    return (commits[0], None) if commits else (None, None)
+    return None, None
 
 
 def cmd_pin(args):
