@@ -16,7 +16,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 ## RULE 0: DO NOT YIELD (BINDING, read this before anything else)
 
-Once the loop starts, **ending your turn before step 12 is a violation.** Not a judgement call, not a courtesy — a violation, in the same category as skipping a file.
+Once the loop starts, **ending your turn before step 12 is a violation.** Not a judgment call, not a courtesy — a violation, in the same category as skipping a file.
 
 The loop terminates in exactly one way: you reach step 11, its predicate says stop, and you emit the step 12 Final Report. Until that happens you keep working, in the same turn, without checking in.
 
@@ -28,7 +28,7 @@ The loop terminates in exactly one way: you reach step 11, its predicate says st
 | "Want me to run Pass 3?" | confirming before cost | the loop already answered this |
 | "Here's what I found so far — let me know how to proceed." | transparency | a status report nobody asked for |
 | "Pass 2 is done. Say the word and I'll continue." | politeness | waiting for permission you have |
-| "Given the yield was thin, I'd expect diminishing returns — your call." | good judgement | substituting your stopping rule for the skill's |
+| "Given the yield was thin, I'd expect diminishing returns — your call." | good judgment | substituting your stopping rule for the skill's |
 | Stopping because the turn is long / context is large / a lot happened | prudence | a cost-shortcut, and cost is not your call |
 
 **You already have permission for the whole loop.** Invoking the skill IS the authorization for every pass, every fix, every re-dispatch, up to the step 11 termination predicate. Asking again is not caution; it is failing to follow the instruction you were given.
@@ -119,7 +119,7 @@ Write `.claude/audit-state.json` at the root of the checkout you are auditing (`
 
 This exists because your memory of the loop decays as context fills, and the decay is silent. The file is the authority, not your recollection:
 
-- **"Am I done?" is a QUERY, not a judgement.** Any finding with `status: "open"` means the answer is no. In Phase A open findings are expected (they are the ledger Phase B fixes), so "done with Phase A" is step 11's predicate, not an empty ledger. Re-read the file at the start of every pass rather than recalling state.
+- **"Am I done?" is a QUERY, not a judgment.** Any finding with `status: "open"` means the answer is no. In Phase A open findings are expected (they are the ledger Phase B fixes), so "done with Phase A" is step 11's predicate, not an empty ledger. Re-read the file at the start of every pass rather than recalling state.
 - **It makes silent descoping impossible.** A finding you quietly stopped working on sits in the file as `open` and blocks the CLEAN verdict.
 - **It survives context loss.** If the conversation is summarized mid-loop, this file tells you exactly where you are.
 
@@ -403,7 +403,7 @@ If the original scope used 6 partitions, every pass ≥2 dispatches EXACTLY 6 ag
 - "Re-running on unchanged files won't catch anything new"
 - "I'll dispatch fewer agents to save tokens / time / context"
 
-Each of those is a cost-shortcut, not a value judgement. Token budgeting is the **user's** job (via `+500k`-style directives), not yours. Run the full work.
+Each of those is a cost-shortcut, not a value judgment. Token budgeting is the **user's** job (via `+500k`-style directives), not yours. Run the full work.
 
 **Anti-yield watch (Rule 0).** The list above is about downgrading a pass. This one is about ending the loop, which is the more common failure. If you catch yourself thinking any of these, you are about to violate Rule 0:
 - "I should check in before starting another pass"

@@ -72,7 +72,7 @@ build/bin/phosphor-pack-validate $P/animation/<a> $P/overlay/<b> $P/surface/<c>
 Exit 0 = all OK, 1 = errors, 2 = usage. It checks metadata parse, appliesTo tokens, param
 types/ids and slot budget, texture paths, buffer shaders, the strip and main() entry
 contracts, and compiles frag (+vert, + buffer passes) with the same scaffold and preamble
-the runtime uses. It does NOT check prose, licence, categories, blurRadius slot order, or
+the runtime uses. It does NOT check prose, license, categories, blurRadius slot order, or
 visual output.
 
 For every animation class, this CLI compiles the fragment and declared vertex for both
@@ -118,7 +118,7 @@ the suite reads clean without them: reconfigure with those flags before claiming
 Run the full suite before handing over: `ctest --test-dir build --output-on-failure`
 (use `dbus-run-session` if daemon tests complain about the bus).
 
-## 4. Prose and licence (`check-conventions.py` covers packs inside the repo; check a scratchpad pack by hand)
+## 4. Prose and license (`check-conventions.py` covers packs inside the repo; check a scratchpad pack by hand)
 
 ```bash
 grep -nE '"(name|description)".*(—|&mdash;| - |;)' $P/animations/<id>/metadata.json $P/overlays/<id>/metadata.json $S/<id>/metadata.json
@@ -129,7 +129,7 @@ head -2 $P/animations/<id>/effect.frag $S/<id>/effect.frag $P/overlays/<id>/effe
 Expected: no em-dash (typed or as the `&mdash;` escape), no clause-splicing semicolon and no
 spaced hyphen in any `name`/`description`; every eight-digit color is alpha-FIRST
 (`#AARRGGBB`), since every family parses colors with `QColor` and a CSS-style `#RRGGBBAA` is
-misread silently rather than rejected; every `.frag`/`.vert`/`.glsl` has the header. Licence
+misread silently rather than rejected; every `.frag`/`.vert`/`.glsl` has the header. License
 per CLAUDE.md "License": a new PlasmaZones-original animation or surface pack says
 `LGPL-2.1-or-later` and an overlay says `GPL-3.0-or-later`, while a port of GPL upstream code
 stays `GPL-3.0-or-later` with a second `SPDX-FileCopyrightText` line for the upstream author.

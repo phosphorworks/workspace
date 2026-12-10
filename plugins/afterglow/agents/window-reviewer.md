@@ -49,4 +49,4 @@ The orchestrator applies your fixes without re-deriving them. A confident causal
 - **Translucent windows were declared opaque.** The surface format had no alpha, so KWin skipped what was behind → the format always asks for alpha.
 - **Parallel loops over split leaves drifted apart.** The pane-title pass indexed the rendered-pane vector for every leaf while zoom hid some → loops paired by index must skip the same empty rectangles.
 - **Consumed keys leaked their release to the PTY, and prompts acted on the wrong pane.** Mode and chrome branches did not record the press; paste confirmation and search followed the current focus → check `m_consumedKeys` on every branch, and that deferred actions keep their origin `QPointer` rather than reading `m_focused` later.
-- **Shown tabs eased from stale sizes, and chrome overlays opened uninitialised.** → `switchTab` resets `rectKnown`, and QML overlays set up their state when first shown.
+- **Shown tabs eased from stale sizes, and chrome overlays opened uninitialized.** → `switchTab` resets `rectKnown`, and QML overlays set up their state when first shown.

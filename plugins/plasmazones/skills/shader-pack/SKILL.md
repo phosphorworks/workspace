@@ -1,6 +1,6 @@
 ---
 name: shader-pack
-description: "Write, change or preview ONE PlasmaZones shader pack (window animation, zone overlay, surface decoration or pointer), or change the uniform contract that packs read. Covers the pack layout and metadata per family, the SPDX licence choice, the shared helpers and their C++ mirrors, phosphor-pack-validate and the ctest gates, deterministic PNG previews with plasmazones-shader-render, the GPU cost check, and how a pack is found and installed. For several packs that belong together use plasmazones:shader-theme instead. Use when: shader pack, new effect, GLSL, effect.frag, metadata.json, animation pack, overlay pack, surface pack, decoration shader, pointer pack, cursor trail, click effect, preview a shader, render a PNG, pack-validate, shader-validate, uniform contract, pZone, pSurface, pPointer, pTransition."
+description: "Write, change or preview ONE PlasmaZones shader pack (window animation, zone overlay, surface decoration or pointer), or change the uniform contract that packs read. Covers the pack layout and metadata per family, the SPDX license choice, the shared helpers and their C++ mirrors, phosphor-pack-validate and the ctest gates, deterministic PNG previews with plasmazones-shader-render, the GPU cost check, and how a pack is found and installed. For several packs that belong together use plasmazones:shader-theme instead. Use when: shader pack, new effect, GLSL, effect.frag, metadata.json, animation pack, overlay pack, surface pack, decoration shader, pointer pack, cursor trail, click effect, preview a shader, render a PNG, pack-validate, shader-validate, uniform contract, pZone, pSurface, pPointer, pTransition."
 ---
 
 <!--
@@ -44,11 +44,11 @@ change set as the PlasmaZones branch (`workspace/tools/change start NAME phospho
 - User-facing prose (CLAUDE.md "User-Facing Text"): pack `name`/`description`, param `name`/`description`, preset
   names. The prose rule checks those keys but not `group`, so review that by hand.
 
-## Licence
+## License
 
 - `metadata.json` and curve JSON carry NO header: `REUSE.toml` of phosphor-shader-packs licenses them. Each
   `.frag`/`.vert`/`.glsl` opens with `// SPDX-FileCopyrightText: 2026 Phosphor Works Team` and an
-  `SPDX-License-Identifier` line. Keep an existing file's licence. A texture or other file without comments needs an
+  `SPDX-License-Identifier` line. Keep an existing file's license. A texture or other file without comments needs an
   entry in `REUSE.toml`.
 - New original shader: `LGPL-2.1-or-later` for animation, pointer and surface, `GPL-3.0-or-later` for overlay
   (phosphor-shader-packs' CLAUDE.md).

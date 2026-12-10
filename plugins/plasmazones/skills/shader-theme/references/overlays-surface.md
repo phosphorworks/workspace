@@ -15,7 +15,7 @@ Source of truth: `../phosphor-shader-packs/packs/overlay/shared/common.glsl`,
 |---|---|---|
 | dir | `packs/overlay/<id>/` of phosphor-shader-packs | `packs/surface/<id>/` of phosphor-shader-packs |
 | files | `metadata.json`, `effect.frag`, optional `passN.frag` | `metadata.json`, `effect.frag`, optional `passN.frag`, optional vertex shader, up to three `textures` |
-| licence header | `GPL-3.0-or-later` | mixed tree: LGPL for a new PlasmaZones-original pack, but the bundled backdrop packs (blur, glass, frosted-glass, rippled-glass, rain-glass, duotone, mosaic) are `GPL-3.0-or-later`; follow the closest sibling and CLAUDE.md "License" |
+| license header | `GPL-3.0-or-later` | mixed tree: LGPL for a new PlasmaZones-original pack, but the bundled backdrop packs (blur, glass, frosted-glass, rippled-glass, rain-glass, duotone, mosaic) are `GPL-3.0-or-later`; follow the closest sibling and CLAUDE.md "License" |
 | entry | `vec4 pZone(ZoneCtx z)` or `vec4 pImage(vec2 fragCoord)` | `vec4 pSurface(vec2 uv)` |
 | runtime | daemon only (Qt-RHI) | daemon AND KWin compositor, same source; the compositor compiles it with `PHOSPHOR_KWIN` defined and the shared modules carry both arms, so never add a branch on it yourself |
 | color default | `#RRGGBB` or `#AARRGGBB` (Qt form, alpha FIRST); all families parse with `QColor`, and a CSS-style `#RRGGBBAA` is silently misread, not rejected | same |
@@ -147,7 +147,7 @@ Contract flags (declare honestly, the hosts key behavior on them):
   not a `providesBorder` concern — the eight Blur declarers set no such flag. The Borders
   family declares default 0.7 over 0.1–2.0, the Blur family default 1.0 over 0.1–3.0. Unlike
   `roundBottomCorners` it has no chain-wide vote, so a mixed chain still feathers one
-  silhouette two ways. That is known and unfixed, not a licence to drift the ranges.
+  silhouette two ways. That is known and unfixed, not a license to drift the ranges.
 - `providesBorder`: declare params `borderWidth` and `cornerRadius` (ints, px). Settings seeds
   four ids from the plain border setting (`borderWidth`, `cornerRadius`, `activeColor`,
   `inactiveColor`), by exact id, skipping silently when one is absent. A multi-band pack may

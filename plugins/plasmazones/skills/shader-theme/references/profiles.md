@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2026 Phosphor Works Team
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
-# Profiles, sets, curves: the "apply the theme" artefacts
+# Profiles, sets, curves: the "apply the theme" artifacts
 
 Source of truth: `settings/src/stores/shadersetstore.cpp`, `settings/src/services/motionsetdomain.cpp`,
 `settings/src/pages/decorationpagecontroller_sets.cpp`, `settings/src/pages/animationspagecontroller_overrides.cpp`,
@@ -11,9 +11,9 @@ Source of truth: `settings/src/stores/shadersetstore.cpp`, `settings/src/service
 (`ConfigDefaults::decorationProfileTree()` is the canonical well-formed chain example).
 
 There is NO single theme/bundle object in PlasmaZones. A theme is applied through the
-independent artefacts below. Generate all of them.
+independent artifacts below. Generate all of them.
 
-| artefact | where | carries |
+| artifact | where | carries |
 |---|---|---|
 | Decoration set | `~/.local/share/phosphor-works/decorationsets/<slug>.json` | surface pack chains + params per surface path |
 | Motion set | `~/.local/share/phosphor-works/motionsets/<slug>.json` | duration/curve AND the animation pack per event path |
