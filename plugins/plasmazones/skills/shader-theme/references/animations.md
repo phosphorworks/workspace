@@ -47,7 +47,7 @@ also have non-empty `description`, `author`, `version`, `category` (test-enforce
 
 Parameter: `{ "id", "name", "type": float|int|bool|color, "default", "min", "max", "step", "description", "group" }`.
 `color` default is `"#RRGGBB"` or Qt-form `"#AARRGGBB"` (alpha FIRST) and reaches the shader as a
-`vec4`; every family parses colours with `QColor`, so a CSS-style `#RRGGBBAA` is silently misread
+`vec4`; every family parses colors with `QColor`, so a CSS-style `#RRGGBBAA` is silently misread
 rather than rejected. Budget: 32 scalar lanes (float/int/bool, 4 per `customParams` slot) and
 16 colors; the validator lints an overflow, the registry drops the surplus at load. Ids must
 match `[A-Za-z0-9_]+`.

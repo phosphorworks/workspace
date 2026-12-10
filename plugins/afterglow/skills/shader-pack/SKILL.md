@@ -40,7 +40,7 @@ stages) and an optional `README.md`.
   `parameters` and `presets`. `description` and parameter names are user-facing prose (docs/WRITING.md). Metadata
   files carry no SPDX header; `REUSE.toml` licenses them.
 - Each GLSL file starts with the SPDX header. New packs are `LGPL-2.1-or-later`. Keep the license of an existing file.
-- A stage defines `vec4 pTerminal(vec2 uv)` and returns premultiplied colour. Afterglow adds `main()`, the
+- A stage defines `vec4 pTerminal(vec2 uv)` and returns premultiplied color. Afterglow adds `main()`, the
   parameters as `p_<id>`, and `terminal_lib.glsl`. It looks for `pTerminal` in the stage's own file, before it
   expands the includes: an entry point in an include file gives "Link failed" with no other message.
 - A final pass that moves the content (a bend, a lens, a perspective) also defines `vec2 pPointerMap(vec2 uv)`,

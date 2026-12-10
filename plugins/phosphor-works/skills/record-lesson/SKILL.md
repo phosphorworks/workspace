@@ -18,7 +18,7 @@ commit them there.
 
 | Lesson | Where | Form |
 | --- | --- | --- |
-| Why code does something that looks wrong (an API rule, a protocol or driver quirk, a Qt or Wayland behaviour, a retry) | A comment at that code | One or two lines that say why, and name the API, spec, protocol or issue |
+| Why code does something that looks wrong (an API rule, a protocol or driver quirk, a Qt or Wayland behavior, a retry) | A comment at that code | One or two lines that say why, and name the API, spec, protocol or issue |
 | A trap that a future change or session could fall into again, in one repo or in every repo | A lesson file in `workspace/plugins/phosphor-works/lessons/` (format below). The lesson index finds it by meaning and adds it to the prompts it fits | A title that states the rule, then the trap, what it cost and the rule, in a few sentences |
 | A rule that every repo must always follow, whatever the task | `workspace/claude/conventions.md` | One line in the section it belongs to |
 | A step of a procedure that a session missed | The skill that covers it: the app plugin's (`<app>:build`, `<app>:verify-live`, ...) or the shared one (`phosphor-works:code-audit`) | An imperative line with the reason |

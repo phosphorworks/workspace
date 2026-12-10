@@ -20,7 +20,7 @@ PlasmaZones QML runs on Qt6, KF6 and Kirigami, Wayland-only. Apply these notes i
 - Zone identity: zone IDs (QUuid) in QML too, never indices.
 - A bare dialog `Loader` inside `ExpandableRowDelegate` eats a spacing slot; wrap in `Item { visible: false }`.
 - A component instantiating its own settings object shadows the context `ISettings`, so writes silently no-op — check where page state derives from combos.
-- Translucency in KWin-side items goes through `Item::setOpacity`, not QColor alpha (the prior scene-graph OutlinedBorderItem ignored QColor alpha; it is superseded by server-side decoration, but the rule stands); zone `activeOpacity` is the sole alpha source and colour alphas must be stripped in Rectangle paths.
+- Translucency in KWin-side items goes through `Item::setOpacity`, not QColor alpha (the prior scene-graph OutlinedBorderItem ignored QColor alpha; it is superseded by server-side decoration, but the rule stands); zone `activeOpacity` is the sole alpha source and color alphas must be stripped in Rectangle paths.
 
 ## Known past-bug shapes to check for (from prior audits)
 - **Fixed-geometry zones on relative-only paths.** Undo, redo, cancel and paste replayed relative rects through `ZoneManager::updateZoneGeometry`/`updateZoneGeometryDirect`, which take pixels for a fixed zone, and collapsed it to 50x50 at the origin (`FillZoneCommand`, `DividerResizeCommand`, multi-select cancel, the clipboard in `ZoneSerialization`). A new zone-geometry path carries the zone's geometry mode and fixed rect.

@@ -35,7 +35,7 @@ The loop terminates in exactly one way: you reach step 11, its predicate says st
 
 **The one exception:** a genuine blocker that makes forward progress impossible — a build that cannot be fixed from inside the audit, a credential prompt, a destructive action outside audit scope, or a step-5 finding explicitly marked NEEDS USER INPUT. "This is a lot of work," "I'm unsure whether to continue," and "the user might want to weigh in" are NOT blockers.
 
-**Standing vs one-time instructions.** The loop is a STANDING instruction: it stays in force until step 12 without renewal. A user message like "commit and push" is a ONE-TIME instruction about the current state; it does not become standing permission. Treating these backwards — re-asking for the standing one, generalising the one-time one — is a specific known failure of this skill. Do not.
+**Standing vs one-time instructions.** The loop is a STANDING instruction: it stays in force until step 12 without renewal. A user message like "commit and push" is a ONE-TIME instruction about the current state; it does not become standing permission. Treating these backwards — re-asking for the standing one, generalizing the one-time one — is a specific known failure of this skill. Do not.
 
 ## Usage
 
@@ -121,7 +121,7 @@ This exists because your memory of the loop decays as context fills, and the dec
 
 - **"Am I done?" is a QUERY, not a judgement.** Any finding with `status: "open"` means the answer is no. In Phase A open findings are expected (they are the ledger Phase B fixes), so "done with Phase A" is step 11's predicate, not an empty ledger. Re-read the file at the start of every pass rather than recalling state.
 - **It makes silent descoping impossible.** A finding you quietly stopped working on sits in the file as `open` and blocks the CLEAN verdict.
-- **It survives context loss.** If the conversation is summarised mid-loop, this file tells you exactly where you are.
+- **It survives context loss.** If the conversation is summarized mid-loop, this file tells you exactly where you are.
 
 At the start of every pass ≥ 2, re-read it and echo one line before doing anything else:
 
@@ -269,7 +269,7 @@ grep -rn 'bool contains'  ../phosphor-libs/libs/phosphor-registry/include/Phosph
 grep -nE '^\s+[A-Za-z_].* [a-z][A-Za-z]*\(' <header>  # what IS the API surface?
 ```
 
-Then check the SEMANTICS, not just the spelling: `hasOverride` vs `hasDirectOverride` differ in whether inherited entries are included, and picking the wrong one silently changes behaviour rather than failing to compile.
+Then check the SEMANTICS, not just the spelling: `hasOverride` vs `hasDirectOverride` differ in whether inherited entries are included, and picking the wrong one silently changes behavior rather than failing to compile.
 
 This exists because it is the single most common way this skill produces broken code. Real examples from one run: `Registry::contains` (does not exist), `ShaderProfileTree::hasDirectOverride` (does not exist — the real name is `hasOverride`), `lcRegistryLoader` (no such logging category in that TU). Each cost a full rebuild cycle to discover. The rebuild is 20 minutes; the grep is two seconds.
 
@@ -287,7 +287,7 @@ Before an edit whose correctness depends on what a callee *does*, three obligati
 2. **Trace one full real-world cycle**, not one invocation. If the operation is driven by a compositor, a timer, a retry budget, or a per-frame tick, follow it through the *repeat*: second call, retry N, next tick, next drag. Fixes that are correct exactly once are a recurring shape here.
 3. **Ask what the next actor does with the state you just set.** A flag you set on this tick is read by something on the next one. Find that reader before you change the writer.
 
-**Your tests are not independent evidence when you wrote them from the same model as the fix.** If the fix assumes one invocation, a single-invocation test confirms the assumption, not the behaviour. When a fix depends on a repeat, the test must drive the repeat; when it depends on an edge (unminimize, mode flip, screen crossing), the test must cross that edge. A green suite built on the fix's own premises tells you nothing about the premise.
+**Your tests are not independent evidence when you wrote them from the same model as the fix.** If the fix assumes one invocation, a single-invocation test confirms the assumption, not the behavior. When a fix depends on a repeat, the test must drive the repeat; when it depends on an edge (unminimize, mode flip, screen crossing), the test must cross that edge. A green suite built on the fix's own premises tells you nothing about the premise.
 
 Real examples from one run, each shipped green and each caught only by a confirmation pass:
 
@@ -303,7 +303,7 @@ List each fix: `file:line` — what changed.
 
 Build and run the tests the way `phosphor-works:build` says, plus the extras of the app plugin's build skill when it has one (`<app>:build`, e.g. `plasmazones:build`): a build dir configured with `BUILD_TESTING=ON`, the warning grep rather than the exit code, and `ctest` with `--no-tests=error` so an unconfigured suite cannot pass by running nothing. Run the repo's conventions check over the changed files when it has one (PlasmaZones: `python3 tools/check-conventions.py`). If any of these fails, treat each error as CRITICAL, fix, rebuild. Do not proceed until all of them are green.
 
-A green suite is not evidence that a behaviour fix works. When a fix changes what the user sees or how the app behaves against a compositor, verify it live the way the app plugin's `<app>:verify-live` skill says: check the invariant the finding was about before and after, and drive the repeat (second call, retry, next tick) when the finding was about one.
+A green suite is not evidence that a behavior fix works. When a fix changes what the user sees or how the app behaves against a compositor, verify it live the way the app plugin's `<app>:verify-live` skill says: check the invariant the finding was about before and after, and drive the repeat (second call, retry, next tick) when the finding was about one.
 
 ### 7. Diff Review Before Commit
 
@@ -360,7 +360,7 @@ The audit runs in two phases with a hard boundary:
 ### Phase B — REMEDIATE (fix once, verify once)
 
 5. Fix the ledger in severity order, applying VERIFY BEFORE WRITE and compile-gating in small batches.
-6. Build green, full test suite green, and the live check of step 6 for every behaviour fix.
+6. Build green, full test suite green, and the live check of step 6 for every behavior fix.
 7. A confirmation pass over the files you actually changed — not the whole inventory — to catch damage the remediation itself introduced. Fix what it finds, rebuild, retest.
 8. **Confirmation repeats until a round is clean.** If a confirmation round found anything at HIGH or above, the fixes for it are themselves unverified remediation and get their own round, scoped to that delta. Stop when a round returns nothing above LOW, or at 3 rounds. This is not the Phase A pass cap and does not consume it.
 9. Commit, verifying the message against the diff, and push.
@@ -391,7 +391,7 @@ A "pass" is **every partition reviewer agent from step 2.5 re-dispatched in para
 - A grep-only verification without agent dispatch
 - Inlining the analysis yourself instead of using agents
 
-If the original scope used 6 partitions, every pass ≥2 dispatches EXACTLY 6 agents. Skipping any partition because "it was clean last time," "Pass N−1 didn't touch those files," or "I'm pretty sure nothing changed there" is **forbidden**. The skill is stateless between passes by design — a clean partition can be broken by a fix in another partition that changes a shared header, modifies an interface contract, or shifts call-site behaviour. You cannot rule that out without re-reading.
+If the original scope used 6 partitions, every pass ≥2 dispatches EXACTLY 6 agents. Skipping any partition because "it was clean last time," "Pass N−1 didn't touch those files," or "I'm pretty sure nothing changed there" is **forbidden**. The skill is stateless between passes by design — a clean partition can be broken by a fix in another partition that changes a shared header, modifies an interface contract, or shifts call-site behavior. You cannot rule that out without re-reading.
 
 **If you dispatch fewer than the established partition count from step 2.5, the pass is INVALID.** The result does not count toward the 8-pass cap, cannot contribute to a CLEAN verdict, and the loop MUST re-dispatch the missing partitions before proceeding. State the violation explicitly ("Pass N was partial: dispatched A of P partitions — re-dispatching the missing P−A now") and continue the work.
 

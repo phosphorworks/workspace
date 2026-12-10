@@ -9,4 +9,4 @@ added: 2026-11-24
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
 In `qt_add_qml_module`, listing `org.kde.kirigami` under `IMPORTS` made Kirigami's `Theme` shadow the
-`Phosphor.Theme` `Theme` singleton, and every colour token read undefined. Put it under `DEPENDENCIES` instead.
+`Phosphor.Theme` `Theme` singleton, and every color token read undefined. Put it under `DEPENDENCIES` instead.

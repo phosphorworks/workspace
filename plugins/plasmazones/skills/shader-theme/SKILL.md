@@ -69,7 +69,7 @@ Read a particular effect's visual implementation when the user explicitly reques
 Map each requested pack to its family, event class, id and destination. Check existing ids
 for collisions and follow each family's schema naming requirements. Record the required
 uniforms, entry points, optional capabilities and event assignments. Keep technical feasibility
-separate from the visual choices below; do not compare against the bundled catalogue.
+separate from the visual choices below; do not compare against the bundled catalog.
 
 #### Coverage matrix
 
@@ -127,7 +127,7 @@ For each requested pack:
    next pack. Never batch validation to the end.
 
 Technical checks per pack:
-- Verify both legs and the endpoint behaviour required by the event class.
+- Verify both legs and the endpoint behavior required by the event class.
 - Follow the family's alpha and compositing contract.
 - Overlay lengths go through `zoneSdf`/`zoneBorderWidth`/`zoneLen`; surface lengths use
   `* uSurfaceScale`; never mix logical and device pixels.
@@ -210,7 +210,7 @@ Do not commit. The user commits.
 - Writing a shader from memory of the uniform contract. Read the shared header first.
 - A pack that fails its event contract on the reverse leg.
 - An em-dash or clause-splicing semicolon in any description. Two sentences instead.
-- A colour param written CSS-style as `#RRGGBBAA`. Every family parses colour strings with
+- A color param written CSS-style as `#RRGGBBAA`. Every family parses color strings with
   `QColor`, which reads eight hex digits as `#AARRGGBB` (alpha FIRST); `#RRGGBB` (opaque) and
   `#AARRGGBB` are both fine in every family, but an alpha-last value is silently misread,
   not rejected. See `references/overlays-surface.md`.

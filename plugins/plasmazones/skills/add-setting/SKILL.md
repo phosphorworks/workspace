@@ -20,7 +20,7 @@ pin bump in PlasmaZones. A setting only PlasmaZones means anything by (KWin's,
 or plasmazonesd's own) is not one of these: it goes in PlasmaZones'
 `libs/plasmazones-core/src/common/hostsettings.cpp`, through the host settings extension.
 
-CLAUDE.md summarises this; the worked example lives here. The pattern is
+CLAUDE.md summarizes this; the worked example lives here. The pattern is
 store-backed: the getter reads through `m_store` on every call, there is **no
 member variable**, and there is **no load/save/reset arm** to write. Defaults
 and clamping come from the schema.
@@ -179,7 +179,7 @@ the whole JSON root and stamping the new `_version`.
 
 A write whose value equals the default **deletes the key** rather than storing
 it. A test that asserts "the key is present after setting it to the default
-value" is asserting the opposite of the intended behaviour.
+value" is asserting the opposite of the intended behavior.
 
 ## Then
 

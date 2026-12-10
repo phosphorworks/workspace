@@ -249,7 +249,7 @@ def search(db, query, repo=None, k=5, max_distance=None):
     scored.sort(key=lambda s: -s[0])
     if max_distance is not None:
         # For the hook, keep only lessons about as close as the best one, so a
-        # strong match does not bring weaker neighbours with it.
+        # strong match does not bring weaker neighbors with it.
         best = min((s[1] for s in scored if s[1] is not None), default=None)
         if best is not None:
             scored = [s for s in scored if s[1] <= best + HOOK_SPREAD]

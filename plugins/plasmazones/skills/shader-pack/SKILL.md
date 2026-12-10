@@ -29,11 +29,11 @@ change set as the PlasmaZones branch (`workspace/tools/change start NAME phospho
 - `metadata.json`, `effect.frag`, optional vertex stage, buffer passes and textures. `id` equals the directory name.
   Required: `id`, `name`, `fragmentShader`, plus `parameters` (may be `[]`) outside overlays. No `preview.png`.
 - No `#version`, in/out declarations or `main()`: the registry prepends the family lib and generates `main()`. Return
-  PREMULTIPLIED colour. Read parameters as `p_<id>`.
+  PREMULTIPLIED color. Read parameters as `p_<id>`.
 - Param keys differ and the overlay, surface and pointer param schemas are `additionalProperties: false`, so a param
   copied across families invalidates the pack (skipped at load). Overlay params take `unit`/`slot`/`use_zone_color`/
   `wrap`/`image` and NO `description`; surface and pointer params take `description`/`group`/`step`.
-- Colours are `#RRGGBB` or `#AARRGGBB` (alpha FIRST, `QColor`). A CSS `#RRGGBBAA` is misread without an error.
+- Colors are `#RRGGBB` or `#AARRGGBB` (alpha FIRST, `QColor`). A CSS `#RRGGBBAA` is misread without an error.
 - Pointer: `layer` (`below` default; `above` hides the cursor and the host draws the sprite after the chain), `reach`
   or `reachParam` (logical px, the damage rect, so paint beyond it is clipped), `trailSeconds` (repaint time after the
   last event), `trailWindowSeconds`/`trailWindowParam`, `samplesTrail` (`false` when click-only), `needsCursor`. Canvas
