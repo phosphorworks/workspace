@@ -84,10 +84,10 @@ of order.
   in behavior works: verify it live where the repository's verify skill says so.
 - Review a code change before you open its pull request. Run the reviewer agents that own the changed files, in
   parallel: the app plugin's `<app>:*-reviewer` agents first, else the shared `phosphor-works:*-reviewer` for that
-  domain. Give each one the diff and the goal, not your conclusions. Fix each real finding, with a test when it is a
-  bug, and run the reviewers again on what changed until they find nothing real. Then run
-  `phosphor-works:code-audit` on the branch. The pull request body lists each finding and what you did about it.
-  A brief that gives code work to an agent includes this step.
+  domain. Give each one the diff and the goal, not your conclusions, and have it review the diff only. Fix each real
+  finding, with a test when it is a bug, and run the reviewers again on what changed until they find nothing real.
+  The pull request body lists each finding and what you did about it. A brief that gives code work to an agent
+  includes this step. `phosphor-works:code-audit` reads whole files and runs only when someone asks for it.
 - The shared git hooks run clang-format and qmlformat on the staged files and check the commit message.
   `lefthook install` sets them up in a checkout, and `workspace/tools/setup` runs it in every repository.
 - `.clang-format`, `.editorconfig`, `CMakePresets.json`, `CONTRIBUTING.md` and the shared git hooks come from
