@@ -127,8 +127,8 @@ grep -L 'SPDX-License-Identifier' $P/animations/<id>/* $P/overlays/<id>/* $S/<id
 head -2 $P/animations/<id>/effect.frag $S/<id>/effect.frag $P/overlays/<id>/effect.frag
 ```
 Expected: no em-dash (typed or as the `&mdash;` escape), no clause-splicing semicolon and no
-spaced hyphen in any `name`/`description`; every eight-digit colour is alpha-FIRST
-(`#AARRGGBB`), since every family parses colours with `QColor` and a CSS-style `#RRGGBBAA` is
+spaced hyphen in any `name`/`description`; every eight-digit color is alpha-FIRST
+(`#AARRGGBB`), since every family parses colors with `QColor` and a CSS-style `#RRGGBBAA` is
 misread silently rather than rejected; every `.frag`/`.vert`/`.glsl` has the header. Licence
 per CLAUDE.md "License": a new PlasmaZones-original animation or surface pack says
 `LGPL-2.1-or-later` and an overlay says `GPL-3.0-or-later`, while a port of GPL upstream code
@@ -201,7 +201,7 @@ Settings → Appearance → Overlays → Library to see the live previews. A fla
 swallowed the log; re-run the validator.
 
 Check each pack at its declared defaults for parameter wiring, rendering, alpha, scaling,
-event endpoints and reverse-leg behaviour. If the session is unavailable, report which
+event endpoints and reverse-leg behavior. If the session is unavailable, report which
 runtime checks could not be performed.
 
 ## 7. Technical review pass

@@ -28,7 +28,7 @@ PlasmaZones places windows from a daemon (`plasmazonesd`) and draws overlays, an
   - The daemon's placement path: the three engines (`phosphor-snap-engine`, `phosphor-tile-engine` with Luau through `phosphor-tiles`/`phosphor-scripting`, `phosphor-scroll-engine`), window tracking, and relayouts triggered by every open, close, move and screen change.
   - D-Bus between effect and daemon. A synchronous call on the compositor thread stalls frames for the round trip.
   - Layer-shell overlays and the settings and editor QML.
-- **Workloads.** The nested-KWin session (`plasmazones:verify-live`: `tools/nested-kwin/run-nested.sh`, then `daemon.sh`). Existing micro-benchmarks: `bench_dbus_adaptors` (`ctest -R bench_dbus_adaptors`, labelled `bench`) and `../phosphor-libs/libs/phosphor-rules/tests/test_ruleevaluator_benchmark.cpp`.
+- **Workloads.** The nested-KWin session (`plasmazones:verify-live`: `tools/nested-kwin/run-nested.sh`, then `daemon.sh`). Existing micro-benchmarks: `bench_dbus_adaptors` (`ctest -R bench_dbus_adaptors`, labeled `bench`) and `../phosphor-libs/libs/phosphor-rules/tests/test_ruleevaluator_benchmark.cpp`.
 - **Build.** `cmake --preset relwithdebinfo`, into `build-relwithdebinfo/`. Load `plasmazones:build` and `plasmazones:verify-live` when the task touches them.
 - **Tracy.** PlasmaZones has no Tracy zones in the tree.
 - **Hand-offs.** GLSL cost inside a pack goes to the PlasmaZones shader reviewer.

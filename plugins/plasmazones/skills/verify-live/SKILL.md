@@ -156,6 +156,6 @@ finding.
 ## Host session, not nested
 
 Only the host session can show real multi-monitor hardware, fractional scale on
-real outputs, and real application behaviour. The cost is that effect changes
+real outputs, and real application behavior. The cost is that effect changes
 need a full logout to load. For effect work, iterate in the nested session and
 confirm once on the host.

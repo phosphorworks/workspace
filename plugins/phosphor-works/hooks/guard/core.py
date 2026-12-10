@@ -19,7 +19,7 @@ systemd-run...) are skipped, and the variables that they set are kept for the ru
 A nested shell inherits the variables and wrappers of the command that starts it.
 
 The core holds no application names: the messages and the paths that differ come from the CONFIG of the
-repository module (repos/<name>.py), which may also have a check() for rules that are too behavioural for config.
+repository module (repos/<name>.py), which may also have a check() for rules that are too behavioral for config.
 """
 
 import os

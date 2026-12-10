@@ -15,7 +15,7 @@ Each round asks GitHub once for each PR that is still open (GraphQL, the head co
 checks), then sleeps --interval seconds. The result of a PR is final as soon as one of these
 is true, and the tool does not wait for the other checks of that PR:
 
-  failed       a check failed, was cancelled, timed out, or needs action. The tool prints
+  failed       a check failed, was canceled, timed out, or needs action. The tool prints
                each failing check, its link and the end of its failed log.
   conflict     the PR cannot merge into its base (it conflicts).
   closed       the PR was closed without a merge.

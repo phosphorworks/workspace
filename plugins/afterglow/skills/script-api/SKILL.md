@@ -32,7 +32,7 @@ Ergonomics matter: a script author should read the helper's name and arguments a
    - `c.applyOwned` for an effect that a script owns over time (a key mode, a deferred result). Release it in
      `clearScriptOwner`, and end it through the `failed` callback, so that a script error cannot trap the user.
    - An effect with no route fails at run time with "unknown effect".
-6. **The behaviour.** Implement it on `Control` and `TerminalWindow` (`TerminalWindowScript.cpp`).
+6. **The behavior.** Implement it on `Control` and `TerminalWindow` (`TerminalWindowScript.cpp`).
 7. **Await.** An effect with a result works with `afterglow.await` automatically: the result must answer the
    request ID. Check one call with `afterglow.await` and one inside `afterglow.await_all`.
 

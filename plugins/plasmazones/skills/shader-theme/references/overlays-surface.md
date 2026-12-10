@@ -18,7 +18,7 @@ Source of truth: `../phosphor-shader-packs/packs/overlay/shared/common.glsl`,
 | licence header | `GPL-3.0-or-later` | mixed tree: LGPL for a new PlasmaZones-original pack, but the bundled backdrop packs (blur, glass, frosted-glass, rippled-glass, rain-glass, duotone, mosaic) are `GPL-3.0-or-later`; follow the closest sibling and CLAUDE.md "License" |
 | entry | `vec4 pZone(ZoneCtx z)` or `vec4 pImage(vec2 fragCoord)` | `vec4 pSurface(vec2 uv)` |
 | runtime | daemon only (Qt-RHI) | daemon AND KWin compositor, same source; the compositor compiles it with `PHOSPHOR_KWIN` defined and the shared modules carry both arms, so never add a branch on it yourself |
-| colour default | `#RRGGBB` or `#AARRGGBB` (Qt form, alpha FIRST); all families parse with `QColor`, and a CSS-style `#RRGGBBAA` is silently misread, not rejected | same |
+| color default | `#RRGGBB` or `#AARRGGBB` (Qt form, alpha FIRST); all families parse with `QColor`, and a CSS-style `#RRGGBBAA` is silently misread, not rejected | same |
 | user dir | `~/.local/share/phosphor-works/shaders/overlays/<id>` | `~/.local/share/phosphor-works/shaders/surface/<id>` |
 | selection | `Overlays.OverlayShaderTree` global/per-layout assignment, or rule override | `Decorations.DecorationProfileTree` chain per surface path |
 
@@ -57,7 +57,7 @@ intermediate sampling; account for the pass count and buffer scale.
 
 UBO: `iTime` (seconds, wrapped, safe), `iTimeHi` (the wrap counter `timeSin`/`timeCos` rely
 on), `iTimeDelta`, `iFrame`, `iResolution` (device px), `zoneCount`, `highlightedCount`,
-`iMouse` (xy px, zw normalised, Y-down), `iDate`, `customParams[8]`, `customColors[16]`,
+`iMouse` (xy px, zw normalized, Y-down), `iDate`, `customParams[8]`, `customColors[16]`,
 `iAudioSpectrumSize`, `iChannelResolution[4]` (vec2 here, unlike the vec4 of the other
 families), `iTextureResolution[4]`, `iFlipBufferY`, `zoneRects[64]`, `zoneFillColors[64]`,
 `zoneBorderColors[64]`, `zoneParams[64]`, `uZoneScale`.
@@ -68,7 +68,7 @@ Sampler `uZoneLabels` at binding 1 (`labelsUv(fragCoord)`).
 z = highlight flag), `isHighlighted`.
 
 Generated `pZone` main loops every zone, `blendOver`s the results, then `clampFragColor`.
-So `pZone` returns a straight colour for that zone only; do not clamp or premultiply yourself.
+So `pZone` returns a straight color for that zone only; do not clamp or premultiply yourself.
 `pImage(fragCoord)` is for full-screen effects that loop zones themselves.
 
 Scale doctrine (PR #841, reviewers enforce it):
@@ -78,10 +78,10 @@ Scale doctrine (PR #841, reviewers enforce it):
 - a stroke derived from the border: `zoneStrokeWidth(deviceWidth)`
 - an effect that sits near the edge and must survive border width 0: `zoneEdgeBand(deviceWidth, minLogical)`
 - `pxScale()` is 1080p-relative and only for full-screen background patterns
-- tint from the zone colour: `zoneTint(base, z.fillColor, weight)` or `zoneFillHue(z.fillColor)`,
+- tint from the zone color: `zoneTint(base, z.fillColor, weight)` or `zoneFillHue(z.fillColor)`,
   never `fillColor.rgb` raw
 - `borderColor.a` scales the whole border contribution
-- fill alpha comes from the pack's own `fillOpacity` param (catalogue convention)
+- fill alpha comes from the pack's own `fillOpacity` param (catalog convention)
 
 Helpers: `timeSin/timeCos`, `sdRoundedBox`, `sdSegment`, `rot`, `hash11/21/22`, `noise1D/2D`,
 `angularNoise`, `fbm`, `triStopPalette`, `iqPalette`, `softBorder`, `expGlow`, `expGlowBounded`,
@@ -113,7 +113,7 @@ shader is scaled with `* uSurfaceScale` in the shader instead.
 
 `category` free-form; vocabulary: `Borders`, `Blur`, `Ambience`, `Focus`.
 
-Contract flags (declare honestly, the hosts key behaviour on them):
+Contract flags (declare honestly, the hosts key behavior on them):
 - `animated`: pack reads `iTime` or `iMouse`. Static packs omit it and cost nothing.
 - `needsBackdrop`: the pack samples the scene behind the window. Include
   `<surface_backdrop.glsl>` and read `backdropTexel(uv)`. On the compositor that is a
@@ -141,7 +141,7 @@ Contract flags (declare honestly, the hosts key behaviour on them):
   keeps rounded bottoms inside a chain the user squared, which is the exact disagreement the
   chain-wide answer exists to remove. A pack that places content around the frame RECT with no
   corner radius at all has no silhouette to reconcile and correctly omits it: phosphor-motes
-  does that through `framePerimeter`, fireflies from its own half-size and centre.
+  does that through `framePerimeter`, fireflies from its own half-size and center.
 - `edgeSoftness` (float): also a PARAMETER rather than a top-level key, same as the switch
   above. The anti-alias feather of the edge, and like that switch it is
   not a `providesBorder` concern — the eight Blur declarers set no such flag. The Borders
@@ -154,7 +154,7 @@ Contract flags (declare honestly, the hosts key behaviour on them):
   name its widths otherwise (border-double has `outerWidth`, `gapWidth` and `innerWidth` and no
   `borderWidth`), in which case the widths keep their pack defaults and only the ids the pack
   does declare get seeded. For border-double that is `cornerRadius` alone, since it names its
-  colours `colorA`/`colorB` too. All of that is supported, not a mistake.
+  colors `colorA`/`colorB` too. All of that is supported, not a mistake.
 - `providesOpacityTint`: declare `opacity`, `tintStrength`, `tintColor`.
 - `audio`: includes `<surface_audio.glsl>`.
 - Blur, and multipass in general: declare THREE keys, not one. `"multipass": true` is what
@@ -183,14 +183,14 @@ Contract flags (declare honestly, the hosts key behaviour on them):
   compositor through its own composite fold (`surfacelayers.cpp`). The compositor only falls
   back to single-pass when a buffer pass fails to load or compile, in which case the iChannel samplers
   are unbound, so the main pass must still look sane when `uHasBackdrop` is 0 or the blurred
-  sample is empty. `bufferFeedback` (sampling your own previous frame) is honoured on the
+  sample is empty. `bufferFeedback` (sampling your own previous frame) is honored on the
   daemon and ignored on the compositor, so do not build a surface pack on it.
 
   Buffer passes compile WITHOUT the generated `p_<id>` defines on every host and in the
   validator, so they read parameters by raw slot. The builtin gaussian passes read
   `customParams[0].x` as the radius, which means `blurRadius` MUST be the first scalar
   (float/int/bool) parameter declared in `metadata.json`; every bundled blur-family pack does
-  this, and nothing lints it. Colours do not affect the slot. A pack-local `passN.frag` follows
+  this, and nothing lints it. Colors do not affect the slot. A pack-local `passN.frag` follows
   the same rule: `#include <surface_uniforms.glsl>` (plus the backdrop/multipass modules it
   needs) and index `customParams` directly. On the compositor a buffer pass receives only
   `uTexture0`, `iTime`, `uSurfaceSize`, `uSurfaceScale`, `uBackdrop`, `uBackdropRect`,
@@ -213,7 +213,7 @@ Every logical-px param is multiplied by `uSurfaceScale` at the call site, EXCEPT
 helpers documented as taking logical px: `standardBorderBandSplit` scales `borderWidth`,
 `cornerRadius` and `bottomRadius` internally, so pre-scaling them double-scales on a 2x
 display. `frameSdfSplit`, `surfaceSlabOpen` and `haloFalloff` take device px. Output is the
-final PREMULTIPLIED colour; there is no clamp pass after `pSurface`.
+final PREMULTIPLIED color; there is no clamp pass after `pSurface`.
 
 Helpers: `surfacePixel(uv)` (device px, runtime Y handled), `surfaceTexel(uv)`,
 `surfaceFrameDegenerate()`, `frameSdfSplit(p, topRadiusDevicePx, bottomRadiusDevicePx)`,
@@ -227,7 +227,7 @@ Helpers: `surfacePixel(uv)` (device px, runtime Y handled), `surfaceTexel(uv)`,
 `haloFalloff(d, reach, edgePx /* vec2 */, baseAlpha, strength, focusFloor, gateCornerTopDevicePx,
 gateCornerBottomDevicePx)`,
 `frameUv(px)`, `pxToUv(v)`, `framePerimeter(p, center, halfSize)` (-0.5..0.5 around the frame,
-for travelling gleams).
+for traveling gleams).
 
 There are no uniform-radius forms: every helper takes the top and bottom radii separately, so
 a pack follows the chain's bottom-corner answer.
