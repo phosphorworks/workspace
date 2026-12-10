@@ -11,8 +11,9 @@
                              shape KIND, when "documents" does not list it
 
 sync/repos.json says what goes where:
-- "files": files copied as they are (.clang-format, .editorconfig, and the
-  check that no file of a library repository names an app).
+- "files": files copied as they are (.clang-format, .editorconfig, the
+  check that no file of a library repository names an app, and the list of
+  British spellings that the text checks report).
 - "presets": the repositories that get the shared CMakePresets.json, each with
   the cache variables of its own that every preset sets (PlasmaZones'
   PLASMAZONES_BUILD_TOOLS). The presets are dev (Debug, into build/), release,
