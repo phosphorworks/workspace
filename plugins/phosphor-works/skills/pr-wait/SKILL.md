@@ -14,6 +14,10 @@ Use `workspace/tools/pr-wait` for every wait on CI. Do not write a polling loop,
 and do not use `gh pr checks --watch`. The tool asks GitHub once a minute for each PR, so it stays inside the API
 limits, and it always ends with one result for each PR.
 
+Green checks do not replace a review. Before you open a PR, review the change with the reviewer agents that own its
+files, in parallel, and fix what they find. Then run `phosphor-works:code-audit`. The PR body lists each finding and
+what you did about it.
+
 ## Run it
 
 1. Start it with the Bash tool and `run_in_background: true`. The harness tells you when it exits. Do not poll its
