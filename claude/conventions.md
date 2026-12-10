@@ -27,7 +27,8 @@ of order.
   `path` says where each one is. Merge the
   libraries first. Then move the pins to the merged commit with `tools/change pin LIBRARY COMMIT`: it changes the
   VERSION, URL, FILE and SHA256 together in `cmake/<Project>Dependencies.cmake`, and the same archive in each Nix
-  or packaging recipe. `tools/change clean` removes the worktrees and branches of a merged set. A pin of a
+  recipe. The recipes of the `packaging` repository hold no pin: its workflows write the pins of the tree that they
+  build into them, so a pin move never changes them. `tools/change clean` removes the worktrees and branches of a merged set. A pin of a
   phosphor-works repository names its archive under `${PHOSPHOR_FORGE}`, never under the address itself.
   `tools/sync` writes the default address into each pin file from `"forge"` in `sync/repos.json`. When the
   repositories move, change it there. `-DPHOSPHOR_FORGE=<url>` fetches from another address that serves the same

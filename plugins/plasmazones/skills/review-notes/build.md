@@ -15,7 +15,7 @@ Read by `phosphor-works:build-reviewer` in addition to its own instructions.
 
 - `qt_add_qml_module()` uses the versionless spelling in this repo.
 - `PLASMAZONES_USE_KDE_FRAMEWORKS=ON` and `OFF` must both stay buildable. KF6-only code (`KCMUtils`, `GlobalAccel`, the optional `Activities`) needs guards. The pluggable backends (`PhosphorConfig::IBackend`, `PhosphorShortcuts::IBackend`, `IWallpaperProvider`) keep the portable build honest.
-- `cmake/PlasmaZonesDependencies.cmake` is the only place the pins live: phosphor-libs, phosphor-engine-libs, phosphor-components, the branding release and phosphor-shader-packs. `tools/check-conventions.py` (the dep-pins rule) fails when a packaging recipe no longer matches a pin.
+- `cmake/PlasmaZonesDependencies.cmake` is the only place the pins live: phosphor-libs, phosphor-engine-libs, phosphor-components, the branding release and phosphor-shader-packs. `tools/check-conventions.py` (the dep-pins rule) fails when a pin is malformed or `nix/package.nix` no longer matches a pin. The release recipes in the packaging repository hold no pin: its release workflow writes the pins of the tag that it builds.
 - `find_package` ordering and visibility for the phosphor-* libraries has bitten before. Verify that new targets link what they include.
 - Never suggest `cmake --install` or `sudo` steps. The user installs. (This source rule is stricter than the shared reviewer, which allows an install into a temporary prefix to check the layout.)
 

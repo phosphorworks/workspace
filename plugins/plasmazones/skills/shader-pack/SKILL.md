@@ -160,7 +160,7 @@ The tree has no GPU timer, and the renderer's wall clock is startup and readback
 
 - The directory under `$PACKS/packs/<family>/` is the registration: `phosphor_install_shader_packs()` installs each
   family with `install(DIRECTORY)`, so there is no list to edit. A new pack gets an entry in phosphor-shader-packs'
-  `CHANGELOG.md`. It ships when the pin moves in PlasmaZones and in every recipe (the
+  `CHANGELOG.md`. It ships when the pin moves in PlasmaZones and in every Nix recipe (the
   `a-pin-bump-must-change-every-recipe` lesson), with a PlasmaZones `CHANGELOG.md` entry.
 - Registries scan `phosphor-works/shaders/<family>` in the XDG data dirs, user dir first, and rescan 50 ms after a
   change. A nested session serves the pinned packs, or the checkout that `PHOSPHOR_SHADER_PACKS_DIR` names when the
