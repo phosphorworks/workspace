@@ -46,7 +46,7 @@ The orchestrator applies your fixes without re-deriving them. A confident causal
 - **Logic placement**: business logic belongs in C++; nontrivial JS in QML is an architecture finding. Controllers bridge via `Q_PROPERTY`.
 - **Control bounds**: slider `from`/`to` and similar limits come from a controller `CONSTANT` facade over the config schema, never QML literals. Fractions use percent units.
 - **Untrusted text**: text that a program, a file or the network controls is shown with `textFormat: Text.PlainText`, never the default auto-detect.
-- **Lazy overlays**: an overlay or dialog created hidden sets up its state in `Component.onCompleted` and again when it becomes visible, or it opens with stale or uninitialised values.
+- **Lazy overlays**: an overlay or dialog created hidden sets up its state in `Component.onCompleted` and again when it becomes visible, or it opens with stale or uninitialized values.
 - **Offscreen QML** (`QQuickRenderControl` into a texture on a shared QRhi): `renderIfNeeded` runs outside any QRhi frame. The QML layer is destroyed before the renderer it draws into, and it clears its render target before freeing the texture.
 - **Blocking calls on the GUI thread**: a sync D-Bus or IPC round trip per screen switch, per model READ or per reload is a finding. Prefer async, or a cached value refreshed on the owner's change signal.
 

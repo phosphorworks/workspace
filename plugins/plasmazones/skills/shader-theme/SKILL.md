@@ -120,7 +120,7 @@ For each requested pack:
    Resolve any remaining integration question using the targeted fallback in step 1.
 2. Write `metadata.json` with the required identity, category, event classes and parameters.
 3. Write `effect.frag` and any vertex or buffer shaders required by the implementation.
-   Follow the family's entry, include, parameter and licence contracts. Every declared
+   Follow the family's entry, include, parameter and license contracts. Every declared
    parameter must be used; every `p_` read must be declared.
 4. Run gate 1 and gate 2 from `references/validation.md` on that pack immediately, from the
    scratchpad layout section 0 of that file prescribes. Fix until exit 0 before starting the

@@ -43,7 +43,7 @@ also have non-empty `description`, `author`, `version`, `category` (test-enforce
 | `audio` | bool, opt-in for `<audio.glsl>` |
 | `textures` | `[{ "path": "x.png", "wrap": "clamp"\|"repeat"\|"mirror" }]`, bound to `uTexture1..3` in order. Desktop and strip packs must not declare textures, `vertexShader` or `geometryGrid` (the validator lints all three: the pass binds only its scene captures, which alias `uTexture1`/`uTexture2` on the preview branch, and draws its own quad). A tab pack may declare at most two textures, because `old_content.glsl` maps `uOldWindow` onto `uTexture3` on the preview branch; the validator does not lint this, so check by hand |
 | `multipass`, `bufferShaders`, `bufferScale`, `bufferFeedback`, `wallpaper`, `depthBuffer` | daemon-only; avoid in a theme pack |
-| `author` | attribution for ports goes here: `"PlasmaZones (ported from X, url)"`. A port of copyleft upstream code also keeps its licence (see the licence section below) |
+| `author` | attribution for ports goes here: `"PlasmaZones (ported from X, url)"`. A port of copyleft upstream code also keeps its license (see the license section below) |
 
 Parameter: `{ "id", "name", "type": float|int|bool|color, "default", "min", "max", "step", "description", "group" }`.
 `color` default is `"#RRGGBB"` or Qt-form `"#AARRGGBB"` (alpha FIRST) and reaches the shader as a
@@ -135,9 +135,9 @@ value. Scale it before you add it to a sine-free hash, for example
 `surfaceSeed()`: they call `sin`, which loses precision with a large argument. `surfaceSeed()` is
 the same on each leg at one screen position.
 
-## Shared includes and licence
+## Shared includes and license
 
-| include | licence | provides (selected; read the header for the full list) |
+| include | license | provides (selected; read the header for the full list) |
 |---|---|---|
 | `animation_uniforms.glsl` | LGPL | contract (auto-included; explicit include is harmless) |
 | `easing.glsl` | LGPL | `easeOutQuad`, `easeInQuad`, `easeOutCubic`, `easeInOutCubic` |
@@ -153,7 +153,7 @@ Theme packs are PlasmaZones-original: their `SPDX-License-Identifier` is `LGPL-2
 pack that ports copyleft upstream code (a GPL shader, whether or not through `bmw_compat`)
 stays `GPL-3.0-or-later` and carries a second `SPDX-FileCopyrightText` line crediting the
 upstream author; a port of permissively licensed upstream (MIT gl-transitions) may be LGPL.
-The `author` field is attribution for readers, not the licence record.
+The `author` field is attribution for readers, not the license record.
 
 ## Event classes and paths
 
