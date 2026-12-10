@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: CC0-1.0
+#
+# The British spellings that the text checks of the suite report. Each line that
+# does not start with "#" is one alternative of a regular expression. A check joins
+# the lines with "|" and matches the result as a whole word, with case ignored.
+# Use the Perl syntax that Python re and QRegularExpression both read.
+#
+# workspace/tools/sync writes this file into each repository that has a check that
+# reads it. Change it in workspace/sync/british-spelling.txt and run tools/sync.
+\w*colour\w*
+grey\w*
+centre[sd]?
+\w*behaviour\w*
+favourite\w*
+neighbour\w*
+honour\w*
+harbour\w*
+vapour\w*
+flavour\w*
+labour\w*
+armour\w*
+rumour\w*
+metres?
+fibres?
+theatres?
+catalogue[sd]?
+(?:travel|model|signal|cancel|dial|level|label|bevel|fuel|tunnel)l(?:ed|ing|er|ers)
+(?:optim|normal|initial|organ|recogn|visual|custom|random|stabil|material|dematerial|minim|maxim|synchron|summar|priorit|serial|categor|emphas|real|final|personal|central|util|author|capital|sanit|special|general|harmon|polar|equal|neutral|anodis|energ|textur|stylis)is(?:e|ed|es|ing|ation|ations)
+(?:anal|paral)ys(?:e|ed|es|ing)

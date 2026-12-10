@@ -12,6 +12,11 @@
       "repos": "all"
     },
     {
+      "path": "tools/british-spelling.txt",
+      "source": "sync/british-spelling.txt",
+      "repos": ["PlasmaZones", "phosphor-engine-libs"]
+    },
+    {
       "path": "tools/check-app-names.py",
       "source": "sync/check-app-names.py",
       "repos": ["phosphor-libs", "phosphor-engine-libs", "phosphor-shell-libs", "phosphor-components"]
