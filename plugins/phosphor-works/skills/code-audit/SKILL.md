@@ -162,7 +162,7 @@ Don't memorise the list — the principle is: **if a finding is "this pattern is
 
 Compute scope size from the inventory:
 
-- **≤10 files AND ≤2000 lines changed**: single-threaded analysis — you do step 3 directly. When the audit runs before a pull request, also dispatch the reviewer that owns each domain the change touches (selected as in "Reviewer selection" below), whatever the scope size, and add their findings to the ledger.
+- **≤10 files AND ≤2000 lines changed**: single-threaded analysis — you do step 3 directly.
 - **>10 files OR >2000 lines changed**: MUST partition into domain-specialist reviewer agents. Single-threaded analysis on a large scope is a skill failure — no single context window can hold deep analysis of 50+ files.
 
 For partitioned scopes:
