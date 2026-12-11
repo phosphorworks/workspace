@@ -53,6 +53,14 @@ When one of these is false, the PR waits for the next round, and the tool prints
 that failed in the REST answer gives the result failed. The tool prints the full list of checks
 before it merges, and merges with --match-head-commit, so a push after the check stops the merge.
 
+A stack (gh stack) is a set of PRs whose base is the branch of the PR below. Give its PRs from the
+bottom up, with --in-order. GitHub refuses `gh pr merge` (the GraphQL merge) for a PR of a stack.
+The tool then uses the asynchronous merge API of GitHub, with the checked head and a rebase. It asks
+for the result every 5 seconds, for at most 600 seconds. A PR whose base is not the default branch
+waits while its base is the branch of the PR below: open, or merged in the last 3600 seconds.
+GitHub first rebases it and sets its base to main. A release branch vX.Y has no PR below, so a
+PR to it merges.
+
 Before the first round, the tool runs `git fetch origin main` in the checkout that holds it. It
 stops with an error when the checkout does not contain the last commit on origin/main that
 changed tools/pr-wait: a stale copy can lack a fix that prevents an untested merge.
@@ -67,6 +75,7 @@ Needs an authenticated gh.
 
 import argparse
 import base64
+import calendar
 import json
 import os
 import re
@@ -81,8 +90,9 @@ QUERY = '''
 query($owner: String!, $repo: String!, $number: Int!) {
   viewer { login }
   repository(owner: $owner, name: $repo) {
+    defaultBranchRef { name }
     pullRequest(number: $number) {
-      state isDraft mergeable url headRefOid author { login }
+      state isDraft mergeable url headRefOid baseRefName author { login }
       commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { totalCount nodes {
         __typename
         ... on CheckRun { name status conclusion detailsUrl }
@@ -180,6 +190,7 @@ def fetch(owner, repo, number):
     data = json.loads(r.stdout)['data']
     pr = data['repository']['pullRequest']
     pr['mine'] = (pr.get('author') or {}).get('login') == data['viewer']['login']
+    pr['defaultBranch'] = (data['repository'].get('defaultBranchRef') or {}).get('name')
     nodes = pr['commits']['nodes']
     commit = nodes[0]['commit'] if nodes else {}
     rollup = commit.get('statusCheckRollup')
@@ -260,12 +271,95 @@ def failed_log(owner, repo, link, lines=25):
     return '\n'.join('      ' + re.sub(r'^\S+Z ', '', row)[:200] for row in picked)
 
 
+STACK_REFUSAL = 'part of a stack'
+ASYNC_WAIT = 600
+
+
 def merge_pr(owner, repo, number, head):
     # Every phosphor-works repository allows rebase merges only: each commit lands on main as it is.
     # --match-head-commit: GitHub refuses the merge when a push moved the head after the checks were read.
     r = gh('pr', 'merge', str(number), '-R', f'{owner}/{repo}', '--rebase', '--delete-branch',
            '--match-head-commit', head)
-    return r.returncode == 0, (r.stderr or r.stdout).strip().splitlines()[:1]
+    why = (r.stderr or r.stdout).strip().splitlines()[:1]
+    if r.returncode and STACK_REFUSAL in r.stderr + r.stdout:
+        return merge_in_stack(owner, repo, number, head)
+    return r.returncode == 0, why
+
+
+STACK_WINDOW = 3600
+
+
+def stacked_base(owner, repo, base):
+    """The number of the PR below in a stack, '?' when the tool cannot check, or None. The PR below is a
+    PR of the same repository whose head branch is base: open, or merged in the last STACK_WINDOW
+    (3600) seconds, because GitHub sets the base of the next PR to main a short time after the merge.
+    An older merged PR with that head branch is not the PR below."""
+    r = gh('pr', 'list', '-R', f'{owner}/{repo}', '--head', base, '--state', 'all',
+           '--json', 'number,state,mergedAt,isCrossRepository')
+    if r.returncode:
+        return '?'
+    try:
+        rows = json.loads(r.stdout or '[]')
+    except ValueError:
+        return '?'
+    now = time.time()
+    for row in rows:
+        if row.get('isCrossRepository'):
+            continue
+        if row.get('state') == 'OPEN':
+            return row['number']
+        if row.get('state') == 'MERGED' and row.get('mergedAt'):
+            try:
+                merged = calendar.timegm(time.strptime(row['mergedAt'], '%Y-%m-%dT%H:%M:%SZ'))
+            except ValueError:
+                return '?'
+            if now - merged < STACK_WINDOW:
+                return row['number']
+    return None
+
+
+def answer_of(r):
+    try:
+        return json.loads(r.stdout or '{}')
+    except ValueError:
+        return {}
+
+
+def merge_in_stack(owner, repo, number, head):
+    """Merges a PR of a stack (gh stack) through the asynchronous merge API. The merge runs in the
+    background: the tool asks for its result every 5 seconds, for at most ASYNC_WAIT (600) seconds.
+    GitHub then rebases the PRs above it on its server and sets the base of the next one to main. This
+    function does not delete the head branch, because the next PR of the stack has it as its base. The
+    repository setting that deletes merged head branches deletes it."""
+    base = f'repos/{owner}/{repo}/pulls/{number}/merge-async'
+    r = gh('api', '-X', 'PUT', base, '-f', 'merge_method=rebase', '-f', 'merge_action=direct_merge',
+           '-f', f'sha={head}')
+    if r.returncode:
+        return False, (r.stderr or r.stdout).strip().splitlines()[:1]
+    # 202: {"status": "pending", "details": {"uuid": ...}}. 200: the PR was merged already.
+    answer = answer_of(r)
+    if answer.get('status') == 'merged':
+        return True, []
+    request = (answer.get('details') or {}).get('uuid')
+    if not request:
+        return False, [f'no request in the answer of GitHub: {r.stdout.strip()[:200]}']
+    end, last = time.monotonic() + ASYNC_WAIT, ''
+    while True:
+        r = gh('api', f'{base}/{request}')
+        state = answer_of(r) if r.returncode == 0 else {}
+        last = ''
+        if r.returncode:
+            last = (r.stderr or r.stdout).strip().splitlines()[:1]
+            last = last[0] if last else ''
+        if state.get('status') == 'merged':
+            return True, []
+        if state.get('status') == 'failed':
+            return False, [(state.get('details') or {}).get('message') or state.get('message')
+                           or 'the asynchronous merge failed']
+        if time.monotonic() > end:
+            return False, [f'the asynchronous merge {request} gave no result in {ASYNC_WAIT} s'
+                           + (f' (last error: {last})' if last else '')]
+        time.sleep(5)
 
 
 def git(cwd, *args):
@@ -358,6 +452,16 @@ def main():
                 print(f'{now} {names[p]}: merged on GitHub, not by this run', flush=True)
             if args.merge and state == 'no-checks' and not pr['mine']:
                 state = 'not-mine'
+            below, base = None, pr.get('baseRefName')
+            if args.merge and state in ('passed', 'no-checks') and base and base != pr.get('defaultBranch'):
+                below = stacked_base(*p[:2], base)
+            if below == '?':
+                print(f'{now} {names[p]}: not merged yet: the tool could not check the base {base}', flush=True)
+                continue
+            if below is not None:
+                print(f'{now} {names[p]}: not merged yet: its base is the branch of #{below}, '
+                      f'and GitHub has not set its base to main', flush=True)
+                continue
             if args.merge and state in ('passed', 'no-checks'):
                 verdict, why, rest = head_checks(*p, head, pr.get('checked'), most_seen[seen])
                 most_seen[seen] = max(most_seen[seen], len(rest))
