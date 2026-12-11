@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -138,7 +139,12 @@ class FakeGitHub:
     checks, rest_runs the REST check runs. Each check is (name, status, conclusion), in GraphQL case."""
 
     def __init__(self, graphql, rest_runs=None, rest_head=HEAD, checked=HEAD, workflows=('completed',),
-                 statuses=(), total=None):
+                 statuses=(), total=None, stack=False, async_states=({'status': 'merged'},), put=None,
+                 put_rc=0, poll_rc=(), below=(), base='main'):
+        self.base = base
+        self.stack, self.async_states, self.polls = stack, async_states, 0
+        self.put = put if put is not None else {'status': 'pending', 'details': {'message': 'Merge request enqueued.', 'uuid': 'u1'}}
+        self.put_rc, self.poll_rc, self.below = put_rc, list(poll_rc), list(below)
         self.graphql, self.rest_head, self.checked, self.total = graphql, rest_head, checked, total
         self.rest_runs = graphql if rest_runs is None else rest_runs
         self.workflows, self.statuses = workflows, statuses
@@ -151,12 +157,33 @@ class FakeGitHub:
             nodes = [run(n, status=st, conclusion=c) for n, st, c in self.graphql]
             commit = {'oid': self.checked, 'statusCheckRollup': {'contexts': {
                 'totalCount': len(nodes) if self.total is None else self.total, 'nodes': nodes}}}
-            return ok({'data': {'viewer': {'login': 'me'}, 'repository': {'pullRequest': {
+            return ok({'data': {'viewer': {'login': 'me'}, 'repository': {'defaultBranchRef': {'name': 'main'}, 'pullRequest': {
                 'state': 'OPEN', 'isDraft': False, 'mergeable': 'MERGEABLE', 'url': '', 'headRefOid': HEAD,
+                'baseRefName': self.base,
                 'author': {'login': 'me'}, 'commits': {'nodes': [{'commit': commit}]}}}}})
         if args[:2] == ('pr', 'merge'):
             self.merges.append(args)
+            if self.stack:
+                return subprocess.CompletedProcess(args, 1, '', 'GraphQL: This pull request is part of a stack '
+                                                   'and must be merged using the asynchronous merge REST API.')
             return ok()
+        if args[:3] == ('api', '-X', 'PUT'):
+            self.merges.append(args)
+            if self.put_rc:
+                return subprocess.CompletedProcess(args, 1, '', 'HTTP 409: a merge request is enqueued')
+            return ok(self.put)
+        if args[:2] == ('api', 'repos/o/r/pulls/1/merge-async/u1'):
+            self.polls += 1
+            if self.poll_rc and self.poll_rc.pop(0):
+                return subprocess.CompletedProcess(args, 1, '', 'HTTP 502: Bad Gateway')
+            return ok(self.async_states[min(self.polls, len(self.async_states)) - 1])
+        if args[:2] == ('pr', 'list'):
+            # The PR below, while GitHub has not yet set the base to main.
+            self.lists = getattr(self, 'lists', 0) + 1
+            answer = self.below.pop(0) if self.below else []
+            if answer == 'fail':
+                return subprocess.CompletedProcess(args, 1, '', 'HTTP 502')
+            return ok(answer)
         path = next(a for a in args[1:] if a.startswith('repos/'))
         if path == 'repos/o/r/pulls/1':
             return ok({'sha': self.rest_head})
@@ -225,6 +252,129 @@ class BeforeMerge(unittest.TestCase):
         self.assertEqual(fake.merges[0][-2:], ('--match-head-commit', HEAD))
         # The log shows what the merge was made on.
         self.assertIn('merging 2c09cab on these checks:\n    CI / Changes: SUCCESS', out)
+
+
+class Stack(unittest.TestCase):
+    """GitHub refuses the merge API for a PR of a stack (gh stack). pr-wait then merges it through the
+    asynchronous merge API, with the checked head and a rebase."""
+
+    def merge(self, fake):
+        with mock.patch.object(pw, 'gh', fake), mock.patch.object(pw.time, 'sleep'):
+            return pw.merge_pr('o', 'r', 1, HEAD)
+
+    def test_merges_through_the_asynchronous_api(self):
+        fake = FakeGitHub(GREEN, stack=True, async_states=({'status': 'queued'}, {'status': 'merged'}))
+        self.assertEqual(self.merge(fake), (True, []))
+        put = fake.merges[1]
+        self.assertIn('repos/o/r/pulls/1/merge-async', put)
+        for field in ('merge_method=rebase', 'merge_action=direct_merge', f'sha={HEAD}'):
+            self.assertIn(field, put)
+        self.assertEqual(fake.polls, 2)
+
+    def test_merged_already(self):
+        fake = FakeGitHub(GREEN, stack=True, put={'status': 'merged'})
+        self.assertEqual(self.merge(fake), (True, []))
+        self.assertEqual(fake.polls, 0)
+
+    def test_an_answer_with_no_request(self):
+        ok, why = self.merge(FakeGitHub(GREEN, stack=True, put={}))
+        self.assertFalse(ok)
+        self.assertIn('no request', why[0])
+
+    def test_the_put_is_refused(self):
+        fake = FakeGitHub(GREEN, stack=True, put_rc=1)
+        self.assertEqual(self.merge(fake), (False, ['HTTP 409: a merge request is enqueued']))
+        self.assertEqual(fake.polls, 0)
+
+    def test_a_failed_poll_is_tried_again(self):
+        fake = FakeGitHub(GREEN, stack=True, poll_rc=(1,), async_states=({'status': 'merged'},))
+        self.assertEqual(self.merge(fake), (True, []))
+        self.assertEqual(fake.polls, 2)
+
+    def test_the_last_error_shows_after_the_wait(self):
+        fake = FakeGitHub(GREEN, stack=True, poll_rc=(1,))
+        with mock.patch.object(pw, 'ASYNC_WAIT', -1):
+            ok, why = self.merge(fake)
+        self.assertFalse(ok)
+        self.assertIn('HTTP 502', why[0])
+
+    def test_a_refusal_after_a_notice(self):
+        fake = FakeGitHub(GREEN, stack=True)
+        inner = fake.__call__
+
+        def notice(*args):
+            r = inner(*args)
+            if args[:2] == ('pr', 'merge'):
+                r.stderr = 'A new release of gh is available\n' + r.stderr
+            return r
+        with mock.patch.object(pw, 'gh', notice), mock.patch.object(pw.time, 'sleep'):
+            self.assertEqual(pw.merge_pr('o', 'r', 1, HEAD), (True, []))
+
+    def test_end_to_end(self):
+        fake = FakeGitHub(GREEN, stack=True)
+        code, out = BeforeMerge.merge(self, fake)
+        self.assertEqual(code, 0, out)
+        self.assertIn('r#1: merged', out)
+
+    def recent(self, seconds):
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - seconds))
+
+    def test_waits_while_its_base_is_the_branch_of_another_pr(self):
+        # The round sees the PR below, merged, before GitHub set the base to main.
+        merged = [{'number': 7, 'state': 'MERGED', 'mergedAt': self.recent(30), 'isCrossRepository': False}]
+        fake = FakeGitHub(GREEN, stack=True, base='components-61-menus', below=[merged])
+        code, out = BeforeMerge.merge(self, fake)
+        self.assertEqual(fake.merges, [], out)
+        self.assertIn('its base is the branch of #7', out)
+
+    def test_a_pr_to_the_default_branch_does_not_look_for_a_pr_below(self):
+        # A fork's PR from its main has the head branch main too.
+        old = [{'number': 9, 'state': 'MERGED', 'mergedAt': self.recent(30), 'isCrossRepository': True}]
+        fake = FakeGitHub(GREEN, below=[old])
+        code, out = BeforeMerge.merge(self, fake)
+        self.assertEqual((code, getattr(fake, 'lists', 0)), (0, 0), out)
+
+    def test_old_merged_and_forked_prs_are_not_below(self):
+        rows = [{'number': 8, 'state': 'MERGED', 'mergedAt': self.recent(90000), 'isCrossRepository': False},
+                {'number': 9, 'state': 'OPEN', 'isCrossRepository': True}]
+        fake = FakeGitHub(GREEN, base='v0.2', below=[rows])
+        code, out = BeforeMerge.merge(self, fake)
+        self.assertEqual(code, 0, out)
+
+    def test_an_unknown_merge_time_waits(self):
+        rows = [{'number': 8, 'state': 'MERGED', 'mergedAt': 'bad', 'isCrossRepository': False}]
+        fake = FakeGitHub(GREEN, base='v0.2', below=[rows])
+        code, out = BeforeMerge.merge(self, fake)
+        self.assertEqual(fake.merges, [], out)
+        self.assertIn('could not check the base v0.2', out)
+
+    def test_an_unknown_base_waits(self):
+        fake = FakeGitHub(GREEN, base='v0.2', below=['fail'])
+        code, out = BeforeMerge.merge(self, fake)
+        self.assertEqual(fake.merges, [], out)
+        self.assertIn('could not check the base v0.2', out)
+
+    def test_a_failed_asynchronous_merge(self):
+        fake = FakeGitHub(GREEN, stack=True, async_states=({'status': 'failed', 'details': {'message': 'head moved'}},))
+        self.assertEqual(self.merge(fake), (False, ['head moved']))
+
+    def test_no_result_in_time(self):
+        fake = FakeGitHub(GREEN, stack=True, async_states=({'status': 'queued'},))
+        with mock.patch.object(pw, 'ASYNC_WAIT', -1):
+            ok, why = self.merge(fake)
+        self.assertFalse(ok)
+        self.assertIn('gave no result', why[0])
+
+    def test_another_refusal_is_not_retried(self):
+        fake = FakeGitHub(GREEN)
+        fake_merge = fake.__call__
+
+        def refuse(*args):
+            if args[:2] == ('pr', 'merge'):
+                return subprocess.CompletedProcess(args, 1, '', 'Pull request is not mergeable')
+            return fake_merge(*args)
+        with mock.patch.object(pw, 'gh', refuse):
+            self.assertEqual(pw.merge_pr('o', 'r', 1, HEAD), (False, ['Pull request is not mergeable']))
 
 
 class StaleCopy(unittest.TestCase):
