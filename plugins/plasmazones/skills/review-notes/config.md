@@ -7,7 +7,7 @@ Read by `phosphor-works:config-reviewer` in addition to its own instructions.
 
 ## Partition coverage
 
-- The engine runtime's settings model (phosphor-engine-libs' `libs/phosphor-engine-runtime`, `src/config` and its public headers), `libs/plasmazones-core/src/common/hostsettings`, the `settings/src` C++ (controllers, Settings, ConfigDefaults, migrations), phosphor-config, phosphor-shortcuts, and the rules and profile plumbing.
+- The engine runtime's settings model (phosphor-engine-libs' `libs/phosphor-engine-runtime`, `src/config` and its public headers), `libs/plasmazones-core/src/common/hostsettings`, the settings app's C++ (`settings/src`, `settings/host`, and the `plasmazones` module in `settings/modules/plasmazones`), the page controllers and stores of `../phosphor-engine-libs/libs/phosphor-placement-settings`, phosphor-config, phosphor-shortcuts, and the rules and profile plumbing.
 - The Settings section of the project `CLAUDE.md` is the authority.
 - Evidence example: "`migrateWindowTo` rewrites the live screen but carries the zone (SnapState.cpp:430-441)" is a finding. "The capture is stale because it never re-homes" is a hypothesis.
 
