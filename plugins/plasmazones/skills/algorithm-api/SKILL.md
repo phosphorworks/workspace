@@ -133,7 +133,7 @@ default and clamps the value itself (`theater.luau`: `pluau.clamp(ctx.custom and
 - Tests under `plasmazones/tests/`: `scripting/test_luau_tile_algorithm.cpp` (metadata parsing, clamps,
   dropped and malformed values, hooks, custom params), `scripting/test_pluau_helpers.cpp`, `scripting/test_luau_parity.cpp`,
   `autotile/algorithms/test_algorithm_registry.cpp` and `test_scripted_algorithm_loader.cpp`,
-  `core/layout/test_layout_preview_serialize.cpp`, `compositor-common/test_wire_types.cpp`, and
-  `settings/services/test_algorithm_*scaffold*.cpp`.
+  `core/layout/test_layout_preview_serialize.cpp` and `compositor-common/test_wire_types.cpp`. The scaffold tests are
+  `../phosphor-engine-libs/libs/phosphor-placement-settings/tests/services/test_algorithm_*scaffold*.cpp`.
 - Build and run with the `plasmazones:build` skill. To narrow the run, filter ctest with
   `-R 'luau|algorithm|tiling_algo|wire_types|layout_preview_serialize'`. Run `python3 tools/check-conventions.py` too.
