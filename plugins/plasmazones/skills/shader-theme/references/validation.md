@@ -146,7 +146,7 @@ present tense, reverse leg described.
   sets use `version: 1`. Non-empty `overrides`.
 - Every `path` exists in the domain taxonomy (`../phosphor-libs/libs/phosphor-animation/src/profilepaths.cpp`,
   the decoration surface tables that `profiles.md` lists).
-  Overlay paths instead follow `settings/src/pages/overlayspagecontroller_sets.cpp`:
+  Overlay paths instead follow `../phosphor-engine-libs/libs/phosphor-placement-settings/src/pages/overlayspagecontroller_sets.cpp`:
   `overlay:global` or a layout override. Check registry UUIDs as described in `profiles.md`.
 - Every pack id in a chain or `effectId` exists in the generated set or the bundled tree.
 - Every parameter override names a declared param of that pack with a value inside min/max.

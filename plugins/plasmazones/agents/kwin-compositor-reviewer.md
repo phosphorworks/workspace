@@ -1,6 +1,6 @@
 ---
 name: kwin-compositor-reviewer
-description: PlasmaZones KWin/compositor/rendering reviewer. Use for audit partitions covering the KWin effect in kwin-effect/, phosphor-rendering, phosphor-shaders, phosphor-animation, phosphor-compositor, phosphor-snap-engine, phosphor-tile-engine, phosphor-surface, phosphor-surfaces and phosphor-surface-quick C++ (the SurfaceShaderItem host), plus the shader hosts in settings/src/shaderpreview and tools. Expert in KWin effect APIs, GL lifetime, paint pipeline, and animation contracts. GLSL shader source itself goes to phosphor-works:shader-reviewer; QML under a phosphor-libs library's qml/ directory goes to phosphor-works:qml-reviewer.
+description: PlasmaZones KWin/compositor/rendering reviewer. Use for audit partitions covering the KWin effect in kwin-effect/, phosphor-rendering, phosphor-shaders, phosphor-animation, phosphor-compositor, phosphor-snap-engine, phosphor-tile-engine, phosphor-surface, phosphor-surfaces and phosphor-surface-quick C++ (the SurfaceShaderItem host), plus the shader hosts in ../phosphor-engine-libs/libs/phosphor-placement-settings/src/shaderpreview and tools. Expert in KWin effect APIs, GL lifetime, paint pipeline, and animation contracts. GLSL shader source itself goes to phosphor-works:shader-reviewer; QML under a phosphor-libs library's qml/ directory goes to phosphor-works:qml-reviewer.
 ---
 
 <!--

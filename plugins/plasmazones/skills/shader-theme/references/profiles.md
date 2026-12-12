@@ -5,9 +5,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # Profiles, sets, curves: the "apply the theme" artifacts
 
-Source of truth: `settings/src/stores/shadersetstore.cpp`, `settings/src/services/motionsetdomain.cpp`,
-`settings/src/pages/decorationpagecontroller_sets.cpp`, `settings/src/pages/animationspagecontroller_overrides.cpp`,
-`../phosphor-libs/libs/phosphor-animation/src/curveloader.cpp`, `libs/plasmazones-core/src/config/configdefaults_shaders.h`
+Source of truth, in `../phosphor-engine-libs/libs/phosphor-placement-settings`: `src/stores/shadersetstore.cpp`, `src/services/motionsetdomain.cpp`,
+`src/pages/decorationpagecontroller_sets.cpp`, `src/pages/animationspagecontroller_overrides.cpp`, and outside it
+`../phosphor-libs/libs/phosphor-animation/src/curveloader.cpp`, `../phosphor-engine-libs/libs/phosphor-engine-runtime/include/PhosphorEngineRuntime/ConfigDefaultsShaders.h`
 (`ConfigDefaults::decorationProfileTree()` is the canonical well-formed chain example).
 
 There is NO single theme/bundle object in PlasmaZones. A theme is applied through the
