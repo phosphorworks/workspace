@@ -24,8 +24,8 @@ Use a preset. A preset turns on `BUILD_TESTING` and picks the generator (Ninja) 
 
 | Repository | Configure presets | Build dir | Notes |
 | --- | --- | --- | --- |
-| Every C++ repository: PlasmaZones, Afterglow, Lambent, phosphor-libs, phosphor-engine-libs, phosphor-shell-libs, phosphor-components, phosphor-bots | `dev` (Debug), `release`, `relwithdebinfo`, `asan` (ASan and UBSan at `-O1`) | `build`, else `build-<preset>` | One shared file that `workspace/tools/sync` writes. Each preset has a build, test and workflow preset: `cmake --workflow --preset dev` configures, builds and tests. The build presets run 6 jobs and the test presets 3. The test presets set `noTestsAction` to `error`. PlasmaZones also turns on `PLASMAZONES_BUILD_TOOLS`, Afterglow `AFTERGLOW_BUILD_TOOLS`. |
-| `workspace` superbuild | `dev` (Debug), `release`, `relwithdebinfo`, `asan`, and one app alone: `plasmazones`, `lambent`, `afterglow`, each with an `-asan` twin | `build`, else `build-<preset>` | Builds every library from its sibling checkout, and no tests. Builds run 6 jobs. |
+| Every C++ repository: PlasmaZones, Afterglow, Lambent, Phosphor, phosphor-libs, phosphor-engine-libs, phosphor-shell-libs, phosphor-components, phosphor-bots | `dev` (Debug), `release`, `relwithdebinfo`, `asan` (ASan and UBSan at `-O1`) | `build`, else `build-<preset>` | One shared file that `workspace/tools/sync` writes. Each preset has a build, test and workflow preset: `cmake --workflow --preset dev` configures, builds and tests. The build presets run 6 jobs and the test presets 3. The test presets set `noTestsAction` to `error`. PlasmaZones also turns on `PLASMAZONES_BUILD_TOOLS`, Afterglow `AFTERGLOW_BUILD_TOOLS`. |
+| `workspace` superbuild | `dev` (Debug), `release`, `relwithdebinfo`, `asan`, and one app alone: `plasmazones`, `lambent`, `afterglow`, `phosphor`, each with an `-asan` twin | `build`, else `build-<preset>` | Builds every library from its sibling checkout, and no tests. Builds run 6 jobs. |
 
 Read the repository's `CMakePresets.json` when you need more: presets change, and this table can fall behind.
 
