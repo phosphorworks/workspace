@@ -36,6 +36,7 @@
     "PlasmaZones": { "PLASMAZONES_BUILD_TOOLS": "ON" },
     "Afterglow": { "AFTERGLOW_BUILD_TOOLS": "ON" },
     "Lambent": {},
+    "Phosphor": {},
     "phosphor-libs": {},
     "phosphor-engine-libs": {},
     "phosphor-shell-libs": {},
@@ -57,6 +58,7 @@
     "phosphor-components": "collection",
     "phosphor-shell-libs": "collection",
     "Lambent": "app",
+    "Phosphor": "app",
     "afterglow-packages": "other"
   },
   "contributing": {

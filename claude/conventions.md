@@ -19,8 +19,8 @@ of order.
 - Each repository builds and runs only its own tests, in its own build. An app never builds the tests of a library
   that it adds, and the `workspace` superbuild builds no tests.
 - The `workspace` superbuild builds the libraries and the apps in one tree. Use it to change a library and an app
-  together: `cmake --workflow --preset dev` builds everything, and `--preset plasmazones`, `lambent` or `afterglow`
-  builds one app against the sibling libraries. Each preset has an `-asan` twin.
+  together: `cmake --workflow --preset dev` builds everything, and `--preset plasmazones`, `lambent`, `afterglow` or
+  `phosphor` builds one app against the sibling libraries. Each preset has an `-asan` twin.
 - A change that spans repositories is a change set: one branch name in each repository that it touches.
   `workspace/tools/change` makes the branches, opens the pull requests and links them (`start`, `push`), and shows
   the set (`status`). `start` makes the branch in a worktree of each repository, `../.worktrees/<set>/<repo>`, and

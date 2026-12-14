@@ -50,9 +50,10 @@ To build one app alone against the sibling library checkouts, in its own build t
 cmake --workflow --preset plasmazones   # build-plasmazones/
 cmake --workflow --preset lambent       # build-lambent/
 cmake --workflow --preset afterglow     # build-afterglow/
+cmake --workflow --preset phosphor      # build-phosphor/
 ```
 
-Each of these presets has an ASan and UBSan twin: `plasmazones-asan`, `lambent-asan`, `afterglow-asan`.
+Each of these presets has an ASan and UBSan twin: `plasmazones-asan`, `lambent-asan`, `afterglow-asan`, `phosphor-asan`.
 
 | Preset | Build |
 | --- | --- |

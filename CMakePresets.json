@@ -90,6 +90,17 @@
             "name": "afterglow-asan",
             "displayName": "Afterglow alone: ASan and UBSan",
             "inherits": ["afterglow", "sanitizers"]
+        },
+        {
+            "name": "phosphor",
+            "displayName": "Phosphor alone, against the sibling libraries: Debug",
+            "inherits": "one-app",
+            "cacheVariables": { "WORKSPACE_BUILD_Phosphor": "ON" }
+        },
+        {
+            "name": "phosphor-asan",
+            "displayName": "Phosphor alone: ASan and UBSan",
+            "inherits": ["phosphor", "sanitizers"]
         }
     ],
     "buildPresets": [
@@ -103,7 +114,9 @@
         { "name": "lambent", "inherits": "base", "configurePreset": "lambent" },
         { "name": "lambent-asan", "inherits": "base", "configurePreset": "lambent-asan" },
         { "name": "afterglow", "inherits": "base", "configurePreset": "afterglow" },
-        { "name": "afterglow-asan", "inherits": "base", "configurePreset": "afterglow-asan" }
+        { "name": "afterglow-asan", "inherits": "base", "configurePreset": "afterglow-asan" },
+        { "name": "phosphor", "inherits": "base", "configurePreset": "phosphor" },
+        { "name": "phosphor-asan", "inherits": "base", "configurePreset": "phosphor-asan" }
     ],
     "workflowPresets": [
         {
@@ -167,6 +180,20 @@
             "steps": [
                 { "type": "configure", "name": "afterglow-asan" },
                 { "type": "build", "name": "afterglow-asan" }
+            ]
+        },
+        {
+            "name": "phosphor",
+            "steps": [
+                { "type": "configure", "name": "phosphor" },
+                { "type": "build", "name": "phosphor" }
+            ]
+        },
+        {
+            "name": "phosphor-asan",
+            "steps": [
+                { "type": "configure", "name": "phosphor-asan" },
+                { "type": "build", "name": "phosphor-asan" }
             ]
         }
     ]
