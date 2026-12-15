@@ -30,6 +30,10 @@ files, in parallel, and fix what they find. The PR body lists each finding and w
 
 2. Read the last line when it exits. It gives the result of each PR.
 
+`../workspace/tools/pr-wait --status` shows the runs of the tool on the machine: each PR with its result so far and
+its count of passed checks. Each run keeps this state in a file that it locks, in
+`$XDG_STATE_HOME/phosphor-works/pr-wait/`. `--status --json` prints it for a program.
+
 A PR is `REPO#N` (a phosphor-works repository), `OWNER/REPO#N` or a URL. Give a change set in the order of
 `tools/change status`: libraries first, `workspace` last.
 

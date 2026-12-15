@@ -1,74 +1,536 @@
-#!/usr/bin/env bash
+#!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Phosphor Works Team
 # SPDX-License-Identifier: GPL-3.0-or-later
-#
-# Runs one build, test run or measurement in a build slot, inside a memory cap.
-#
-#   tools/run-slot cmake --build --preset dev -j12
-#   tools/run-slot --exclusive ctest --test-dir build -j12    # a measurement
-#
-# The machine runs PHOSPHOR_BUILD_SLOTS builds at the same time (2 by default).
-# Each build takes one free slot and waits while every slot is in use. With
-# --exclusive the command takes every slot, so that no other build changes
-# what it measures. The command runs in a systemd scope with MemoryMax set to
-# PHOSPHOR_BUILD_MEMORY (20G by default) and no swap, so that systemd-oomd
-# never stops the user's session: at the cap the kernel stops only the build.
-#
-# Slot 1 is the lock file build.lock, which a plain
-# `flock ~/.cache/phosphor-works-tmp/build.lock` also takes.
-set -euo pipefail
+"""Runs one build, test run or measurement in a build slot, inside a memory cap.
 
-exclusive=0
-if [ "${1-}" = --exclusive ]; then
-    exclusive=1
-    shift
-fi
-if [ $# -eq 0 ]; then
-    echo "usage: run-slot [--exclusive] COMMAND [ARG...]" >&2
-    exit 2
-fi
+  tools/run-slot cmake --build --preset dev -j12
+  tools/run-slot --exclusive ctest --test-dir build -j12    a measurement
+  tools/run-slot --status [--json]                          who holds the slots and who waits
+  tools/run-slot --free N                                   stop the run that holds slot N
 
-slots=${PHOSPHOR_BUILD_SLOTS:-2}
-memory=${PHOSPHOR_BUILD_MEMORY:-20G}
-dir=$HOME/.cache/phosphor-works-tmp
-mkdir -p "$dir"
+The machine runs PHOSPHOR_BUILD_SLOTS builds at the same time (2 by default). Each build takes
+one free slot and waits while every slot is in use. The first waiter that finds a free slot
+takes it: the waiters have no order. With --exclusive the command takes every slot, so that no
+other build changes what it measures. The command runs in a systemd scope with MemoryMax set to
+PHOSPHOR_BUILD_MEMORY (20G by default) and no swap, so that systemd-oomd never stops the user's
+session: at the cap the kernel stops only the build.
 
-slot_file() {
-    if [ "$1" -eq 1 ]; then
-        echo "$dir/build.lock"
-    else
-        echo "$dir/build.lock.$1"
-    fi
-}
+Slot 1 is the lock file build.lock, which a plain `flock ~/.cache/phosphor-works-tmp/build.lock`
+also takes. Slot N is build.lock.N. The lock is the truth for a slot. The files below only
+describe it, and a reader ignores each one that its lock does not confirm.
 
-# An exclusive run holds the gate for its whole time. A shared run holds the
-# gate in shared mode only while it looks for a slot, so a waiting exclusive
-# run gets the gate as soon as no shared run is looking.
-exec {gate}>"$dir/build-gate.lock"
+  slot.N.json    The holder of slot N: pid, pid_start (the start time of the pid, in clock ticks
+                 since boot), unit (the scope), command, cwd, since (seconds since the epoch),
+                 holder (the text of RUN_SLOT_HOLDER) and exclusive. It is valid only while that
+                 pid, with that start time, holds the lock of the slot.
+  wait.PID.json  A run that waits for a slot: pid, pid_start, command, cwd, since, holder and
+                 exclusive. The waiter holds a lock on the file while it waits. It is valid only
+                 while that lock is held, so the file of a waiter that died counts for nothing.
+  idle.N.json    The CPU time of the scope of slot N at the last --status, and when it last grew.
 
-if [ "$exclusive" -eq 1 ]; then
-    flock "$gate"
-    for ((i = 1; i <= slots; i++)); do
-        exec {fd}>"$(slot_file "$i")"
-        flock "$fd"
-    done
-else
-    flock -s "$gate"
-    found=0
-    while [ "$found" -eq 0 ]; do
-        for ((i = 1; i <= slots; i++)); do
-            exec {fd}>"$(slot_file "$i")"
-            if flock -n "$fd"; then
-                found=1
-                break
-            fi
-            exec {fd}>&-
-        done
-        [ "$found" -eq 1 ] || sleep 2
-    done
-    flock -u "$gate"
-fi
-exec {gate}>&-
+The scope of a run is run-slot-N-PID-PIDSTART.scope (N is x for an exclusive run), started with
+--collect. A reused pid has another start time, so two names never collide.
 
-# The slot locks stay held by the open descriptors, which the command inherits.
-exec systemd-run --user --scope --quiet -p MemoryMax="$memory" -p MemorySwapMax=0 "$@"
+--status prints each slot and each waiter. For a held slot it gives the idle time: how long the
+CPU time of the scope (cpu.stat of its cgroup) did not grow, measured from one --status to the
+next. --json prints {"slots": [...], "waiters": [...]} with the fields above, "state" (free,
+held, or unknown for a lock with no valid record) and "idle_seconds".
+
+--free N stops the scope of slot N with `systemctl --user stop`. It first tests the lock (the pid
+of the record holds it), then the unit (that pid is in the scope of the record, and the scope is
+active), then the pid (its start time is the recorded one). When one test fails, it stops
+nothing. It refuses an exclusive run: stop a measurement in its own pane. Every child of the
+command inherits the slot lock. When a process that left the scope still holds it after the
+stop, --free names that process and stops nothing more.
+
+Exit status of --free: 0 when the slot is free afterward, 1 when it stopped nothing or the slot
+is still held, 2 on a wrong argument.
+"""
+
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+IDLE_NOTE = 360  # A scope whose CPU time did not grow for this many seconds shows as idle.
+
+
+def state_dir():
+    path = os.path.join(os.environ.get('HOME') or os.path.expanduser('~'), '.cache', 'phosphor-works-tmp')
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def slot_count():
+    try:
+        return max(1, int(os.environ.get('PHOSPHOR_BUILD_SLOTS', '2')))
+    except ValueError:
+        sys.exit('run-slot: PHOSPHOR_BUILD_SLOTS is not a number')
+
+
+def slot_file(directory, slot):
+    return os.path.join(directory, 'build.lock' if slot == 1 else f'build.lock.{slot}')
+
+
+def pid_start(pid):
+    """The start time of a pid in clock ticks since boot, or None when no such process runs."""
+    try:
+        with open(f'/proc/{pid}/stat', encoding='utf-8', errors='replace') as f:
+            stat = f.read()
+    except OSError:
+        return None
+    # The command name is in parentheses and can hold spaces: the fields after it start at the state.
+    fields = stat.rsplit(')', 1)[-1].split()
+    try:
+        return int(fields[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def flock_owners(path):
+    """The pids that /proc/locks names as the takers of a flock on the file at path. The pid of a
+    flock is the process that took it, also when only its children still hold the descriptor."""
+    try:
+        inode = os.stat(path).st_ino
+        with open('/proc/locks', encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    owners = []
+    for line in lines:
+        fields = line.split()
+        # "1: FLOCK  ADVISORY  WRITE 1234 00:2b:5678 0 EOF". A blocked waiter has "->" after the number.
+        if '->' in fields or len(fields) < 6 or fields[1] != 'FLOCK':
+            continue
+        try:
+            pid, node = int(fields[4]), int(fields[5].rsplit(':', 1)[-1])
+        except ValueError:
+            continue
+        # The device of /proc/locks is not the st_dev of stat on every file system (btrfs), so the
+        # inode alone picks the line. has_open() confirms the file with the descriptors of the pid.
+        if node == inode and pid > 0:
+            owners.append(pid)
+    return owners
+
+
+def has_open(pid, path):
+    """Whether the process has a descriptor on the file at path."""
+    try:
+        want = os.stat(path)
+        names = os.listdir(f'/proc/{pid}/fd')
+    except OSError:
+        return False
+    for name in names:
+        try:
+            st = os.stat(f'/proc/{pid}/fd/{name}')
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino):
+            return True
+    return False
+
+
+def open_pids(path):
+    """Every process of this user that has a descriptor on the file at path."""
+    found = []
+    for name in os.listdir('/proc'):
+        if name.isdigit() and int(name) != os.getpid() and has_open(int(name), path):
+            found.append(int(name))
+    return sorted(found)
+
+
+def slot_locked(path):
+    """Whether a process holds the lock of a slot. It reads /proc/locks and takes no lock itself,
+    so a reader never makes a free slot look taken to a run that tries it at that moment."""
+    owners = flock_owners(path)
+    if any(has_open(pid, path) for pid in owners):
+        return True
+    # A taker that ended can still hold the lock through a child that has its descriptor. No lock
+    # exists on a file that no process has open, so a line of another file with this inode fails here.
+    return bool(owners) and bool(open_pids(path))
+
+
+def is_locked(path):
+    """Whether a process holds a flock on the file at path. It takes the lock for a moment when
+    the file is free: use it only on a file that its owner locks with a blocking call."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def read_json(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_json(path, data):
+    tmp = f'{path}.{os.getpid()}.tmp'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def holder_record(directory, slot):
+    """The record of slot N when its lock confirms it, else None."""
+    record = read_json(os.path.join(directory, f'slot.{slot}.json'))
+    if not record or not isinstance(record.get('pid'), int):
+        return None
+    pid, lock = record['pid'], slot_file(directory, slot)
+    if pid not in flock_owners(lock) or not has_open(pid, lock):
+        return None
+    if pid_start(pid) != record.get('pid_start'):
+        return None
+    return record
+
+
+def cgroup_of(pid):
+    """The cgroup path of a pid (cgroup v2), or ''."""
+    try:
+        with open(f'/proc/{pid}/cgroup', encoding='utf-8') as f:
+            for line in f:
+                if line.startswith('0::'):
+                    return line.strip()[3:]
+    except OSError:
+        pass
+    return ''
+
+
+def unit_of(pid):
+    """The systemd unit of the cgroup of a pid: the last part of its cgroup path."""
+    return cgroup_of(pid).rsplit('/', 1)[-1]
+
+
+def cpu_usec(pid):
+    """The CPU time of the cgroup of a pid in microseconds, or None."""
+    group = cgroup_of(pid)
+    if not group:
+        return None
+    try:
+        with open(f'/sys/fs/cgroup{group}/cpu.stat', encoding='utf-8') as f:
+            for line in f:
+                if line.startswith('usage_usec '):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def idle_seconds(directory, slot, record, now):
+    """How long the CPU time of the scope of a slot did not grow, from the samples of --status.
+    None when the pid is not in the scope of the record, or when the cgroup gives no CPU time."""
+    pid, unit = record['pid'], record.get('unit') or ''
+    if not unit or unit_of(pid) != unit:
+        return None
+    used = cpu_usec(pid)
+    if used is None:
+        return None
+    path = os.path.join(directory, f'idle.{slot}.json')
+    last = read_json(path) or {}
+    if last.get('unit') == unit and last.get('usage_usec') == used and isinstance(last.get('since'), (int, float)):
+        return max(0, int(now - last['since']))
+    write_json(path, {'unit': unit, 'usage_usec': used, 'since': now})
+    return 0
+
+
+def waiter_files(directory):
+    return [os.path.join(directory, name) for name in os.listdir(directory)
+            if name.startswith('wait.') and name.endswith('.json')]
+
+
+def waiters(directory):
+    """The valid waiter records, oldest first."""
+    found = []
+    for path in waiter_files(directory):
+        record = read_json(path)
+        if not record or not isinstance(record.get('pid'), int) or not is_locked(path):
+            continue
+        if pid_start(record['pid']) != record.get('pid_start'):
+            continue
+        found.append(record)
+    return sorted(found, key=lambda r: (r.get('since') or 0, r['pid']))
+
+
+def remove_dead_waiters(directory):
+    """Removes the waiter files that no process holds and whose pid is gone."""
+    for path in waiter_files(directory):
+        try:
+            pid = int(os.path.basename(path).split('.')[1])
+            fd = os.open(path, os.O_RDWR)
+        except (ValueError, OSError):
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            record = read_json(path) or {}
+            # A waiter makes its file, locks it and then writes it: a live pid with no text is that waiter.
+            if pid_start(pid) is None or (record and pid_start(pid) != record.get('pid_start')):
+                os.unlink(path)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def status(directory):
+    now = time.time()
+    slots = []
+    for slot in range(1, slot_count() + 1):
+        lock = slot_file(directory, slot)
+        record = holder_record(directory, slot)
+        if record:
+            entry = {'slot': slot, 'state': 'held'}
+            entry.update({key: record.get(key) for key in
+                          ('pid', 'pid_start', 'unit', 'command', 'cwd', 'since', 'holder', 'exclusive')})
+            entry['idle_seconds'] = idle_seconds(directory, slot, record, now)
+        elif slot_locked(lock):
+            # A plain `flock build.lock`, or a run whose record is gone.
+            owners = flock_owners(lock)
+            entry = {'slot': slot, 'state': 'unknown', 'pid': owners[0] if owners else None}
+        else:
+            entry = {'slot': slot, 'state': 'free'}
+        slots.append(entry)
+    return {'slots': slots, 'waiters': waiters(directory)}
+
+
+def span(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f'{seconds}s'
+    if seconds < 3600:
+        return f'{seconds // 60}m {seconds % 60:02d}s'
+    return f'{seconds // 3600}h {seconds % 3600 // 60:02d}m'
+
+
+def words(record):
+    return ' '.join(str(arg) for arg in record.get('command') or [])[:120]
+
+
+def print_status(state):
+    now = time.time()
+    for slot in state['slots']:
+        if slot['state'] == 'free':
+            print(f"slot {slot['slot']}: free")
+        elif slot['state'] == 'unknown':
+            print(f"slot {slot['slot']}: held with no record (lock taken by pid {slot.get('pid') or '?'})")
+        else:
+            idle = slot.get('idle_seconds')
+            notes = [f"pid {slot['pid']}", f"for {span(now - (slot.get('since') or now))}"]
+            if slot.get('exclusive'):
+                notes.append('exclusive')
+            if idle is not None and idle >= IDLE_NOTE:
+                notes.append(f'idle {idle // 60}m')
+            print(f"slot {slot['slot']}: {slot.get('holder') or 'no name'} ({', '.join(notes)}): {words(slot)}")
+            print(f"    in {slot.get('cwd')}")
+    for waiter in state['waiters']:
+        kind = ' (exclusive)' if waiter.get('exclusive') else ''
+        print(f"waits {span(now - (waiter.get('since') or now))}{kind}: {waiter.get('holder') or 'no name'} "
+              f"(pid {waiter['pid']}): {words(waiter)}")
+    if not state['waiters']:
+        print('no run waits')
+
+
+def free(directory, slot):
+    lock = slot_file(directory, slot)
+    if not slot_locked(lock):
+        print(f'run-slot: slot {slot} is free')
+        return 0
+    record = holder_record(directory, slot)
+    if not record:
+        owners = flock_owners(lock)
+        print(f"run-slot: slot {slot} is held, but no record matches its lock (lock taken by pid "
+              f"{owners[0] if owners else '?'}). Nothing stopped.", file=sys.stderr)
+        return 1
+    if record.get('exclusive'):
+        print(f"run-slot: slot {slot} belongs to an exclusive run (pid {record['pid']}). "
+              'Stop a measurement in its own pane. Nothing stopped.', file=sys.stderr)
+        return 1
+    pid, unit = record['pid'], record.get('unit') or ''
+    # The name that this tool gives the scope of that pid: a damaged record cannot name another unit.
+    if unit != f"run-slot-{slot}-{pid}-{record.get('pid_start')}.scope" or unit_of(pid) != unit \
+            or systemctl('is-active', '--quiet', unit) != 0:
+        print(f'run-slot: pid {pid} of slot {slot} is not in an active scope {unit}. Nothing stopped.',
+              file=sys.stderr)
+        return 1
+    if pid_start(pid) != record.get('pid_start'):
+        print(f'run-slot: pid {pid} of slot {slot} is not the process of the record. Nothing stopped.',
+              file=sys.stderr)
+        return 1
+    if systemctl('stop', unit) != 0:
+        print(f'run-slot: systemctl could not stop {unit}', file=sys.stderr)
+        return 1
+    print(f'run-slot: stopped {unit} ({words(record)})', flush=True)
+    # The lock of the stopped run keeps the pid of its taker in /proc/locks while a process of the
+    # run still has the descriptor. Another run that takes the freed slot has another pid there.
+    end = time.monotonic() + 10
+    while pid in flock_owners(lock) and time.monotonic() < end:
+        time.sleep(0.2)
+    if pid in flock_owners(lock):
+        rest = ', '.join(str(p) for p in open_pids(lock)) or '?'
+        print(f'run-slot: slot {slot} is still held by a process that left the scope: pid {rest}. '
+              'Nothing more stopped.', file=sys.stderr)
+        return 1
+    return 0
+
+
+def systemctl(*args):
+    """The exit status of `systemctl --user ARGS`, or 1 when it gives none in 120 seconds."""
+    try:
+        return subprocess.run(['systemctl', '--user', *args], check=False, timeout=120).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return 1
+
+
+def take_lock(path, flags):
+    """Opens the file at path and locks it. Returns the descriptor, or None when LOCK_NB did not get it."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, flags)
+    except OSError:
+        os.close(fd)
+        if flags & fcntl.LOCK_NB:
+            return None
+        raise
+    return fd
+
+
+def describe(command, exclusive):
+    return {'pid': os.getpid(), 'pid_start': pid_start(os.getpid()), 'command': command, 'cwd': os.getcwd(),
+            'since': time.time(), 'holder': os.environ.get('RUN_SLOT_HOLDER', ''), 'exclusive': exclusive}
+
+
+class Waiter:
+    """The record of this run while it waits: a file that the run holds a lock on."""
+
+    def __init__(self, directory, command, exclusive):
+        self.directory, self.command, self.exclusive = directory, command, exclusive
+        self.path = os.path.join(directory, f'wait.{os.getpid()}.json')
+        self.fd = None
+
+    def start(self):
+        if self.fd is not None:
+            return
+        remove_dead_waiters(self.directory)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        os.write(self.fd, json.dumps(describe(self.command, self.exclusive)).encode())
+
+    def stop(self):
+        if self.fd is None:
+            return
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+        os.close(self.fd)
+        self.fd = None
+
+
+def take(path, flags, waiter):
+    """Locks the file at path. The run becomes a waiter when the lock is not free at once."""
+    fd = take_lock(path, flags | fcntl.LOCK_NB)
+    if fd is None:
+        waiter.start()
+        fd = take_lock(path, flags)
+    return fd
+
+
+def run(command, exclusive):
+    directory, slots = state_dir(), slot_count()
+    waiter = Waiter(directory, command, exclusive)
+    # A run holds the gate only while it takes its slots: an exclusive run alone, shared runs
+    # together. So a waiting exclusive run gets the gate as soon as no shared run is looking, and
+    # no shared run takes a slot while the exclusive run collects them.
+    gate_path = os.path.join(directory, 'build-gate.lock')
+    held = []
+    try:
+        if exclusive:
+            gate = take(gate_path, fcntl.LOCK_EX, waiter)
+            for slot in range(1, slots + 1):
+                held.append((slot, take(slot_file(directory, slot), fcntl.LOCK_EX, waiter)))
+        else:
+            gate = take(gate_path, fcntl.LOCK_SH, waiter)
+            while not held:
+                for slot in range(1, slots + 1):
+                    fd = take_lock(slot_file(directory, slot), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if fd is not None:
+                        held.append((slot, fd))
+                        break
+                if not held:
+                    waiter.start()
+                    time.sleep(2)
+        os.close(gate)
+        name = 'x' if exclusive else str(held[0][0])
+        unit = f'run-slot-{name}-{os.getpid()}-{pid_start(os.getpid())}.scope'
+        record = describe(command, exclusive)
+        record['unit'] = unit
+        for slot, fd in held:
+            # The slot locks stay held by the open descriptors, which the command inherits.
+            os.set_inheritable(fd, True)
+            write_json(os.path.join(directory, f'slot.{slot}.json'), record)
+    finally:
+        # The holder record is there before the waiter record goes, so a reader always sees this run.
+        waiter.stop()
+
+    memory = os.environ.get('PHOSPHOR_BUILD_MEMORY', '20G')
+    argv = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit', unit,
+            '-p', f'MemoryMax={memory}', '-p', 'MemorySwapMax=0', '--', *command]
+    # Python ignores SIGPIPE and SIGXFSZ, and an exec keeps that. The command gets the defaults back.
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    try:
+        os.execvp(argv[0], argv)
+    except OSError as error:
+        sys.exit(f'run-slot: cannot start systemd-run: {error}')
+
+
+USAGE = 'usage: run-slot [--exclusive] COMMAND [ARG...] | --status [--json] | --free N'
+
+
+def main(argv):
+    if argv[:1] in (['--help'], ['-h']):
+        print(__doc__)
+        return 0
+    if argv[:1] == ['--status']:
+        if argv[1:] not in ([], ['--json']):
+            print(USAGE, file=sys.stderr)
+            return 2
+        state = status(state_dir())
+        if argv[1:]:
+            print(json.dumps(state, indent=2))
+        else:
+            print_status(state)
+        return 0
+    if argv[:1] == ['--free']:
+        if len(argv) != 2 or not argv[1].isdigit() or not 1 <= int(argv[1]) <= slot_count():
+            print(f'run-slot: --free needs a slot from 1 to {slot_count()}\n{USAGE}', file=sys.stderr)
+            return 2
+        return free(state_dir(), int(argv[1]))
+    exclusive = argv[:1] == ['--exclusive']
+    command = argv[1:] if exclusive else argv
+    if not command:
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        run(command, exclusive)
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

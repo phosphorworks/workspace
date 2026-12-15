@@ -76,7 +76,8 @@ of order.
 - Run each build, test run and measurement through `workspace/tools/run-slot <command>`. It waits for one of the 2
   build slots of the machine, and runs the command in a systemd scope with `MemoryMax=20G` and no swap. Without the
   cap, systemd-oomd can stop the user's session. The slot is free again when the command ends. A measurement runs
-  with `run-slot --exclusive <command>`, which takes both slots for its whole phase.
+  with `run-slot --exclusive <command>`, which takes both slots for its whole phase. `run-slot --status` shows who
+  holds each slot and who waits. Set `RUN_SLOT_HOLDER` in the environment of a session to name its runs there.
 - Use `-j12` for a Debug build and for `ctest`, and `-j10` for a `relwithdebinfo` build or a whole Afterglow build
   with its tests. The presets build with 6 jobs and test with 3. Memory limits the job count, not the number of
   CPUs, because some test files need about 2.5 GB each to compile.

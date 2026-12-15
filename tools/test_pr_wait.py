@@ -1,17 +1,20 @@
 # SPDX-FileCopyrightText: 2026 Phosphor Works Team
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests of tools/pr-wait: its parsing, its classification of a pull request, the check of the head
-commit before a merge (with a fake gh), and the check for a stale copy (with temporary git repositories).
+commit before a merge (with a fake gh), the check for a stale copy (with temporary git repositories),
+and the state file of a run with its lock.
 
   python3 -I tools/test_pr_wait.py
 """
 
 import contextlib
+import fcntl
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,6 +27,19 @@ loader = importlib.machinery.SourceFileLoader('pr_wait', os.path.join(HERE, 'pr-
 spec = importlib.util.spec_from_loader('pr_wait', loader)
 pw = importlib.util.module_from_spec(spec)
 loader.exec_module(pw)
+
+STATE_HOME = None
+
+
+def setUpModule():
+    # Every run of main() keeps a state file: keep it out of the state directory of the user.
+    global STATE_HOME
+    STATE_HOME = tempfile.mkdtemp(prefix='pr-wait-test-')
+    os.environ['XDG_STATE_HOME'] = STATE_HOME
+
+
+def tearDownModule():
+    shutil.rmtree(STATE_HOME, ignore_errors=True)
 
 
 def run(name, status='COMPLETED', conclusion=None):
@@ -436,6 +452,145 @@ class StaleCopy(unittest.TestCase):
                 mock.patch.object(pw, 'fetch', side_effect=AssertionError('a stale copy asked GitHub')), \
                 mock.patch.object(sys, 'argv', ['pr-wait', 'o/r#1']), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(pw.main(), pw.STALE)
+
+class State(unittest.TestCase):
+    """A run keeps a state file and holds a lock on it. A reader ignores a file with no lock."""
+
+    def setUp(self):
+        self.dir = pw.state_dir()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def run_main(self, fake, argv, sleep=None):
+        out = io.StringIO()
+        with mock.patch.object(pw, 'gh', fake), mock.patch.object(pw, 'stale_copy', return_value=None), \
+                mock.patch.object(pw.time, 'sleep', sleep or (lambda seconds: None)), \
+                mock.patch.object(sys, 'argv', ['pr-wait', *argv]), contextlib.redirect_stdout(out):
+            code = pw.main()
+        return code, out.getvalue()
+
+    def test_the_file_of_a_run(self):
+        fake = FakeGitHub([('CI / Arch', 'COMPLETED', 'SUCCESS'), ('CI / Lint', 'IN_PROGRESS', None)])
+        seen = []
+
+        def sleep(seconds):
+            # Between two rounds: read the file as another process reads it, then let the last check pass.
+            if seconds == 7:
+                seen.append(pw.read_states())
+                fake.graphql = fake.rest_runs = GREEN
+
+        code, out = self.run_main(fake, ['--merge', '--interval', '7', 'o/r#1'], sleep)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(seen[0]), 1)
+        run = seen[0][0]
+        self.assertEqual((run['pid'], run['merge'], run['in_order']), (os.getpid(), True, False))
+        self.assertEqual(run['pid_start'], pw.pid_start(os.getpid()))
+        self.assertEqual(run['prs'], [{'pr': 'r#1', 'owner': 'o', 'repo': 'r', 'number': 1, 'head': HEAD,
+                                       'checks_passed': 1, 'checks_total': 2, 'result': None,
+                                       'waits_for_merge': True}])
+        # The run removes its file when it ends.
+        self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(pw.read_states(), [])
+
+    def test_the_result_is_in_the_file_before_the_run_ends(self):
+        fake = FakeGitHub(GREEN)
+        written = []
+        real = pw.StateFile.write
+
+        def write(state_file, result):
+            real(state_file, result)
+            written.append(pw.read_states())
+
+        with mock.patch.object(pw.StateFile, 'write', write):
+            code, out = self.run_main(fake, ['--interval', '0', 'o/r#1'])
+        self.assertEqual(code, 0, out)
+        last = written[-1][0]['prs'][0]
+        self.assertEqual((last['result'], last['checks_passed'], last['checks_total'], last['waits_for_merge']),
+                         ('passed', 4, 4, False))
+        self.assertFalse(written[-1][0]['merge'])
+
+    def test_the_file_goes_when_the_run_fails(self):
+        def broken(*args):
+            raise RuntimeError('gh broke')
+
+        with self.assertRaises(RuntimeError):
+            self.run_main(broken, ['o/r#1'])
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_a_state_directory_that_cannot_be_made_does_not_stop_the_wait(self):
+        blocker = os.path.join(STATE_HOME, 'a-file')
+        with open(blocker, 'w', encoding='utf-8'):
+            pass
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {'XDG_STATE_HOME': blocker}), contextlib.redirect_stderr(err):
+            code, out = self.run_main(FakeGitHub(GREEN), ['--interval', '0', 'o/r#1'])
+        self.assertEqual(code, 0, out)
+        self.assertIn('r#1: passed', out)
+        self.assertIn('no state file', err.getvalue())
+
+    def write_file(self, pid):
+        os.makedirs(self.dir, exist_ok=True)
+        path = os.path.join(self.dir, f'{pid}.json')
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump({'pid': pid, 'pid_start': 1, 'since': 1.0, 'updated': 1.0, 'merge': True, 'in_order': False,
+                       'prs': [{'pr': 'r#9', 'owner': 'o', 'repo': 'r', 'number': 9, 'head': HEAD,
+                                'checks_passed': 0, 'checks_total': 3, 'result': None, 'waits_for_merge': True}]}, f)
+        return path
+
+    def test_a_reader_ignores_a_file_with_no_lock(self):
+        path = self.write_file(os.getpid())
+        self.assertEqual(pw.read_states(), [])
+        fd = os.open(path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual([run['prs'][0]['pr'] for run in pw.read_states()], ['r#9'])
+        finally:
+            os.close(fd)
+        self.assertEqual(pw.read_states(), [])
+
+    def test_a_reader_ignores_a_file_that_is_not_a_state(self):
+        os.makedirs(self.dir)
+        path = os.path.join(self.dir, f'{os.getpid()}.json')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('{"pid": 1')
+        fd = os.open(path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with mock.patch.object(pw.time, 'sleep'):
+                self.assertEqual(pw.read_states(), [])
+        finally:
+            os.close(fd)
+
+    def test_a_run_removes_the_files_of_dead_runs(self):
+        gone = subprocess.Popen(['true'])
+        gone.wait()
+        dead = self.write_file(gone.pid)
+        # The file of a live process stays: its run can be about to lock it.
+        live = self.write_file(os.getppid())
+        code, out = self.run_main(FakeGitHub(GREEN), ['--interval', '0', 'o/r#1'])
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(dead))
+        self.assertTrue(os.path.exists(live))
+
+    def test_status(self):
+        path = self.write_file(os.getpid())
+        fd = os.open(path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            out = io.StringIO()
+            with mock.patch.object(sys, 'argv', ['pr-wait', '--status', '--json']), contextlib.redirect_stdout(out):
+                self.assertEqual(pw.main(), 0)
+            self.assertEqual(json.loads(out.getvalue())['runs'][0]['prs'][0]['checks_total'], 3)
+            out = io.StringIO()
+            with mock.patch.object(sys, 'argv', ['pr-wait', '--status']), contextlib.redirect_stdout(out):
+                self.assertEqual(pw.main(), 0)
+            self.assertIn('r#9: waiting, 0/3 checks passed', out.getvalue())
+        finally:
+            os.close(fd)
+        out = io.StringIO()
+        with mock.patch.object(sys, 'argv', ['pr-wait', '--status']), contextlib.redirect_stdout(out):
+            self.assertEqual(pw.main(), 0)
+        self.assertEqual(out.getvalue(), 'no pr-wait runs\n')
 
 
 if __name__ == '__main__':

@@ -37,8 +37,8 @@ development only. `packaging` owns releases, rebuild watching and CI images, and
 | `LICENSES/` | The license texts (REUSE): `GPL-3.0-or-later` for this repo's code, `CC0-1.0` for its configuration, and `LGPL-2.1-or-later`, which `tools/new-repo` copies into a library repository with the other two |
 | `tools/new-repo`, `templates/` (except `afterglow-package/`) | A new library repository or program, generated from the templates with every convention, and registered here (`phosphor-works:new-repo`) |
 | `tools/new-package`, `templates/afterglow-package/` | A new Afterglow package (`package.json`, the entry module, a README with the release steps, and a check of what `afterglow pkg add` refuses), generated from the template. `tools/test_new_package.py` tests it |
-| `tools/run-slot` | Runs a build, a test run or a measurement in one of the 2 build slots of the machine, inside a 20 GB memory cap (`--exclusive` takes both slots for a measurement) |
-| `tools/pr-wait` | Waits for the checks of pull requests, fails fast on the first failure, and rebase-merges them when green (`--merge`, `--in-order` for a change set). `tools/test_pr_wait.py` tests it |
+| `tools/run-slot` | Runs a build, a test run or a measurement in one of the 2 build slots of the machine, inside a 20 GB memory cap (`--exclusive` takes both slots for a measurement). `--status` shows who holds each slot and who waits (`--json` for programs), and `--free N` stops the run that holds slot N. `tools/test_run_slot.py` tests it |
+| `tools/pr-wait` | Waits for the checks of pull requests, fails fast on the first failure, and rebase-merges them when green (`--merge`, `--in-order` for a change set). Each run keeps a state file, which `--status` shows (`--json` for programs). `tools/test_pr_wait.py` tests it |
 | `tools/change` | Change sets: the branch in a worktree of each repo (`../.worktrees/<set>/<repo>`), the linked pull requests, the status of the set, moving a pin in every repo of the set, the superbuild of the set. `tools/test_change.py` tests `push` |
 | `tools/sync`, `sync/` | The files every repo holds the same (`.clang-format`, `.editorconfig`, the check that no library repo names an app (`tools/check-app-names.py`), the generated `CMakePresets.json`, the shared block of each CLAUDE.md from `sync/claude-header.md`, each `CONTRIBUTING.md` from `sync/CONTRIBUTING.md` with the license table of the repo), the check that each repo's `lefthook.yml` pulls the shared hooks, the workspace tag (`ref`) that every repo uses the shared CI and hooks at, the address of the repositories (`forge`) that each pin file gives `PHOSPHOR_FORGE` as its default, the check that a repo pins the same commits as the libraries it pins, the check that each recipe of a repository bundles only archives that those pins name, and the check that no recipe of `packaging` names an archive. `tools/sync --check` reports drift, nightly too |
 | `lefthook/common.yml` | The shared git hooks: clang-format, qmlformat, the Conventional Commits check |
@@ -67,6 +67,12 @@ Before a pull request that changes the plugins, run `claude plugin validate .` a
 `claude plugin validate plugins/<plugin>`, `python3 -I plugins/phosphor-works/hooks/guard/test_guard.py`,
 `python3 -I plugins/phosphor-works/hooks/test_agy_hook.py`, `python3 -I tools/test_agy_setup.py`, and
 `sh plugins/phosphor-works/hooks/lessons/lessons.sh check`. The Plugins workflow runs the tests and checks.
+
+### The tools
+
+Before a pull request that changes `tools/run-slot`, run `python3 -I tools/test_run_slot.py` on a machine with a
+user systemd. Its scope cases skip where `systemd-run --user --scope` does not work, so the Plugins workflow can
+run only its lock cases.
 
 ## Rules
 
