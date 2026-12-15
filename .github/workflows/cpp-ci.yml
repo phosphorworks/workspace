@@ -28,6 +28,8 @@
 #     renderer. Each test run gets a private XDG_RUNTIME_DIR. The jobs build
 #     with every core of the runner and link with mold. With `ci-images`
 #     the jobs run in the suite's CI images from the packaging repository.
+#     With `udmabuf`, the container mounts `/dev/udmabuf` from the runner so
+#     software dma-buf tests can allocate buffers.
 #   * Lint: clang-format and qmlformat over every tracked C++ and QML file.
 #   * Nix, where the repository has a flake: `nix flake check` (the package
 #     with its tests in the sandbox), the package, `nix-verify` on the
@@ -127,6 +129,12 @@ on:
           package lists must hold xorg-server-xvfb (Arch) and xorg-x11-server-Xvfb (Fedora), and Mesa.
         type: boolean
         default: false
+      udmabuf:
+        description: >-
+          Pass --device /dev/udmabuf to the build containers so Mesa lavapipe exposes
+          VK_EXT_image_drm_format_modifier and dma-buf tests run in CI.
+        type: boolean
+        default: false
       repository:
         description: >-
           The repository (owner/name) that the jobs check out in place of the caller's, at `ref`. The jobs
@@ -209,6 +217,7 @@ jobs:
         ${{ inputs.ci-images
             && (matrix.distro == 'fedora' && format('ghcr.io/phosphorworks/ci-fedora:{0}', inputs.fedora-version) || 'ghcr.io/phosphorworks/ci-arch:latest')
             || (matrix.distro == 'fedora' && format('fedora:{0}', inputs.fedora-version) || 'archlinux:latest') }}
+      options: ${{ inputs.udmabuf && '--device /dev/udmabuf' || '' }}
     env:
       PRESET: ${{ inputs.preset }}
       INSTALL: ${{ matrix.distro == 'fedora' && 'dnf install -y' || 'pacman -S --noconfirm --needed' }}
