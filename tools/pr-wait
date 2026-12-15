@@ -8,6 +8,7 @@
   tools/pr-wait --merge --in-order PR... merge them one after the other, in the given order
                                          (a change set: libraries first), and stop at the first one
                                          that does not merge
+  tools/pr-wait --status [--json]        the runs of pr-wait on this machine, from their state files
 
 A PR is REPO#N (a phosphor-works repository), OWNER/REPO#N, or a pull request URL.
 
@@ -65,6 +66,20 @@ Before the first round, the tool runs `git fetch origin main` in the checkout th
 stops with an error when the checkout does not contain the last commit on origin/main that
 changed tools/pr-wait: a stale copy can lack a fix that prevents an untested merge.
 
+While it runs, the tool keeps a state file, $XDG_STATE_HOME/phosphor-works/pr-wait/PID.json
+(~/.local/state without XDG_STATE_HOME), and holds a lock (flock) on it:
+
+  pid, pid_start   the run, and the start time of its pid in clock ticks since boot
+  since, updated   seconds since the epoch: the start of the run and the last change of the file
+  merge, in_order  whether the run merges, and in the given order
+  prs              one entry for each PR: pr (REPO#N), owner, repo, number, head (the commit of the
+                   checks), checks_passed and checks_total, result (null while the PR waits) and
+                   waits_for_merge (the run will merge it, and it has no result yet)
+
+The file is valid only while its lock is held. A reader ignores a file with no lock: its run ended
+without removing it. A run removes its file when it ends, and the files of dead runs when it starts.
+--status prints the valid files, and --status --json prints them as {"runs": [...]}.
+
 Exit status: 0 when every PR passed or merged, 1 when one failed, 2 when one has a
 conflict, is a draft, closed, unmergeable or not-mine (or was stopped), 3 on a timeout, 4 when
 the copy of the tool is stale.
@@ -76,6 +91,7 @@ Needs an authenticated gh.
 import argparse
 import base64
 import calendar
+import fcntl
 import json
 import os
 import re
@@ -391,7 +407,154 @@ def stale_copy(path, fetch=True):
             f'Update the checkout (on main: git -C {top} pull --ff-only), or run the tool from an up-to-date one.')
 
 
+def state_dir():
+    base = os.environ.get('XDG_STATE_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'state')
+    return os.path.join(base, 'phosphor-works', 'pr-wait')
+
+
+def pid_start(pid):
+    """The start time of a pid in clock ticks since boot, or None when no such process runs."""
+    try:
+        with open(f'/proc/{pid}/stat', encoding='utf-8', errors='replace') as f:
+            return int(f.read().rsplit(')', 1)[-1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def is_locked(path):
+    """Whether a process holds a flock on the file at path."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+class StateFile:
+    """The state file of this run. The run holds a lock on it from start() to close()."""
+
+    def __init__(self, prs, names, merge, in_order):
+        self.prs, self.names = prs, names
+        self.head = {'pid': os.getpid(), 'pid_start': pid_start(os.getpid()), 'since': time.time(),
+                     'merge': merge, 'in_order': in_order}
+        self.checks = {}
+        self.path, self.fd = os.path.join(state_dir(), f'{os.getpid()}.json'), None
+
+    def start(self):
+        os.makedirs(state_dir(), exist_ok=True)
+        remove_dead_states()
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        self.write({})
+
+    def seen(self, p, head, found):
+        self.checks[p] = (head, sum(1 for _, state, _ in found if state in PASSED), len(found))
+
+    def write(self, result):
+        """Writes the file again, with the results so far. The text replaces the old one in place,
+        because a new file would not have the lock."""
+        if self.fd is None:
+            return
+        rows = []
+        for p in self.prs:
+            head, passed, total = self.checks.get(p, ('', 0, 0))
+            rows.append({'pr': self.names[p], 'owner': p[0], 'repo': p[1], 'number': p[2], 'head': head,
+                         'checks_passed': passed, 'checks_total': total, 'result': result.get(p),
+                         'waits_for_merge': self.head['merge'] and p not in result})
+        text = json.dumps(dict(self.head, updated=time.time(), prs=rows)).encode()
+        os.pwrite(self.fd, text, 0)
+        os.ftruncate(self.fd, len(text))
+
+    def close(self):
+        if self.fd is None:
+            return
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+        os.close(self.fd)
+        self.fd = None
+
+    def drop(self):
+        """Ends the use of the file after a failed start()."""
+        if self.fd is not None:
+            os.close(self.fd)
+        self.fd = None
+
+
+def state_files():
+    try:
+        names = os.listdir(state_dir())
+    except OSError:
+        return []
+    return [os.path.join(state_dir(), name) for name in names if name[:-5].isdigit() and name.endswith('.json')]
+
+
+def remove_dead_states():
+    """Removes the state files that no process holds and whose pid is gone."""
+    for path in state_files():
+        pid = int(os.path.basename(path)[:-5])
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if pid_start(pid) is None:
+                os.unlink(path)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def read_states():
+    """The state of each run that holds the lock of its file, oldest first."""
+    runs = []
+    for path in state_files():
+        if not is_locked(path):
+            continue
+        # The run can write the file between two reads of it: read it again when the text is cut.
+        for _ in range(3):
+            try:
+                with open(path, encoding='utf-8') as f:
+                    run = json.load(f)
+            except OSError:
+                break
+            except ValueError:
+                time.sleep(0.05)
+                continue
+            if isinstance(run, dict) and isinstance(run.get('prs'), list):
+                runs.append(run)
+            break
+    return sorted(runs, key=lambda run: (run.get('since') or 0, run.get('pid') or 0))
+
+
+def print_states(runs):
+    if not runs:
+        print('no pr-wait runs')
+    for run in runs:
+        mode = ('merges in order' if run.get('in_order') else 'merges') if run.get('merge') else 'waits'
+        print(f"pid {run.get('pid')} {mode}:")
+        for row in run['prs']:
+            print(f"    {row.get('pr')}: {row.get('result') or 'waiting'}, "
+                  f"{row.get('checks_passed')}/{row.get('checks_total')} checks passed")
+
+
 def main():
+    if sys.argv[1:] in (['--status'], ['--status', '--json']):
+        runs = read_states()
+        if sys.argv[2:]:
+            print(json.dumps({'runs': runs}, indent=2))
+        else:
+            print_states(runs)
+        return 0
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     parser.add_argument('prs', nargs='+', metavar='PR')
@@ -418,6 +581,24 @@ def main():
 
     prs = [parse(p) for p in args.prs]
     names = {p: f'{p[1]}#{p[2]}' for p in prs}
+    state_file = StateFile(prs, names, args.merge, args.in_order)
+    try:
+        state_file.start()
+    except OSError as error:
+        # The file only describes the run: the wait goes on without it.
+        print(f'pr-wait: no state file ({error})', file=sys.stderr, flush=True)
+        state_file.drop()
+    try:
+        result = wait(args, prs, names, state_file)
+    finally:
+        state_file.close()
+    worst = max(EXIT[s] for s in result.values())
+    print(f'{time.strftime("%H:%M:%S")} done: ' + ', '.join(f'{names[p]} {result[p]}' for p in prs), flush=True)
+    return worst
+
+
+def wait(args, prs, names, state_file):
+    """Runs the rounds until every PR has a result. Returns {pr: result}."""
     result, seen_check, has_pr_ci, shown, most_seen = {}, {}, {}, {}, {}
     start = time.monotonic()
     while True:
@@ -431,6 +612,7 @@ def main():
                 print(f'{now} {names[p]}: GitHub did not answer ({found}); trying again', flush=True)
                 continue
             head = pr.get('headRefOid') or ''
+            state_file.seen(p, head, found)
             if found:
                 seen_check[p] = True
             seen = (p, head)
@@ -482,6 +664,7 @@ def main():
                         print(f'{now} {names[p]}: merge refused: {" ".join(why)}', flush=True)
                         state = 'unmergeable'
             result[p] = state
+            state_file.seen(p, head, found)
             print(f'{now} {names[p]}: {state}', flush=True)
             if state == 'failed':
                 for name, check_state, link in found:
@@ -494,6 +677,7 @@ def main():
                 for q in prs:
                     result.setdefault(q, 'stopped')
                 break
+        state_file.write(result)
         if len(result) == len(prs):
             break
         if time.monotonic() - start > args.timeout:
@@ -501,10 +685,8 @@ def main():
                 result.setdefault(p, 'timeout')
             break
         time.sleep(args.interval)
-
-    worst = max(EXIT[s] for s in result.values())
-    print(f'{time.strftime("%H:%M:%S")} done: ' + ', '.join(f'{names[p]} {result[p]}' for p in prs), flush=True)
-    return worst
+    state_file.write(result)
+    return result
 
 
 if __name__ == '__main__':

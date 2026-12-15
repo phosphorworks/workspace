@@ -1,0 +1,397 @@
+# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests of tools/run-slot: the holder and waiter records, --status and --free.
+
+  python3 -I tools/test_run_slot.py
+
+The lock cases run everywhere: a fake systemd-run on PATH starts the command with no scope. The
+scope cases need a user systemd (`systemd-run --user --scope`) and skip without one. Every case
+uses a temporary HOME, so it never sees the slots of the machine.
+"""
+
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUN_SLOT = os.path.join(HERE, 'run-slot')
+REAL_PATH = os.environ.get('PATH', '/usr/bin:/bin')
+loader = importlib.machinery.SourceFileLoader('run_slot', RUN_SLOT)
+rs = importlib.util.module_from_spec(importlib.util.spec_from_loader('run_slot', loader))
+loader.exec_module(rs)
+
+
+def has_user_systemd():
+    if not shutil.which('systemd-run'):
+        return False
+    try:
+        return subprocess.run(['systemd-run', '--user', '--scope', '--quiet', '--collect', 'true'],
+                              capture_output=True, check=False, timeout=30).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+USER_SYSTEMD = has_user_systemd()
+
+
+class Slots(unittest.TestCase):
+    fake_scope = True
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix='run-slot-test-')
+        self.dir = os.path.join(self.home, '.cache', 'phosphor-works-tmp')
+        self.procs = []
+        self.env = dict(os.environ, HOME=self.home, PHOSPHOR_BUILD_SLOTS='2')
+        self.env.pop('RUN_SLOT_HOLDER', None)
+        if self.fake_scope:
+            fake = os.path.join(self.home, 'bin')
+            os.makedirs(fake)
+            path = os.path.join(fake, 'systemd-run')
+            with open(path, 'w', encoding='utf-8') as f:
+                # Everything after "--" is the command.
+                f.write('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+            os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+            self.env['PATH'] = fake + os.pathsep + REAL_PATH
+
+    def tearDown(self):
+        for proc in self.procs:
+            if not self.fake_scope:
+                # The scope of a run has the pid of the run in its name: stop what is left of it.
+                subprocess.run(['systemctl', '--user', 'stop', f'run-slot-*-{proc.pid}-*.scope'],
+                               capture_output=True, check=False, timeout=120)
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def start(self, *args, holder=None):
+        env = dict(self.env)
+        if holder:
+            env['RUN_SLOT_HOLDER'] = holder
+        proc = subprocess.Popen([sys.executable, '-I', RUN_SLOT, *args], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs.append(proc)
+        return proc
+
+    def tool(self, *args):
+        return subprocess.run([sys.executable, '-I', RUN_SLOT, *args], env=self.env, capture_output=True,
+                              text=True, check=False, timeout=180)
+
+    def status(self):
+        result = self.tool('--status', '--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def until(self, test, what, seconds=15):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            state = self.status()
+            if test(state):
+                return state
+            time.sleep(0.1)
+        self.fail(f'{what}: {self.status()}')
+
+    def held(self, state):
+        return [slot for slot in state['slots'] if slot['state'] == 'held']
+
+
+class LockCases(Slots):
+    def test_free_at_first(self):
+        state = self.status()
+        self.assertEqual([slot['state'] for slot in state['slots']], ['free', 'free'])
+        self.assertEqual(state['waiters'], [])
+
+    def test_two_holders_and_a_waiter(self):
+        one = self.start('sleep', '60', holder='alpha')
+        self.until(lambda s: len(self.held(s)) == 1, 'the first run holds no slot')
+        two = self.start('sleep', '61', holder='beta')
+        state = self.until(lambda s: len(self.held(s)) == 2, 'the second run holds no slot')
+        by_pid = {slot['pid']: slot for slot in state['slots']}
+        self.assertEqual(by_pid[one.pid]['holder'], 'alpha')
+        self.assertEqual(by_pid[one.pid]['command'], ['sleep', '60'])
+        self.assertEqual(by_pid[two.pid]['holder'], 'beta')
+        self.assertEqual(by_pid[one.pid]['cwd'], os.getcwd())
+        self.assertFalse(by_pid[one.pid]['exclusive'])
+
+        three = self.start('sleep', '62', holder='gamma')
+        state = self.until(lambda s: len(s['waiters']) == 1, 'the third run is no waiter')
+        self.assertEqual(state['waiters'][0]['pid'], three.pid)
+        self.assertEqual(state['waiters'][0]['holder'], 'gamma')
+        self.assertEqual(state['waiters'][0]['command'], ['sleep', '62'])
+        text = self.tool('--status').stdout
+        self.assertIn('alpha', text)
+        self.assertIn('gamma (pid', text)
+
+        # The waiter takes the slot of a holder that ends, and its waiter file goes.
+        one.send_signal(signal.SIGTERM)
+        state = self.until(lambda s: three.pid in [slot.get('pid') for slot in self.held(s)],
+                           'the waiter did not take the free slot')
+        self.assertEqual(state['waiters'], [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, f'wait.{three.pid}.json')))
+
+    def test_a_dead_waiter_counts_for_nothing(self):
+        os.makedirs(self.dir)
+        gone = subprocess.Popen(['true'])
+        gone.wait()
+        path = os.path.join(self.dir, f'wait.{gone.pid}.json')
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump({'pid': gone.pid, 'pid_start': 1, 'command': ['make'], 'cwd': '/', 'since': 1.0,
+                       'holder': 'ghost', 'exclusive': False}, f)
+        self.assertEqual(self.status()['waiters'], [])
+        # The next run that waits removes the file.
+        self.start('sleep', '60')
+        self.start('sleep', '60')
+        self.until(lambda s: len(self.held(s)) == 2, 'two runs hold no slots')
+        self.start('sleep', '60')
+        self.until(lambda s: len(s['waiters']) == 1, 'the third run is no waiter')
+        self.assertFalse(os.path.exists(path))
+
+    def test_a_waiter_file_with_a_live_pid_and_no_lock_counts_for_nothing(self):
+        os.makedirs(self.dir)
+        path = os.path.join(self.dir, f'wait.{os.getpid()}.json')
+        # The pid and its start time are right, so only the missing lock rejects the record.
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump({'pid': os.getpid(), 'pid_start': rs.pid_start(os.getpid()), 'command': ['make'],
+                       'cwd': '/', 'since': 1.0, 'holder': 'me', 'exclusive': False}, f)
+        self.assertEqual(self.status()['waiters'], [])
+        fd = os.open(path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual([waiter['holder'] for waiter in self.status()['waiters']], ['me'])
+        finally:
+            os.close(fd)
+
+    def test_a_stale_record_counts_for_nothing(self):
+        os.makedirs(self.dir)
+        with open(os.path.join(self.dir, 'build.lock'), 'w', encoding='utf-8'):
+            pass
+        with open(os.path.join(self.dir, 'slot.1.json'), 'w', encoding='utf-8') as f:
+            json.dump({'pid': os.getpid(), 'pid_start': 1, 'unit': 'run-slot-1-1-1.scope', 'command': ['make'],
+                       'cwd': '/', 'since': 1.0, 'holder': 'old', 'exclusive': False}, f)
+        self.assertEqual(self.status()['slots'][0], {'slot': 1, 'state': 'free'})
+        self.assertEqual(self.tool('--free', '1').returncode, 0)
+
+    def test_a_reused_pid_does_not_confirm_a_record(self):
+        run = self.start('sleep', '60', holder='alpha')
+        self.until(lambda s: len(self.held(s)) == 1, 'the run holds no slot')
+        path = os.path.join(self.dir, 'slot.1.json')
+        with open(path, encoding='utf-8') as f:
+            record = json.load(f)
+        self.assertEqual(record['pid'], run.pid)
+        # The same pid with another start time is another process.
+        record['pid_start'] += 1
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(record, f)
+        slot = self.status()['slots'][0]
+        self.assertEqual(slot['state'], 'unknown')
+        self.assertEqual(slot['pid'], run.pid)
+        result = self.tool('--free', '1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nothing stopped', result.stderr)
+        self.assertIsNone(run.poll())
+
+    def test_a_record_of_another_pid_does_not_confirm(self):
+        run = self.start('sleep', '60')
+        self.until(lambda s: len(self.held(s)) == 1, 'the run holds no slot')
+        path = os.path.join(self.dir, 'slot.1.json')
+        with open(path, encoding='utf-8') as f:
+            record = json.load(f)
+        # A live pid with its right start time, which does not hold the lock.
+        record['pid'], record['pid_start'] = os.getpid(), rs.pid_start(os.getpid())
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(record, f)
+        self.assertEqual(self.status()['slots'][0]['state'], 'unknown')
+        self.assertIsNone(run.poll())
+
+    def test_status_takes_no_slot_lock(self):
+        # A reader that locked a free slot for a moment would make a run skip it.
+        os.makedirs(self.dir)
+        lock = os.path.join(self.dir, 'build.lock')
+        with open(lock, 'w', encoding='utf-8'):
+            pass
+        with mock.patch.object(rs.fcntl, 'flock', side_effect=AssertionError('a reader took a lock')), \
+                mock.patch.dict(os.environ, {'HOME': self.home}):
+            self.assertEqual([slot['state'] for slot in rs.status(self.dir)['slots']], ['free', 'free'])
+            self.assertFalse(rs.slot_locked(lock))
+
+    def test_the_command_keeps_the_default_signals(self):
+        # Python ignores SIGPIPE and SIGXFSZ. A command that inherits that does not end on a closed pipe.
+        launcher = ['env', '--default-signal=PIPE,XFSZ', sys.executable, '-I', RUN_SLOT]
+        result = subprocess.run([*launcher, 'grep', 'SigIgn', '/proc/self/status'], env=self.env,
+                                capture_output=True, text=True, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ignored = int(result.stdout.split()[1], 16)
+        self.assertEqual(ignored & (1 << (signal.SIGPIPE - 1) | 1 << (signal.SIGXFSZ - 1)), 0, result.stdout)
+
+    def test_a_plain_flock_holds_a_slot_with_no_record(self):
+        os.makedirs(self.dir)
+        fd = os.open(os.path.join(self.dir, 'build.lock'), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            slot = self.status()['slots'][0]
+            self.assertEqual((slot['state'], slot['pid']), ('unknown', os.getpid()))
+            self.assertIn('held with no record', self.tool('--status').stdout)
+            self.assertEqual(self.tool('--free', '1').returncode, 1)
+            # A run takes the other slot.
+            run = self.start('sleep', '60')
+            state = self.until(lambda s: len(self.held(s)) == 1, 'the run holds no slot')
+            self.assertEqual(self.held(state)[0]['slot'], 2)
+            self.assertEqual(self.held(state)[0]['pid'], run.pid)
+        finally:
+            os.close(fd)
+
+    def test_a_lock_that_only_a_child_of_its_taker_holds_is_not_free(self):
+        os.makedirs(self.dir)
+        lock = os.path.join(self.dir, 'build.lock')
+        # The taker locks the file, starts a child that keeps the descriptor, and ends.
+        taker = ('import fcntl, os, subprocess, sys\n'
+                 'fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o644)\n'
+                 'fcntl.flock(fd, fcntl.LOCK_EX)\n'
+                 'child = subprocess.Popen(["sleep", "60"], pass_fds=[fd], stdout=subprocess.DEVNULL,\n'
+                 '                         stderr=subprocess.DEVNULL)\n'
+                 'print(child.pid, flush=True)\n')
+        result = subprocess.run([sys.executable, '-I', '-c', taker, lock], capture_output=True, text=True,
+                                check=True, timeout=30)
+        child = int(result.stdout)
+        try:
+            self.assertEqual(self.status()['slots'][0]['state'], 'unknown')
+            self.assertEqual(self.tool('--free', '1').returncode, 1)
+        finally:
+            os.kill(child, signal.SIGTERM)
+        self.until(lambda s: s['slots'][0]['state'] == 'free', 'the slot is not free after the child ended')
+
+    def test_an_exclusive_run_holds_every_slot_and_free_refuses_it(self):
+        run = self.start('--exclusive', 'sleep', '60', holder='measure')
+        state = self.until(lambda s: len(self.held(s)) == 2, 'the exclusive run does not hold both slots')
+        self.assertTrue(all(slot['exclusive'] and slot['pid'] == run.pid for slot in state['slots']))
+        result = self.tool('--free', '1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('exclusive', result.stderr)
+        self.assertIsNone(run.poll())
+
+    def test_an_exclusive_run_waits_for_the_holders(self):
+        one = self.start('sleep', '60')
+        self.until(lambda s: len(self.held(s)) == 1, 'the run holds no slot')
+        measure = self.start('--exclusive', 'sleep', '60')
+        state = self.until(lambda s: len(s['waiters']) == 1, 'the exclusive run is no waiter')
+        self.assertTrue(state['waiters'][0]['exclusive'])
+        one.send_signal(signal.SIGTERM)
+        state = self.until(lambda s: len(self.held(s)) == 2 and not s['waiters'],
+                           'the exclusive run did not take the slots')
+        self.assertEqual({slot['pid'] for slot in state['slots']}, {measure.pid})
+
+    def test_arguments(self):
+        self.assertEqual(self.tool().returncode, 2)
+        self.assertEqual(self.tool('--free').returncode, 2)
+        self.assertEqual(self.tool('--free', '3').returncode, 2)
+        self.assertEqual(self.tool('--free', 'x').returncode, 2)
+        self.assertEqual(self.tool('--status', '--xml').returncode, 2)
+        self.assertEqual(self.tool('--free', '2').returncode, 0)
+
+    def test_the_command_runs_and_gives_its_exit_status(self):
+        self.assertEqual(self.tool('sh', '-c', 'exit 7').returncode, 7)
+        self.assertEqual([slot['state'] for slot in self.status()['slots']], ['free', 'free'])
+
+
+@unittest.skipUnless(USER_SYSTEMD, 'needs systemd-run --user --scope')
+class ScopeCases(Slots):
+    fake_scope = False
+
+    def in_scope(self, state):
+        return len([slot for slot in self.held(state) if slot['idle_seconds'] is not None])
+
+    def test_the_scope_has_the_name_of_the_record(self):
+        run = self.start('sleep', '60')
+        # The record is there before systemd-run makes the scope. Until then the slot has no idle time.
+        state = self.until(lambda s: self.in_scope(s) == 1, 'the run is in no scope')
+        slot = self.held(state)[0]
+        self.assertEqual(slot['unit'], f"run-slot-1-{run.pid}-{slot['pid_start']}.scope")
+        with open(f'/proc/{run.pid}/cgroup', encoding='utf-8') as f:
+            self.assertTrue(f.read().strip().endswith('/' + slot['unit']))
+
+    def test_idle_time_grows_while_the_cpu_time_stands(self):
+        self.start('sleep', '60')
+        self.until(lambda s: self.in_scope(s) == 1, 'the run is in no scope')
+        # sleep can still use CPU time while it starts: wait for two equal samples.
+        self.until(lambda s: (self.held(s)[0]['idle_seconds'] or 0) >= 2, 'the idle time does not grow')
+
+    def test_idle_time_stays_zero_while_the_cpu_time_grows(self):
+        self.start('sh', '-c', 'while :; do :; done')
+        self.until(lambda s: self.in_scope(s) == 1, 'the run is in no scope')
+        for _ in range(3):
+            time.sleep(1.1)
+            self.assertEqual(self.held(self.status())[0]['idle_seconds'], 0)
+
+    def test_free_ends_one_run_only(self):
+        one = self.start('sh', '-c', 'sleep 60 & sleep 60 & wait')
+        self.until(lambda s: self.in_scope(s) == 1, 'the first run is in no scope')
+        two = self.start('sleep', '60')
+        self.until(lambda s: self.in_scope(s) == 2, 'the second run is in no scope')
+        waiter = self.start('sleep', '60')
+        self.until(lambda s: len(s['waiters']) == 1, 'the third run is no waiter')
+
+        result = self.tool('--free', '1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('stopped run-slot-1-', result.stdout)
+        one.wait(timeout=10)
+        self.assertIsNone(two.poll())
+        # The waiter takes the freed slot, and the other holder keeps its slot.
+        state = self.until(lambda s: not s['waiters'], 'the waiter did not take the freed slot')
+        self.assertEqual({slot['pid'] for slot in self.held(state)}, {two.pid, waiter.pid})
+
+    def test_free_does_not_blame_the_run_that_takes_the_freed_slot(self):
+        one = self.start('sleep', '60')
+        self.until(lambda s: self.in_scope(s) == 1, 'the first run is in no scope')
+        two = self.start('sleep', '60')
+        state = self.until(lambda s: self.in_scope(s) == 2, 'the second run is in no scope')
+        slot = next(entry['slot'] for entry in state['slots'] if entry['pid'] == one.pid)
+        # An exclusive waiter blocks on the lock itself, and has the slot the moment it is free.
+        measure = self.start('--exclusive', 'sleep', '60')
+        self.until(lambda s: len(s['waiters']) == 1, 'the exclusive run is no waiter')
+        if slot == 2:
+            # It waits on slot 1 first: free that one, so it then blocks on slot 2.
+            one, two = two, one
+            slot = 1
+        time.sleep(0.5)
+        result = self.tool('--free', str(slot))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('left the scope', result.stderr)
+        one.wait(timeout=10)
+        self.assertIsNone(two.poll())
+        self.assertIsNone(measure.poll())
+
+    def test_free_names_a_process_that_left_the_scope(self):
+        # The child moves to a scope of its own and keeps the slot descriptor.
+        leak = 'systemd-run --user --scope --quiet --collect sleep 60 & sleep 60'
+        run = self.start('sh', '-c', leak)
+        state = self.until(lambda s: self.in_scope(s) == 1, 'the run is in no scope')
+        unit, lock = state['slots'][0]['unit'], os.path.join(self.dir, 'build.lock')
+        end = time.monotonic() + 30
+        while not [pid for pid in rs.open_pids(lock) if rs.unit_of(pid) not in ('', unit)]:
+            self.assertLess(time.monotonic(), end, 'the child did not leave the scope')
+            time.sleep(0.1)
+        result = self.tool('--free', '1')
+        try:
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('left the scope: pid ', result.stderr)
+            run.wait(timeout=10)
+        finally:
+            for word in result.stderr.split('left the scope: pid ')[-1].split('.')[0].split(','):
+                if word.strip().isdigit():
+                    os.kill(int(word), signal.SIGTERM)
+        self.until(lambda s: s['slots'][0]['state'] == 'free', 'the slot is not free after the last holder ended')
+
+
+if __name__ == '__main__':
+    unittest.main()

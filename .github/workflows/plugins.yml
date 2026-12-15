@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Checks the Claude Code plugins on every change to them: the guard's tests,
-# the tests of tools/pr-wait (which the pr-wait skill runs), the shell scripts, and that every manifest and hooks file is valid JSON with
+# the tests of tools/pr-wait (which the pr-wait skill runs), the lock cases of tools/run-slot, the shell scripts, and that every manifest and hooks file is valid JSON with
 # the plugins the marketplace lists.
 
 name: Plugins
@@ -10,9 +10,9 @@ name: Plugins
 on:
   push:
     branches: [main]
-    paths: [".agents/**", ".claude-plugin/**", "plugins/**", "tools/agy-setup", "tools/test_agy_setup.py", "tools/setup", "tools/pr-wait", "tools/test_pr_wait.py", "tools/change", "tools/test_change.py", ".github/workflows/plugins.yml"]
+    paths: [".agents/**", ".claude-plugin/**", "plugins/**", "tools/agy-setup", "tools/test_agy_setup.py", "tools/setup", "tools/pr-wait", "tools/test_pr_wait.py", "tools/run-slot", "tools/test_run_slot.py", "tools/change", "tools/test_change.py", ".github/workflows/plugins.yml"]
   pull_request:
-    paths: [".agents/**", ".claude-plugin/**", "plugins/**", "tools/agy-setup", "tools/test_agy_setup.py", "tools/setup", "tools/pr-wait", "tools/test_pr_wait.py", "tools/change", "tools/test_change.py", ".github/workflows/plugins.yml"]
+    paths: [".agents/**", ".claude-plugin/**", "plugins/**", "tools/agy-setup", "tools/test_agy_setup.py", "tools/setup", "tools/pr-wait", "tools/test_pr_wait.py", "tools/run-slot", "tools/test_run_slot.py", "tools/change", "tools/test_change.py", ".github/workflows/plugins.yml"]
   workflow_dispatch:
 
 permissions:
@@ -37,6 +37,9 @@ jobs:
 
       - name: pr-wait tests
         run: python3 -I tools/test_pr_wait.py
+
+      - name: run-slot tests
+        run: python3 -I tools/test_run_slot.py
 
       - name: change tests
         run: python3 -I tools/test_change.py

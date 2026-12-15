@@ -63,6 +63,12 @@ build at the cap. Several sessions can work at the same time, so build slots lim
   both slots for the whole phase, so that no build of another session runs beside it and changes the numbers.
 - Slot 1 is the lock file `~/.cache/phosphor-works-tmp/build.lock`, so a session that still runs
   `flock ~/.cache/phosphor-works-tmp/build.lock <command>` takes slot 1 only.
+- `run-slot --status` shows the command, the directory and the holder name of each slot, and each run that waits.
+  The holder name is the text of `RUN_SLOT_HOLDER` in the environment of the run. A slot shows `idle 6m` when the
+  CPU time of its scope did not grow for 6 minutes, measured from one `--status` to the next, so the first
+  `--status` never shows it. `--status --json` prints the same for a program.
+- `run-slot --free N` stops the scope of the run that holds slot N, and nothing else. Use it only on a run of your
+  own session, or when the user asks. It refuses an `--exclusive` run. Never stop a build with `pkill` or `killall`.
 - Memory limits the job count, not the CPUs. Some test files need about 2.5 GB each to compile.
   - Use `-j12` for a Debug build.
   - Use `-j10` for a `relwithdebinfo` or `release` build, an `asan` build, or a whole Afterglow build with its tests.
