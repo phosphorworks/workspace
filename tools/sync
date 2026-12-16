@@ -32,7 +32,9 @@ sync/repos.json says what goes where:
   repository at a commit, in cmake/*Dependencies.cmake) that pins a third
   repository too must pin the same commit of that one: the first pin wins in
   the build, and the library was tested with its own. --check reads the
-  library's pins at the pinned commit from its sibling checkout. A pin that
+  library's pins at the pinned commit from its sibling checkout. Run from the
+  workspace worktree of a change set, it reads them from the main checkout of
+  each library that the set does not have. A pin that
   the library lists in a *_TEST_DEPS set is for its own tests or checks
   only, never reaches the consumer's build, and is not compared.
 - Recipes: each archive that a recipe of a repository names (flake.nix, the
@@ -142,6 +144,16 @@ def repos_of(spec):
 
 def repo_dir(name):
     return HERE if name == 'workspace' else ROOT / name
+
+
+def history_dir(name):
+    """A checkout of @p name to read commits from, or None: the sibling checkout, else the main checkout when this
+    workspace is the worktree of a change set (../.worktrees/SET/workspace) and the set has no worktree of
+    @p name. A worktree shares its commits with the main checkout."""
+    for root in (repo_dir(name), ROOT.parent.parent / name if ROOT.parent.name == '.worktrees' else None):
+        if root is not None and (root / '.git').exists():
+            return root
+    return None
 
 
 def presets(extra):
@@ -336,7 +348,9 @@ def sri(sha256):
 def archive_pins(repo, rev=None):
     """{name: {VERSION, FILE, SHA256}} of the pin file of @p repo, in its checkout or at commit @p rev. None when
     the checkout does not have @p rev."""
-    root = repo_dir(repo)
+    root = repo_dir(repo) if rev is None else history_dir(repo)
+    if root is None:
+        return None
     listing = subprocess.run(['git', '-C', str(root), 'ls-tree', '--name-only', rev or 'HEAD', 'cmake/'],
                              capture_output=True, text=True)
     if listing.returncode != 0:
@@ -372,7 +386,7 @@ def pinned_archives(repo):
         for dep, pin in pins.items():
             if 'FILE' in pin and 'SHA256' in pin:
                 out[pin['FILE']] = pin['SHA256']
-            if dep in all_repos() and (repo_dir(dep) / '.git').exists() and \
+            if dep in all_repos() and history_dir(dep) is not None and \
                     re.fullmatch(r'[0-9a-f]{40}', pin.get('VERSION', '')):
                 todo.append((dep, pin['VERSION']))
     return out
@@ -409,22 +423,35 @@ def recipe_problems(repo, root):
     return problems
 
 
-def pin_problems(repo, root):
-    """Each pin of @p repo that differs from the pin of the same repository in a library it pins."""
-    files = sorted((root / 'cmake').glob('*Dependencies.cmake'))
-    if not files:
-        return []
-    own = pins_of(files[0].read_text())
+def pin_problems(repo, root, text=None, fetch=False):
+    """Each pin of @p repo that differs from the pin of the same repository in a library it pins. @p text is the
+    pin file to check, else the one in the checkout @p root. With @p fetch, a library that does not have a pinned
+    commit fetches origin first."""
+    if text is None:
+        files = sorted((root / 'cmake').glob('*Dependencies.cmake'))
+        if not files:
+            return []
+        text = files[0].read_text()
+    own = pins_of(text)
     problems = []
     for lib, commit in own.items():
-        lib_root = repo_dir(lib) if lib in all_repos() else None
-        if lib_root is None or not (lib_root / '.git').exists():
+        lib_root = history_dir(lib) if lib in all_repos() else None
+        if lib_root is None:
             continue
+        has = ['git', '-C', str(lib_root), 'cat-file', '-e', f'{commit}^{{commit}}']
+        if fetch and subprocess.run(has, capture_output=True).returncode != 0:
+            try:
+                subprocess.run(['git', '-C', str(lib_root), 'fetch', '--quiet', 'origin'], capture_output=True,
+                               timeout=300)
+            except subprocess.TimeoutExpired:
+                pass
         listed = subprocess.run(['git', '-C', str(lib_root), 'ls-tree', '--name-only', commit, 'cmake/'],
                                 capture_output=True, text=True)
         names = [n for n in listed.stdout.split() if n.endswith('Dependencies.cmake')]
         if listed.returncode != 0:
-            problems.append(f'pins {lib} at {commit[:8]}, which its checkout does not have: fetch it')
+            problems.append(f'pins {lib} at {commit[:8]}, which origin does not have either. A pin names a commit '
+                            f'on origin/main' if fetch else
+                            f'pins {lib} at {commit[:8]}, which its checkout does not have. Fetch it')
             continue
         if not names:
             continue

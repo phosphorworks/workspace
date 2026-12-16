@@ -34,7 +34,8 @@ of order.
   repositories move, change it there. `-DPHOSPHOR_FORGE=<url>` fetches from another address that serves the same
   archives. `-DCPM_<library>_SOURCE=<dir>` builds an app against a local checkout before the pin moves.
   An app pins phosphor-libs at the commit that each library it builds pins, because the app's pin wins in the
-  build. `workspace/tools/sync --check` reports two pins that differ.
+  build. `workspace/tools/sync --check` reports two pins that differ, and `tools/change push` does not push a
+  repository that has them.
 - Each library repository has its own version, in `project()` of its `CMakeLists.txt` and in a `vX.Y.Z` tag, after
   [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the major version is 0, a change that breaks the
   API or the ABI increases the minor version, and any other release increases the patch version. Each library
