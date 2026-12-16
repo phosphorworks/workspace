@@ -34,8 +34,8 @@ of order.
   repositories move, change it there. `-DPHOSPHOR_FORGE=<url>` fetches from another address that serves the same
   archives. `-DCPM_<library>_SOURCE=<dir>` builds an app against a local checkout before the pin moves.
   An app pins phosphor-libs at the commit that each library it builds pins, because the app's pin wins in the
-  build. `workspace/tools/sync --check` reports two pins that differ, and `tools/change push` does not push a
-  repository that has them.
+  build. `workspace/tools/sync --check` reports two pins that differ, `tools/change push` does not push a
+  repository that has them, and the Pins job of the shared CI fails a pull request that has them.
 - Each library repository has its own version, in `project()` of its `CMakeLists.txt` and in a `vX.Y.Z` tag, after
   [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the major version is 0, a change that breaks the
   API or the ABI increases the minor version, and any other release increases the patch version. Each library
@@ -96,11 +96,12 @@ of order.
   `workspace/tools/sync` and `workspace/lefthook/common.yml`. Never change them in a repository: change them in
   `workspace` and run `tools/sync`. Every C++ repository has the presets `dev` (Debug, `build/`), `release`,
   `relwithdebinfo` and `asan`.
-- The C++ CI comes from `workspace/.github/workflows/cpp-ci.yml`. The `ci.yml` of a library, Afterglow or Lambent
-  only calls it with what differs (the pin file, the preset, the Nix package check). Change the jobs there, not in a
-  repository. A warning fails the build, and the lint checks every tracked C++ and QML file. PlasmaZones still has
-  its own `ci.yml`. Every repository uses the shared CI and hooks at one tag of `workspace`, which `tools/sync`
-  writes. A change to them reaches the repositories with a new tag and a change set.
+- The C++ CI comes from `workspace/.github/workflows/cpp-ci.yml`. The `ci.yml` of each C++ repository calls it with what
+  differs (the pin file, the preset, the Nix package check). Change the shared jobs in `cpp-ci.yml`, not in a
+  repository. PlasmaZones' `ci.yml` also has jobs of its own. A warning fails the build, the lint checks every tracked
+  C++ and QML file, and the Pins job checks that each pin agrees with the pins of the libraries. Every repository uses
+  the shared CI and hooks at one tag of `workspace`, which `tools/sync` writes. A change to them reaches the
+  repositories with a new tag and a change set.
 - Example programs live in `examples/` at the repository root, never inside a library or app directory. They are
   built only with an option that is off by default (`PHOSPHOR_LIBS_BUILD_EXAMPLES`,
   `PHOSPHOR_SHELL_LIBS_BUILD_EXAMPLES`), so CI and the apps never build them. A test that needs an example builds it

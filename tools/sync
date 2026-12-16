@@ -9,6 +9,9 @@
   tools/sync --check --repo NAME --documents KIND
                              also check the documents of NAME, a README of
                              shape KIND, when "documents" does not list it
+  tools/sync --pins FILE     only check that the pin file FILE pins the same
+                             commits as the libraries that it pins, fetched
+                             from "forge" (the pins job of cpp-ci.yml)
 
 sync/repos.json says what goes where:
 - "files": files copied as they are (.clang-format, .editorconfig, the
@@ -34,7 +37,9 @@ sync/repos.json says what goes where:
   the build, and the library was tested with its own. --check reads the
   library's pins at the pinned commit from its sibling checkout. Run from the
   workspace worktree of a change set, it reads them from the main checkout of
-  each library that the set does not have. A pin that
+  each library that the set does not have. --pins FILE reads them from the
+  forge instead, in a shallow partial clone of each library: the CI of every
+  pull request runs it, and a runner has no sibling checkouts. A pin that
   the library lists in a *_TEST_DEPS set is for its own tests or checks
   only, never reaches the consumer's build, and is not compared.
 - Recipes: each archive that a recipe of a repository names (flake.nix, the
@@ -70,9 +75,11 @@ repository. A repository never edits these files itself.
 import argparse
 import base64
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -423,21 +430,33 @@ def recipe_problems(repo, root):
     return problems
 
 
-def pin_problems(repo, root, text=None, fetch=False):
-    """Each pin of @p repo that differs from the pin of the same repository in a library it pins. @p text is the
-    pin file to check, else the one in the checkout @p root. With @p fetch, a library that does not have a pinned
-    commit fetches origin first."""
-    if text is None:
-        files = sorted((root / 'cmake').glob('*Dependencies.cmake'))
-        if not files:
-            return []
-        text = files[0].read_text()
-    own = pins_of(text)
-    problems = []
-    for lib, commit in own.items():
+class PinUnreadable(Exception):
+    """A library's pin file at a pinned commit cannot be read. The message says why."""
+
+
+def pin_file_at(git_dir, commit, env=None, timeout=None):
+    """The pin file (cmake/*Dependencies.cmake) of the git repository @p git_dir at @p commit, '' when it has none.
+    None when @p git_dir does not have @p commit or cannot read the file (in a partial clone, the fetch of its blob
+    can fail). @p env and @p timeout go to each git command, and a timeout raises subprocess.TimeoutExpired."""
+    listed = subprocess.run(['git', '-C', str(git_dir), 'ls-tree', '--name-only', commit, 'cmake/'],
+                            capture_output=True, text=True, env=env, timeout=timeout)
+    if listed.returncode != 0:
+        return None
+    names = [n for n in listed.stdout.split() if n.endswith('Dependencies.cmake')]
+    if not names:
+        return ''
+    shown = subprocess.run(['git', '-C', str(git_dir), 'show', f'{commit}:{names[0]}'], capture_output=True,
+                           text=True, env=env, timeout=timeout)
+    return shown.stdout if shown.returncode == 0 else None
+
+
+def local_pin_reader(fetch):
+    """A reader for pin_problems that reads each library from its checkout (history_dir). With @p fetch, a
+    library that does not have a pinned commit fetches origin first."""
+    def read(lib, commit):
         lib_root = history_dir(lib) if lib in all_repos() else None
         if lib_root is None:
-            continue
+            return None
         has = ['git', '-C', str(lib_root), 'cat-file', '-e', f'{commit}^{{commit}}']
         if fetch and subprocess.run(has, capture_output=True).returncode != 0:
             try:
@@ -445,26 +464,88 @@ def pin_problems(repo, root, text=None, fetch=False):
                                timeout=300)
             except subprocess.TimeoutExpired:
                 pass
-        listed = subprocess.run(['git', '-C', str(lib_root), 'ls-tree', '--name-only', commit, 'cmake/'],
-                                capture_output=True, text=True)
-        names = [n for n in listed.stdout.split() if n.endswith('Dependencies.cmake')]
-        if listed.returncode != 0:
-            problems.append(f'pins {lib} at {commit[:8]}, which origin does not have either. A pin names a commit '
-                            f'on origin/main' if fetch else
-                            f'pins {lib} at {commit[:8]}, which its checkout does not have. Fetch it')
+        if subprocess.run(has, capture_output=True).returncode != 0:
+            raise PinUnreadable(f'pins {lib} at {commit[:8]}, which origin does not have either. A pin names a '
+                                f'commit on origin' if fetch else
+                                f'pins {lib} at {commit[:8]}, which its checkout does not have. Fetch it')
+        text = pin_file_at(lib_root, commit)
+        if text is None:
+            raise PinUnreadable(f'pins {lib} at {commit[:8]}, but its pin file at that commit cannot be read from '
+                                f'its checkout')
+        return text
+    return read
+
+
+# Seconds for each git command of remote_pin_reader.
+REMOTE_TIMEOUT = 120
+
+
+def remote_pin_reader(forge, workdir):
+    """A reader for pin_problems that fetches each library at the pinned commit from @p forge into a partial,
+    shallow clone under @p workdir: the commit and its trees, and only the blob of the pin file. For a runner of
+    the CI, which has no sibling checkouts."""
+    def read(lib, commit):
+        if lib not in all_repos():
+            return None
+        git_dir = Path(workdir) / lib
+        if not git_dir.exists():
+            subprocess.run(['git', 'init', '--quiet', '--bare', str(git_dir)], check=True, capture_output=True)
+            subprocess.run(['git', '-C', str(git_dir), 'remote', 'add', 'origin', f'{forge}/{lib}'], check=True,
+                           capture_output=True)
+        # No prompt for credentials: a library that the forge does not serve fails at once.
+        env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+        why = ''
+        try:
+            fetched = subprocess.run(['git', '-C', str(git_dir), 'fetch', '--quiet', '--depth=1',
+                                      '--filter=blob:none', 'origin', commit], capture_output=True, text=True,
+                                     env=env, timeout=REMOTE_TIMEOUT)
+            if fetched.returncode == 0:
+                text = pin_file_at(git_dir, commit, env, REMOTE_TIMEOUT)
+                why = 'the fetch of the blob of the pin file failed'
+            else:
+                lines = fetched.stderr.strip().splitlines()
+                text = None
+                why = next((line for line in lines if line.startswith(('fatal:', 'error:'))),
+                           lines[0] if lines else '')
+        except subprocess.TimeoutExpired:
+            text, why = None, f'no answer in {REMOTE_TIMEOUT} s'
+        if text is None:
+            raise PinUnreadable(f'pins {lib} at {commit[:8]}, but its pin file cannot be read from {forge}/{lib}'
+                                + (f' ({why})' if why else ''))
+        return text
+    return read
+
+
+def pin_problems(repo, root, text=None, fetch=False, reader=None):
+    """Each pin of @p repo that differs from the pin of the same repository in a library it pins. @p text is the
+    pin file to check, else the one in the checkout @p root. @p reader(library, commit) gives the pin file of a
+    library at a commit ('' when it has none, None to skip the library), and raises PinUnreadable. The default
+    reads the sibling checkouts (local_pin_reader with @p fetch)."""
+    if text is None:
+        files = sorted((root / 'cmake').glob('*Dependencies.cmake'))
+        if not files:
+            return []
+        text = files[0].read_text()
+    read = reader or local_pin_reader(fetch)
+    own = pins_of(text)
+    problems = []
+    for lib, commit in own.items():
+        try:
+            theirs_text = read(lib, commit)
+        except PinUnreadable as error:
+            problems.append(str(error))
             continue
-        if not names:
+        if not theirs_text:
             continue
-        shown = subprocess.run(['git', '-C', str(lib_root), 'show', f'{commit}:{names[0]}'], capture_output=True,
-                               text=True)
         # A pin that only the library's own tests or checks read never reaches the consumer's build.
-        checks_only = test_deps_of(shown.stdout)
-        for dep, theirs in pins_of(shown.stdout).items():
+        checks_only = test_deps_of(theirs_text)
+        for dep, theirs in pins_of(theirs_text).items():
             if dep in checks_only:
                 continue
             mine = own.get(dep)
             if mine and mine != theirs:
-                problems.append(f'pins {dep} at {mine[:8]}, but the {lib} it pins ({commit[:8]}) pins {theirs[:8]}')
+                problems.append(f'pins {dep} at {mine[:8]}, but the {lib} it pins ({commit[:8]}) pins {dep} at '
+                                f'{theirs[:8]}')
     return problems
 
 
@@ -551,13 +632,42 @@ def lefthook_problem(path):
     return None
 
 
+def check_pins(pin_file, forge):
+    """--pins: report each pin of @p pin_file that differs from the pin of a library that it pins, read from
+    @p forge. Under GitHub Actions each problem is also an error annotation on the file. Returns the exit code."""
+    if not pin_file.is_file():
+        print(f'{pin_file}: no such pin file')
+        return 1
+    text = pin_file.read_text()
+    with tempfile.TemporaryDirectory(prefix='pins-') as workdir:
+        problems = pin_problems(None, None, text=text, reader=remote_pin_reader(forge, workdir))
+    libs = sorted(lib for lib in pins_of(text) if lib in all_repos())
+    if not problems:
+        print(f'{pin_file}: the pins agree with the pins of ' + (', '.join(libs) or 'no phosphor-works library'))
+        return 0
+    for problem in problems:
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            print(f'::error file={pin_file}::{pin_file} {problem}')
+        print(f'{pin_file}: {problem}')
+    print(f'{len(problems)} problem(s). The first pin of a repository wins in the build, so each repository must '
+          f'pin the same commit as the libraries that it pins. Move the pins together with '
+          f'workspace/tools/change pin LIBRARY COMMIT.')
+    return 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--check', action='store_true', help='report differences, change nothing')
     parser.add_argument('--repo', action='append', help='only this repository')
     parser.add_argument('--documents', choices=['app', 'collection', 'other'],
                         help='check the documents of each --repo with this README shape, listed or not')
+    parser.add_argument('--pins', metavar='FILE',
+                        help='only check that the pins of the pin file FILE agree with the pins of each library '
+                             'that it pins, fetched from --forge at the pinned commits (the CI job)')
+    parser.add_argument('--forge', default=FORGE, help=f'the address of the repositories for --pins ({FORGE})')
     args = parser.parse_args()
+    if args.pins:
+        return check_pins(Path(args.pins), args.forge)
     repos = args.repo or all_repos()
     unknown = set(repos) - set(all_repos())
     if unknown:

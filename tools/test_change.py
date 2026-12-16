@@ -143,7 +143,7 @@ class Push(unittest.TestCase):
     def test_a_repository_with_pins_that_differ_is_not_pushed(self):
         gh = FakeGitHub({'phosphor-libs': 1, 'PlasmaZones': 1}, mismatches={
             'PlasmaZones': ['pins phosphor-libs at 370f246e, but the phosphor-components it pins (3f535ed2) pins '
-                            '6484e8fc']})
+                            'phosphor-libs at 6484e8fc']})
         out = gh.push('--title', 'PlasmaZones=feat: use the api')
         self.assertEqual(gh.pushed, ['phosphor-libs'])
         self.assertEqual(list(gh.created), ['phosphor-libs'])
@@ -218,7 +218,15 @@ class Pins(unittest.TestCase):
         where = self.consumer(self.NEW)
         problems = ch.pin_mismatches('phosphor-engine-libs', where)
         self.assertEqual(problems, [f'pins phosphor-libs at {self.NEW[:8]}, but the phosphor-components it pins '
-                                    f'({self.lib[:8]}) pins {self.OLD[:8]}'])
+                                    f'({self.lib[:8]}) pins phosphor-libs at {self.OLD[:8]}'])
+
+    def test_a_commit_that_no_checkout_has(self):
+        where = self.set_root / 'phosphor-engine-libs'
+        commit_repo(where, {'cmake/PhosphorEngineLibsDependencies.cmake': pin_file(
+            'E', {'phosphor-components': '3' * 40})})
+        self.assertEqual(ch.pin_mismatches('phosphor-engine-libs', where),
+                         ['pins phosphor-components at 33333333, which origin does not have either. A pin names a '
+                          'commit on origin'])
 
     def test_the_same_pins_pass(self):
         self.assertEqual(ch.pin_mismatches('phosphor-engine-libs', self.consumer(self.OLD)), [])
