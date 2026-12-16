@@ -30,7 +30,7 @@ development only. `packaging` owns releases, rebuild watching and CI images, and
 | --- | --- |
 | `workspace.repos` | The vcstool manifest of every repo, cloned as siblings of this one |
 | `CMakeLists.txt`, `CMakePresets.json` | The superbuild and its presets: everything (`dev`, `release`, `relwithdebinfo`, `asan`) or one app against the sibling libraries (`plasmazones`, `lambent`, `afterglow`, `phosphor`, each with `-asan`) |
-| `tools/setup` | Clones the missing repos, registers this checkout as the plugin marketplace, installs the plugins in each repo, configures Antigravity (`tools/agy-setup`), sets up the lesson index |
+| `tools/setup` | Clones the missing repos, registers this checkout as the plugin marketplace, installs the plugins in each repo, configures Antigravity (`tools/agy-setup`) and sets up the lesson index. It repeats the marketplace and plugin steps for each Claude Code configuration directory that the list `phosphor-works/claude-config-dirs` in `$XDG_CONFIG_HOME` (or `~/.config`) names |
 | `tools/agy-setup` | Writes local `.agents/` rules (including `.claude/rules/` and domain-scoped lessons), skills, subagents and hooks for each checkout and worktree. `tools/test_agy_setup.py` tests it |
 | `tools/snapshot` | The exact commit of every repo, as a vcstool manifest |
 | `tools/probes/` | Small programs that `probes.yml` runs on the runners, such as the lavapipe dma-buf import that Phosphor's CI needs |

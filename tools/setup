@@ -19,6 +19,14 @@
 #    session or /reload-plugins, with no push.
 # 3. Installs the plugins that each repo's .claude/settings.json enables, at
 #    project scope in that repo. Claude Code needs this once for each clone.
+#    Steps 2 and 3 run for the default Claude Code configuration directory,
+#    and again for each directory (CLAUDE_CONFIG_DIR) that the list
+#    phosphor-works/claude-config-dirs in $XDG_CONFIG_HOME (~/.config without
+#    it) names. The list has one path on each line, absolute or with a leading
+#    ~/. Empty lines and lines that start with # are skipped, and a path that
+#    is not a directory is named and skipped. A session with its own
+#    configuration directory has its own plugins, so without this it has no
+#    command guard.
 # 4. Writes each repository's local Antigravity configuration (.agents/) with
 #    tools/agy-setup so rules, skills, agents and hooks match Claude Code.
 # 5. Installs the git hooks (lefthook install) in every repository that has a
@@ -55,7 +63,15 @@ for git_dir in "$root"/*/.git; do
     fi
 done
 
-if command -v claude >/dev/null 2>&1; then
+# Steps 2 and 3 for one Claude Code configuration directory: the directory of the argument, or the
+# default directory of Claude Code with no argument. Call it in a subshell: it changes the environment.
+claude_plugins() {
+    if [ $# -eq 1 ]; then
+        echo "== Claude Code configuration directory $1"
+        export CLAUDE_CONFIG_DIR="$1"
+    else
+        unset CLAUDE_CONFIG_DIR
+    fi
     echo "== Registering $here as the phosphor-works plugin marketplace"
     if claude plugin marketplace list 2>/dev/null | grep -qF "Folder ($here)"; then
         echo "already registered"
@@ -72,10 +88,33 @@ enabled = json.load(open(sys.argv[1])).get("enabledPlugins", {})
 print(" ".join(p for p, on in enabled.items() if on and p.endswith("@phosphor-works")))
 ' "$settings")
         for plugin in $plugins; do
-            (cd "$repo" && claude plugin install "$plugin" --scope project >/dev/null) \
-                && echo "$(basename "$repo"): $plugin"
+            if (cd "$repo" && claude plugin install "$plugin" --scope project >/dev/null); then
+                echo "$(basename "$repo"): $plugin"
+            fi
         done
     done
+}
+
+if command -v claude >/dev/null 2>&1; then
+    (claude_plugins) </dev/null
+    # Each line of the list is one more configuration directory (CLAUDE_CONFIG_DIR), for example of a
+    # session that runs on another account. Plugins and marketplaces do not pass from one to another.
+    dirs_file="${XDG_CONFIG_HOME:-$HOME/.config}/phosphor-works/claude-config-dirs"
+    if [ -f "$dirs_file" ]; then
+        # The list is on descriptor 3, so that no command of the loop reads it as its input. The second
+        # test of the loop takes a last line that has no newline.
+        while read -r config_dir <&3 || [ -n "$config_dir" ]; do
+            case "$config_dir" in
+                '' | '#'*) continue ;;
+                '~/'*) config_dir="$HOME/${config_dir#\~/}" ;;
+            esac
+            if [ -d "$config_dir" ]; then
+                (claude_plugins "$config_dir") </dev/null
+            else
+                echo "$config_dir (from $dirs_file) is not a directory, skipped."
+            fi
+        done 3<"$dirs_file"
+    fi
 else
     echo "Claude Code is not installed: skipping the Claude Code plugins."
 fi
