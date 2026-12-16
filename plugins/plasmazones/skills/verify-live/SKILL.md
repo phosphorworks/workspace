@@ -86,6 +86,14 @@ follow-up shell:
 . "$XDG_RUNTIME_DIR/pz-nested/env.sh"
 ```
 
+The session has a private environment from the start of its bus. Its home is
+`$PZ_NESTED_DIR/home` and its runtime directory is `$PZ_NESTED_DIR/run`, where
+the compositor makes its socket. No variable names the host display, bus or
+terminal. A service that the nested bus starts, such as a portal, gets this
+environment, so it cannot reach the host desktop or your files. env.sh sets
+`XDG_RUNTIME_DIR` to the session's runtime directory. After you source it, name
+env.sh with `$PZ_NESTED_DIR/env.sh`, not with `$XDG_RUNTIME_DIR`.
+
 **One run at a time per state directory.** Two sessions sharing a
 `PZ_NESTED_DIR` evict each other's daemon and overwrite each other's pid file.
 Concurrent sessions need a distinct `PZ_NESTED_SOCKET` *and* a distinct
