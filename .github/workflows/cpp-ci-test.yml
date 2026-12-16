@@ -15,7 +15,7 @@ name: C++ CI test
 
 on:
   pull_request:
-    paths: [".github/workflows/cpp-ci.yml", ".github/workflows/cpp-ci-test.yml"]
+    paths: [".github/workflows/cpp-ci.yml", ".github/workflows/cpp-ci-test.yml", "tools/sync"]
   workflow_dispatch:
 
 permissions:

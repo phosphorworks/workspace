@@ -30,6 +30,9 @@
 #     the jobs run in the suite's CI images from the packaging repository.
 #     With `udmabuf`, the container mounts `/dev/udmabuf` from the runner so
 #     software dma-buf tests can allocate buffers.
+#   * Pins: the pin file pins the same commits as the libraries that it pins,
+#     read from the forge at the pinned commits (tools/sync --pins). It runs
+#     on every pull request, also one that changes only documentation.
 #   * Lint: clang-format and qmlformat over every tracked C++ and QML file.
 #   * Nix, where the repository has a flake: `nix flake check` (the package
 #     with its tests in the sandbox), the package, `nix-verify` on the
@@ -51,9 +54,10 @@
 #
 # A pull request that changes only documentation (Markdown, docs/, the
 # license texts, REUSE.toml, the Claude Code settings) builds and tests
-# nothing: the jobs report skipped. A document that a test reads, such as a
-# generated reference that a test compares, goes in `tested-docs` and counts
-# as code. A push to main always builds, which also keeps the caches warm.
+# nothing: the build, lint and Nix jobs report skipped. A document that a
+# test reads, such as a generated reference that a test compares, goes in
+# `tested-docs` and counts as code. A push to main always builds, which
+# also keeps the caches warm.
 #
 # The repository holds the package lists: .github/ci/arch-packages.txt (for
 # both Arch jobs) and, for Fedora, .github/ci/fedora-packages.txt. One package on each line, and
@@ -195,6 +199,50 @@ jobs:
             code=true
           done < <(git diff --name-only HEAD^1 HEAD)
           echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  # Whether the pin file pins the same commits as the libraries that it pins
+  # (tools/sync --pins). The first pin wins in the build, so a pin that
+  # differs builds a library against a commit that it was not tested with.
+  # The check fetches the pin file of each library at the pinned commit from
+  # the forge. It takes seconds, so it runs on every run, also on a pull
+  # request that changes only documentation.
+  pins:
+    name: Pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.repository != '' && inputs.ref || '' }}
+          sparse-checkout: ${{ inputs.pin-file }}
+          sparse-checkout-cone-mode: false
+
+      # tools/sync of the workspace commit that this workflow comes from, so
+      # that a caller at tag vN runs the check of vN.
+      - name: Find the commit of this workflow
+        env:
+          REPO: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ -z "$REPO" ] || [ -z "$SHA" ]; then
+            echo "::error::The job context gives no workflow_repository or workflow_sha."
+            exit 1
+          fi
+          echo "This workflow is $REPO at $SHA."
+
+      - name: Checkout the workspace tools
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .workspace
+
+      - name: Check the pins
+        env:
+          PIN_FILE: ${{ inputs.pin-file }}
+        run: python3 -I .workspace/tools/sync --pins "$PIN_FILE"
 
   build:
     needs: changes
