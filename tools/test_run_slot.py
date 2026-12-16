@@ -201,6 +201,16 @@ class LockCases(Slots):
         self.assertIn('Nothing stopped', result.stderr)
         self.assertIsNone(run.poll())
 
+    def test_free_with_another_pid_stops_nothing(self):
+        run = self.start('sleep', '60')
+        self.until(lambda s: len(self.held(s)) == 1, 'the run holds no slot')
+        result = self.tool('--free', '1', '--pid', str(run.pid + 100000))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nothing stopped', result.stderr)
+        self.assertIsNone(run.poll())
+        self.assertEqual(self.tool('--free', '1', '--pid', 'x').returncode, 2)
+        self.assertEqual(self.tool('--free', '1', '--other', '5').returncode, 2)
+
     def test_a_record_of_another_pid_does_not_confirm(self):
         run = self.start('sleep', '60')
         self.until(lambda s: len(self.held(s)) == 1, 'the run holds no slot')
