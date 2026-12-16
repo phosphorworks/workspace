@@ -26,8 +26,9 @@ closes windows or kills processes there damages their work.
    ../workspace/tools/run-slot cmake --build build -j10 --target afterglow_native_tests
    ```
 
-2. Run it in a headless nested KWin. The runner starts itself under `dbus-run-session`, so KWin gets a private
-   D-Bus. The test binary runs under a second `dbus-run-session`, with a private D-Bus of its own. The memory cap
+2. Run it in a headless nested KWin. The runner starts itself on a private D-Bus, in a private home, runtime
+   directory and XDG directories (`run_on_private_bus` of `nested_desktop.py`). The test binary runs on a second
+   private D-Bus of its own. Neither bus starts a service, such as a portal. The memory cap
    of `systemd-run` keeps systemd-oomd from ending the session's pane, or the user's Afterglow where the panes
    have no scopes of their own (see `afterglow:build`). The whole suite takes
    about 15 minutes, and the Bash tool stops a command in the foreground after 10 minutes: run it with
@@ -80,7 +81,7 @@ dialog only with a platform theme that makes one:
 | `generic` | Nothing | Test the widget dialog of Qt. `ANativeGtk*` skips. |
 | `kde` | plasma-integration (`platformthemes/KDEPlasmaPlatformTheme6.so` in the Qt plugin directory) | Test the native KDE dialog. `ANativeGtk*` skips. |
 | `gtk3` | `platformthemes/libqgtk3.so` and GTK 3 | `ANativeGtk*` tests the GTK dialog. The others skip: the GTK dialog is not a Qt widget. |
-| `xdgdesktopportal` | Do not use it here | The portal starts on the private bus in about 25 s. Qt asks it for its version before that, gets no reply, and uses the KDE dialog. |
+| `xdgdesktopportal` | Do not use it here | The private bus starts no portal, so no portal dialog opens. |
 
 Without plasma-integration, Qt loads no KDE theme and gives no message. The tests then fail with "the KDE platform
 theme did not load", because the widget dialog would test no native dialog.

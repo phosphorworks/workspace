@@ -65,6 +65,7 @@ What a test asserts about its subject goes to that subject's owner. The CMakeLis
 
 - GTest with `gtest_discover_tests`. A test isolates `XDG_CONFIG_HOME`, `HOME`, `XDG_RUNTIME_DIR` (sockets and their locks), `XDG_STATE_HOME` (the second socket of the mux daemon), the session bus, and the inherited `AFTERGLOW_SOCKET`, `AFTERGLOW_PANE_ID` and `AFTERGLOW_SESSION`. With `AFTERGLOW_SESSION` set, `afterglow ctl` takes `AFTERGLOW_SOCKET` as the mux daemon's. A test restores the environment in `TearDown`.
 - The runners start `dbus-run-session` for the native tests, which run in the nested KWin of `nested_desktop.py` with `QT_QPA_PLATFORMTHEME=generic`. Offscreen tests set `QT_QPA_PLATFORM=offscreen`.
+- A nested harness starts its bus with `run_on_private_bus` or `private_bus` of `nested_desktop.py`, never with a bare `dbus-run-session`. `run_on_private_bus` gives the bus a private home, runtime directory and XDG directories before it starts, and `session-bus.conf` lets the bus start no service. `private_bus` adds only the configuration: its caller passes a private environment, such as `Home.env()` of `mcp_session.py`. `HeadlessDesktop` refuses to start outside the environment of `run_on_private_bus`.
 - `tools/generate-reference.py` writes docs/CONFIGURATION.md from `afterglow --config-reference`.
 - `tools/bench`: dimensions are fixed under host tiling. Recorded results in `data/benchmarks` keep their test conditions.
 
