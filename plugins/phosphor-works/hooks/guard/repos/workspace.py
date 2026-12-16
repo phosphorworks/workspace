@@ -22,7 +22,7 @@ CONFIG = {
         ),
         'install': (
             'Never install or uninstall the build (cmake --install, the install or uninstall target, '
-            'cmake_install.cmake, make post-install, moon run repo:install/repo:post-install). The user installs the '
+            'cmake_install.cmake, make post-install). The user installs the '
             'apps. Only an install into a temporary directory (--prefix /tmp/... or DESTDIR=/tmp/... on the command '
             'itself) is allowed.'
         ),

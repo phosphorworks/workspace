@@ -180,7 +180,7 @@ def cmd_pre_invocation(stdin=None):
             emit({})
             return 0
         prompt = (data.get('lastUserInput') or '').strip()
-        if len(prompt) < 12:
+        if len(prompt) < 24:
             emit({})
             return 0
 

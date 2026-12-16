@@ -373,7 +373,8 @@ MESSAGES = {
     'broad': 'Stage files by name (git add path...), not with -A, -u, ., *, :/ or commit -a.',
     'push': ('Do not force-push with --force, -f, a +refspec or --mirror. To update your own pull request branch '
              'after a rebase onto origin/main, use git push --force-with-lease origin BRANCH. Never force-push main.'),
-    'push_main': ('Never push to main. Push a branch and open a pull request. The user merges it. '
+    'push_main': ('Never push to main. Push a branch and open a pull request. Merge your pull request through '
+                  'workspace/tools/pr-wait when checks pass. '
                   'If this command makes the branch, name it: git push -u origin BRANCH.'),
     'push_unknown': ('This push names no branch, and the command runs git in a directory the guard cannot '
                      'resolve. Name the branch: git push -u origin BRANCH.'),

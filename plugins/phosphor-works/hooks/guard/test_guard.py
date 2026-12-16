@@ -187,6 +187,8 @@ class SharedRules(Case):
         self.blocked('git push --force origin feat', self.msg('push'))
         self.blocked('git push origin +feat', self.msg('push'))
         self.blocked('git push origin main', self.msg('push_main'))
+        self.assertIn('workspace/tools/pr-wait', self.msg('push_main'))
+        self.assertNotIn('The user merges it', self.msg('push_main'))
         self.blocked('git push origin HEAD:refs/heads/main', self.msg('push_main'))
         self.blocked('git push --all', self.msg('push_main'))
         self.allowed('git push -u origin chore/claude-tooling')
@@ -291,12 +293,10 @@ class PlasmaZones(Case):
     repo = plasmazones
 
     def test_install(self):
-        for c in ('make post-install', 'moon run repo:install', 'moon run repo:post-install',
-                  'DESTDIR=/tmp/stage moon run repo:post-install', 'make uninstall'):
+        for c in ('make post-install', 'DESTDIR=/tmp/stage make post-install', 'make uninstall'):
             self.blocked(c, self.msg('install'))
-        for c in ('DESTDIR=/tmp/stage moon run repo:install', 'moon run plasmazones:build'):
-            self.allowed(c)
         self.assertIn('PlasmaZones', self.msg('install'))
+        self.assertNotIn('moon', self.msg('install'))
 
     def test_kill_messages(self):
         self.blocked('pkill -f plasmazonesd', plasmazones.CONFIG['messages']['pkill'])
@@ -305,6 +305,7 @@ class PlasmaZones(Case):
     def test_host_dbus(self):
         M = plasmazones.MSG_HOST_DBUS
         self.blocked('qdbus6 org.phosphor_works.Placement /org/phosphor_works/Placement', M)
+        self.assertIn('plasmazones:verify-live', M)
         self.blocked('busctl --user call org.phosphor_works.Placement /X a b', M)
         self.blocked('dbus-send --session --dest=org.phosphor_works.Placement /X a.b', M)
         self.blocked('bash -c "qdbus6 org.phosphor_works.Placement"', M)
@@ -337,13 +338,12 @@ class PlasmaZones(Case):
         self.blocked('git add .claude/audit-state.json', self.msg('local'))
         self.blocked('git add Testing/Temporary/LastTest.log', self.msg('local'))
         self.blocked('git add scratchpad/notes.txt', self.msg('local'))
-        self.blocked('git add .moon/cache/x', self.msg('local'))
         self.allowed('git add data/build-inspector.luau')
 
     def test_build_trees(self):
         g = self.guard()
         for rel in ('build/CMakeCache.txt', 'build-audit/x.cpp', '.cache/cpm/luau/x.h', 'Testing/x.log',
-                    '.moon/cache/x', '.claude/worktrees/pr1165/build/x.cpp'):
+                    '.claude/worktrees/pr1165/build/x.cpp'):
             self.assertIsNotNone(g.edit(os.path.join(self.root, rel)), rel)
         for rel in ('plasmazones/src/daemon.cpp', '.claude/hooks/guard.py',
                     'cmake/PlasmaZonesDependencies.cmake', '.claude/worktrees/pr1165/plasmazones/src/x.cpp'):
@@ -368,11 +368,25 @@ class Afterglow(Case):
 
     def test_ctl(self):
         self.blocked('afterglow ctl list-panes', afterglow.MSG_CTL)
+        self.blocked('afterglow ctl close --pane 9', afterglow.MSG_CTL)
+        self.blocked('afterglow ctl set-user-var --pane 9 agent_progress=1/2', afterglow.MSG_CTL)
+        self.blocked('afterglow ctl set-user-var --pane=9 agent_progress=1/2', afterglow.MSG_CTL)
+        self.blocked('AFTERGLOW_PANE_ID=9 afterglow ctl set-user-var agent_progress=1/2', afterglow.MSG_CTL)
+        self.blocked('afterglow ctl set-user-var agent_progress=1/2 && afterglow ctl close', afterglow.MSG_CTL)
         self.blocked('aglow run build', afterglow.MSG_CTL)
+        self.blocked('aglow run agent-fleet spawn-worker task', afterglow.MSG_CTL)
+        self.blocked('aglow run agent-fleet attach work', afterglow.MSG_CTL)
+        self.blocked('aglow run agent-fleet toggle-sidebar', afterglow.MSG_CTL)
+        self.blocked('aglow run --pane 9 agent-fleet report working', afterglow.MSG_CTL)
         self.blocked('WAYLAND_DISPLAY=wayland-9 afterglow ctl list-panes', afterglow.MSG_CTL)  # pane socket wins
         self.allowed('AFTERGLOW_SOCKET=/tmp/t/test.sock AFTERGLOW_PANE_ID= afterglow ctl list-panes')
         self.allowed('env -u AFTERGLOW_SOCKET -u AFTERGLOW_PANE_ID WAYLAND_DISPLAY=wayland-9 afterglow ctl x')
         self.allowed('afterglow ctl --help')
+        self.allowed('afterglow ctl set-user-var agent_progress=2/5 agent_pr=#12')
+        self.allowed('aglow run agent-fleet report working "Running tests"')
+        self.allowed('aglow run agent-fleet subagent start s1 "Agent" "Task"')
+        self.allowed('aglow run agent-fleet render-preview /tmp/preview.png')
+        self.allowed('afterglow run agent-fleet report done "Finished"')
         self.allowed('afterglow ctl list-panes', tool=afterglow.MCP_RUN)  # the agent session's own pane
 
     def test_mux(self):
@@ -396,6 +410,7 @@ class Afterglow(Case):
         self.allowed('claude mcp add afterglow /usr/bin/afterglow mcp')
 
     def test_launch(self):
+        self.assertIn('afterglow:verify-live', afterglow.MSG_LAUNCH)
         for c in ('afterglow', './build/afterglow/afterglow -e htop', 'valgrind build/afterglow/afterglow',
                   'gdb --args build/afterglow/afterglow', 'heaptrack afterglow --title x'):
             self.blocked(c, afterglow.MSG_LAUNCH)
@@ -523,8 +538,10 @@ class Workspace(Case):
     def test_union(self):
         self.blocked('qdbus6 org.phosphor_works.Placement /X', plasmazones.MSG_HOST_DBUS)
         self.blocked('kwin_wayland --replace', plasmazones.MSG_DESKTOP)
-        self.blocked('moon run repo:post-install', self.msg('install'))
+        self.blocked('make post-install', self.msg('install'))
         self.blocked('afterglow ctl list-panes', afterglow.MSG_CTL)
+        self.allowed('aglow run agent-fleet report working "Checking workspace"')
+        self.allowed('afterglow ctl set-user-var agent_progress=1/3')
         self.blocked('afterglow mux ls', afterglow.MSG_MUX)
         self.blocked('afterglow', afterglow.MSG_LAUNCH)
         self.allowed('afterglow ctl list-panes', tool=afterglow.MCP_RUN)

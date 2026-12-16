@@ -12,13 +12,6 @@
         ]
       }
     ],
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "python3 -I ../plugins/phosphor-works/hooks/agy_hook.py pre-invocation",
-        "timeout": 15
-      }
-    ],
     "Stop": [
       {
         "type": "command",

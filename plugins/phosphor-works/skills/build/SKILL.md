@@ -72,8 +72,9 @@ build at the cap. Several sessions can work at the same time, so build slots lim
 - Memory limits the job count, not the CPUs. Some test files need about 2.5 GB each to compile.
   - Use `-j12` for a Debug build.
   - Use `-j10` for a `relwithdebinfo` or `release` build, an `asan` build, or a whole Afterglow build with its tests.
-  - The build presets run 6 jobs, because the CI builds with them. Pass `-j12` for a Debug build, and `-j10` for any
-    other build. Never pass `$(nproc)`, because 32 jobs fill the 20 GB cap.
+  - Use `-j6` for Afterglow's `asan` build (see `afterglow:build`), because its instrumented compiles need more memory.
+  - The build presets run 6 jobs, because the CI builds with them. Pass `-j12` for a Debug build, `-j6` for Afterglow's
+    `asan` build, and `-j10` for any other build. Never pass `$(nproc)`, because 32 jobs fill the 20 GB cap.
   - The test presets run 3 jobs, because the CI runs `ctest` with them on runners of 4 CPUs. Pass `-j12` to `ctest`
     on this machine.
 - Count the jobs that a build starts beside the main one (an `ExternalProject` or a codec build) in the job count.
@@ -152,11 +153,11 @@ test can use a QtCore or standard header that it never included.
 After a change to library, engine or app sources, or to tests, build a non-unity tree without the PCH:
 
 ```bash
-cmake --preset <debug-preset> -B build-nounity -DCMAKE_UNITY_BUILD=OFF -DENABLE_PCH=OFF
+cmake --preset dev -B build-nounity -DCMAKE_UNITY_BUILD=OFF -DENABLE_PCH=OFF
 ../workspace/tools/run-slot cmake --build build-nounity -j12
 ```
 
-`<debug-preset>` is `dev` in Lambent and the libraries, and `debug` in PlasmaZones. Afterglow's own tree does
+Every C++ repository uses the `dev` preset. Afterglow's own tree does
 not build as unity, so this gate does not apply to it. A repository with no
 `ENABLE_PCH` option reports it as an unused variable, which is harmless.
 
