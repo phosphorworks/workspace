@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Phosphor Works Team
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""PlasmaZones (CLAUDE.md, pz-build, pz-verify-live).
+"""PlasmaZones (CLAUDE.md, plasmazones:build, plasmazones:verify-live).
 
 The user runs PlasmaZones on the desktop this session runs on. The host-session rules keep a command from reaching
-the user's own daemon, compositor or shell: the nested-KWin harness (tools/nested-kwin, pz-verify-live) is where
+the user's own daemon, compositor or shell: the nested-KWin harness (tools/nested-kwin, plasmazones:verify-live) is where
 Claude drives a PlasmaZones session.
 """
 
@@ -23,13 +23,13 @@ DESKTOP_UNIT = re.compile(r'plasma|kwin|plasmazones', re.I)
 MSG_HOST_DBUS = (
     "This D-Bus call reaches PlasmaZones (org.phosphor_works.*) on the user's own session bus, which drives the "
     'daemon of their real desktop. Run it in the nested session: source its env first (`. '
-    '"$XDG_RUNTIME_DIR/pz-nested/env.sh"; qdbus6 ...`, see pz-verify-live), or give the bus address explicitly. If '
+    '"$XDG_RUNTIME_DIR/pz-nested/env.sh"; qdbus6 ...`, see plasmazones:verify-live), or give the bus address explicitly. If '
     'the user asked about their live desktop, ask them to run the command with `! <command>`.'
 )
 MSG_DESKTOP = (
     "This command restarts or stops a process of the user's real desktop (KWin, plasmashell, plasmazonesd or their "
     'systemd units). Never do that from a session. Use the nested-KWin harness (tools/nested-kwin, '
-    'pz-verify-live), or ask the user to run it with `! <command>`.'
+    'plasmazones:verify-live), or ask the user to run it with `! <command>`.'
 )
 
 CONFIG = {
@@ -46,30 +46,23 @@ CONFIG = {
             'List the processes with `pgrep -a NAME`. Then run `kill PID` with the numbers in a separate command.'
         ),
         'install': (
-            'Never install the build (cmake --install, the install or uninstall target, make install/post-install, '
-            'moon run repo:install/repo:post-install). The user installs PlasmaZones. Only a staged install into a '
-            'temporary directory (--prefix /tmp/... or DESTDIR=/tmp/... on the command itself) is allowed.'
+            'Never install the build (cmake --install, the install or uninstall target, make install/post-install). '
+            'The user installs PlasmaZones. Only a staged install into a temporary directory '
+            '(--prefix /tmp/... or DESTDIR=/tmp/... on the command itself) is allowed.'
         ),
     },
     'local_paths': [
-        (r'(^|/)(Testing|scratchpad|\.moon/cache)(/|$)', 'Testing/, scratchpad/, .moon/cache/'),
+        (r'(^|/)(Testing|scratchpad)(/|$)', 'Testing/, scratchpad/'),
     ],
-    # Trees that CMake, CPM, ctest or moon write. A worktree under .claude/worktrees/ has build trees of its own.
-    'build_tree': r'^(\.claude/worktrees/[^/]+/)?(build[^/]*|\.cache|Testing|\.moon/cache)/',
+    # Trees that CMake, CPM or ctest write. A worktree under .claude/worktrees/ has build trees of its own.
+    'build_tree': r'^(\.claude/worktrees/[^/]+/)?(build[^/]*|\.cache|Testing)/',
 }
 
 
 def installs(cmd, guard):
-    """moon run PROJECT:install outside a temporary directory, and post-install (moon or make), which refreshes
-    the user's KDE service cache against what is installed: both belong to the install step."""
-    if cmd.word == 'make' and 'post-install' in cmd.args:
-        return True
-    if cmd.word == 'moon':
-        tasks = [a for a in cmd.args if not a.startswith('-')]
-        if any(t.endswith(':post-install') for t in tasks):
-            return True
-        return any(t.endswith(':install') for t in tasks) and not guard.temporary_destination(cmd)
-    return False
+    """make post-install refreshes the user's KDE service cache against what is installed, so it belongs to the
+    install step."""
+    return cmd.word == 'make' and 'post-install' in cmd.args
 
 
 def nested_bus(word, args):

@@ -15,7 +15,7 @@ Every C++ repository went past 10 GB, and the Nix dependency entries were evicte
 restores main's entries, and a job deletes the older entries of its own prefix on main before it saves. The Nix job
 deletes the dependency entries of older pins after it saves the new one, because each pin move makes a new key of
 about 250 MB for each system. A new cache follows the same rule. Check a repository with `gh api repos/phosphorworks/REPO/actions/cache/usage` and
-`gh cache list -R phosphor-works/REPO`.
+`gh cache list -R phosphorworks/REPO`.
 
 Do not name a workflow variable `CCACHE_*`. ccache reads each such variable as a setting: `CCACHE_PREFIX` is a
 command that it runs the compiler through, and every compile fails with `ccache: error: <value>: No such file or

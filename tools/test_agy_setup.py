@@ -152,10 +152,12 @@ class AgySetupTests(unittest.TestCase):
             self.assertTrue((app / '.agents' / 'agents' / 'source-scout.md').is_file())
             self.assertTrue((app / '.agents' / 'agents' / 'render-reviewer.md').is_file())
 
-            # Hooks point to workspace adapter
+            # Hooks point to workspace adapter and omit PreInvocation (lessons are domain-scoped rules)
             hooks_cfg = json.loads((app / '.agents' / 'hooks.json').read_text(encoding='utf-8'))
             cmd = hooks_cfg['phosphor-works']['PreToolUse'][0]['hooks'][0]['command']
             self.assertIn(str(ws / 'plugins' / 'phosphor-works' / 'hooks' / 'agy_hook.py'), cmd)
+            self.assertIn('Stop', hooks_cfg['phosphor-works'])
+            self.assertNotIn('PreInvocation', hooks_cfg['phosphor-works'])
 
             # Excluded from git status
             status = subprocess.run(['git', '-C', str(app), 'status', '--porcelain'], capture_output=True, text=True)
@@ -221,6 +223,8 @@ class AgySetupTests(unittest.TestCase):
 
             qml_lessons = (app / '.agents' / 'rules' / 'lessons-qml.md').read_text(encoding='utf-8')
             self.assertIn('trigger: glob', qml_lessons)
+            self.assertIn('globs: "**/*.qml, **/*.js"', qml_lessons)
+            self.assertNotIn('CMakeLists.txt', qml_lessons)
             self.assertIn('Shared QML trap', qml_lessons)
             self.assertIn(
                 '@[shared-qml-trap](../../../workspace/plugins/phosphor-works/lessons/shared-qml-trap.md)',

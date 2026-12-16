@@ -25,7 +25,7 @@ Add `AFTERGLOW_[A-Z_]+` to the `grep` of the shared skill to see each directory'
 | `build-release` | Release | ON | Performance numbers and release checks |
 | `build-prof` | RelWithDebInfo | ON | Profiling with `perf` |
 | `build-fuzz` | RelWithDebInfo, clang for C and C++, `AFTERGLOW_BUILD_FUZZERS=ON`, `BUILD_TESTING=OFF` | OFF | The libFuzzer targets `afterglow_vtfuzz`, `afterglow_protofuzz`, `afterglow_imagefuzz` and `afterglow_muxfuzz`, and the seed writer `afterglow_imagefuzz_seeds`, only. Build them by name: the other binaries are not supported there (zlib-ng and the image codecs are instrumented in place). The fuzz option turns `aglow` off. Make it when you fuzz, with the commands in `docs/TESTING.md`. |
-| `build-asan` | Debug with ASan and UBSan at `-O1` (`asan` preset) | — | Make it when you look for memory errors, and before a PR that changes a parser, a protocol or a pane's memory. Build it with `-j6`, not the `-j10` of the shared skill. Its compiles filled 6 GB at `-j4`, so a higher count can fill the 20 GB cap. `docs/TESTING.md` "Sanitizer build" has the three runs (errors, leaks with `-LE gpu`, native). `aglow` links dynamically there, and `aglow_static` is left out. |
+| `build-asan` | Debug with ASan and UBSan at `-O1` (`asan` preset) | — | Make it when you look for memory errors, and before a PR that changes a parser, a protocol or a pane's memory. Build it with `-j6`. Its compiles filled 6 GB at `-j4`, so a higher count can fill the 20 GB cap. `docs/TESTING.md` "Sanitizer build" has the three runs (errors, leaks with `-LE gpu`, native). `aglow` links dynamically there, and `aglow_static` is left out. |
 
 ## aglow
 

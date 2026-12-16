@@ -41,12 +41,25 @@ DIM = 384
 # A lesson reaches the prompt hook only when it is this close in meaning (cosine
 # distance, 0 = same) or when the keyword search matches it too. Search on demand
 # shows the best matches whatever their distance.
-HOOK_MAX_DISTANCE = float(os.environ.get('PHOSPHOR_LESSONS_MAX_DISTANCE', '0.36'))
+HOOK_MAX_DISTANCE = float(os.environ.get('PHOSPHOR_LESSONS_MAX_DISTANCE', '0.24'))
 HOOK_K = 3
 # How much farther a lesson may be when the keyword search matches it too.
-KEYWORD_ALLOWANCE = 0.05
+KEYWORD_ALLOWANCE = 0.03
 # How much farther than the best lesson another lesson may be, for the hook.
 HOOK_SPREAD = 0.04
+# Ignore short prompts and plain greetings or acknowledgments in the hook.
+MIN_PROMPT_CHARS = 24
+TRIVIAL_PROMPT_RE = re.compile(
+    r'^(?:'
+    r'hi|hello|hey|yo|sup|howdy|good\s+(?:morning|afternoon|evening)|'
+    r'thanks|thank\s+you|thx|ty|cheers|'
+    r'ok|okay|k|kk|sure|yes|yep|yeah|yup|no|nope|nah|'
+    r'sounds\s+good|looks\s+good|lgtm|got\s+it|understood|agreed|approved|'
+    r'go\s+ahead|do\s+it|proceed|continue|carry\s+on|please\s+proceed|ship\s+it|merge\s+it|'
+    r'nice|great|awesome|cool|perfect|wonderful|done|all\s+good'
+    r')(?:[\s,!?.:;]+(?:thanks|thank\s+you|please|and|then|go\s+ahead|do\s+it|proceed|continue|looks\s+good|sounds\s+good|lgtm))*[\s,!?.:;]*$',
+    re.I,
+)
 
 REQUIRED = ('id', 'title', 'repos', 'domains', 'added')
 ID_RE = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
@@ -306,13 +319,19 @@ def cmd_search(args):
     return 0
 
 
+def is_trivial_prompt(prompt):
+    """Return True when PROMPT is too short or a plain greeting or acknowledgment."""
+    cleaned = prompt.strip()
+    return len(cleaned) < MIN_PROMPT_CHARS or bool(TRIVIAL_PROMPT_RE.match(cleaned))
+
+
 def cmd_hook(_):
     """UserPromptSubmit: add the lessons that match the prompt. Never blocks:
     any failure leaves the prompt as it is."""
     try:
         data = json.load(sys.stdin)
         prompt = data.get('prompt') or ''
-        if len(prompt.strip()) < 12:
+        if is_trivial_prompt(prompt):
             return 0
         db = connect()
         update_index(db, quiet=True)

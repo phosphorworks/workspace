@@ -80,7 +80,7 @@ MSG_MCP_BUILD = (
 MSG_LAUNCH = (
     "This starts Afterglow on the user's own Wayland display: it opens a window on the user's desktop, or hands the "
     "window to the user's running Afterglow through the socket of that display. Test in a nested KWin with its own "
-    'display (the ag-verify-live skill), or name another display on the command: WAYLAND_DISPLAY=NAME or '
+    'display (the afterglow:verify-live skill), or name another display on the command: WAYLAND_DISPLAY=NAME or '
     'XDG_RUNTIME_DIR=/tmp/... before the program. --help, --version and --config-reference open no window.'
 )
 
@@ -204,12 +204,26 @@ def reaches_mux(word, args):
     return word in MUX_DAEMONS and args[:1] not in (['--help'], ['-h'], ['--version'])
 
 
-def drives_instance(word, args):
-    """Whether afterglow ctl, afterglow run or aglow run connects to a running Afterglow. Their help does not."""
+AGENT_FLEET_REPORT = {'report', 'subagent', 'notify-done', 'render-preview', 'refresh', '-h', '--help'}
+
+
+def drives_instance(word, args, sets_pane_id=False):
+    """Whether afterglow ctl, afterglow run or aglow run connects to a running Afterglow. Their help and
+    agent-fleet self-reporting commands (current-pane afterglow ctl set-user-var, aglow run agent-fleet
+    report/subagent/notify-done/render-preview/refresh) are allowed."""
     if word == 'afterglow' and args[:1] == ['ctl']:
-        return args[1:2] not in ([], ['-h'], ['--help'], ['--session'])
+        if args[1:2] in ([], ['-h'], ['--help'], ['--session']):
+            return False
+        if (args[1:2] == ['set-user-var'] and not sets_pane_id
+                and not any(a == '--pane' or a.startswith('--pane=') for a in args[2:])):
+            return False
+        return True
     if word in ('afterglow', 'aglow') and args[:1] == ['run']:
-        return not any(a in ('-h', '--help') for a in args[1:2])
+        if any(a in ('-h', '--help') for a in args[1:2]):
+            return False
+        if args[1:2] == ['agent-fleet'] and len(args) >= 3 and args[2] in AGENT_FLEET_REPORT:
+            return False
+        return True
     return False
 
 
@@ -291,7 +305,7 @@ def check(cmd, guard, scope):
         return MSG_MUX
     if removes_mux_files(word, args, guard.cwd):
         return MSG_MUX
-    if drives_instance(word, args) and guard.tool != MCP_RUN and not isolated_client(env):
+    if drives_instance(word, args, sets_pane_id=cmd.sets('AFTERGLOW_PANE_ID')) and guard.tool != MCP_RUN and not isolated_client(env):
         return MSG_CTL
     if word == 'afterglow' and launches_window(args) and not reaches_mux(word, args) and not isolated_launch(env):
         return MSG_LAUNCH

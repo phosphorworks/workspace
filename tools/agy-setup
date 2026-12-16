@@ -49,7 +49,7 @@ LESSON_BUCKETS = (
         'qml',
         {'qml'},
         'glob',
-        '**/*.qml, **/*.js, **/CMakeLists.txt',
+        '**/*.qml, **/*.js',
         'Lessons learned for QML modules, resource aliases, bindings and Qt Quick tests',
     ),
     (
@@ -562,13 +562,6 @@ def write_hooks(agents_dir, workspace):
                             'timeout': 10,
                         }
                     ],
-                }
-            ],
-            'PreInvocation': [
-                {
-                    'type': 'command',
-                    'command': f'python3 -I {adapter} pre-invocation',
-                    'timeout': 15,
                 }
             ],
             'Stop': [
