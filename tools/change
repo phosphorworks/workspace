@@ -17,6 +17,10 @@ the set when it has branch NAME, here or on origin. The set is listed in the ord
 workspace.repos, libraries first, which is the order to merge it in. After a library
 merges, move each app's pin to the merged commit before the app's pull request merges.
 
+push does not push a repository whose committed pins differ from the pins of a
+library that it pins, as tools/sync --check reports them. It pushes the other
+repositories of the set and then fails. Move the pins with pin, and commit them.
+
 push opens a pull request with the commit messages of its own branch as its text
 (gh pr create --fill, which takes the subject and body of a single commit, or else the branch name
 and the list of commits). --title REPO=TITLE and --body-file REPO=FILE give the text of
@@ -48,6 +52,8 @@ Needs git and an authenticated gh.
 import argparse
 import base64
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 from concurrent.futures import ThreadPoolExecutor
 import re
@@ -279,6 +285,30 @@ def per_repo(values, option, opening, in_set):
     return out
 
 
+_sync = None
+
+
+def sync():
+    """tools/sync as a module, for its pin checks."""
+    global _sync
+    if _sync is None:
+        loader = importlib.machinery.SourceFileLoader('sync', str(HERE / 'tools' / 'sync'))
+        _sync = importlib.util.module_from_spec(importlib.util.spec_from_loader('sync', loader))
+        loader.exec_module(_sync)
+    return _sync
+
+
+def pin_mismatches(repo, where, rev='HEAD'):
+    """Each pin of REPO at REV in the checkout WHERE that differs from the pin of the same repository in a library
+    that it pins, as tools/sync --check reports it. A library that lacks the pinned commit fetches origin first."""
+    files = run(['git', 'ls-tree', '--name-only', rev, 'cmake/'], cwd=where, check=False).stdout.split()
+    pinfile = next((f for f in files if f.endswith('Dependencies.cmake')), None)
+    if pinfile is None:
+        return []
+    text = run(['git', 'show', f'{rev}:{pinfile}'], cwd=where).stdout
+    return sync().pin_problems(repo, where, text=text, fetch=True)
+
+
 def cmd_push(args):
     name = args.name or default_name()
     # First decide what to do in each repository, so that a bad option stops the push before it starts.
@@ -294,6 +324,14 @@ def cmd_push(args):
             print(f'{repo}: #{existing["number"]} is {existing["state"].lower()}, not pushed')
             continue
         plan.append((repo, local, remote, existing is None))
+    # A repository whose committed pins differ stays unpushed. The others go on, because a library of the set
+    # must merge before the pins of the repositories that pin it can move.
+    refused = {}
+    for repo, _, _, _ in plan:
+        where = checked_out(repo, name)
+        problems = pin_mismatches(repo, where, name) if where else []
+        if problems:
+            refused[repo] = problems
     opening = [repo for repo, _, _, opens in plan if opens]
     in_set = [repo for repo, _, _, _ in plan]
     titles = per_repo(args.title, '--title', opening, in_set)
@@ -305,6 +343,8 @@ def cmd_push(args):
         print(f'{repo}: has a pull request already, its --title and --body-file are not used')
 
     for repo, local, remote, opens in plan:
+        if repo in refused:
+            continue
         if unpushed(repo, name, local, remote):
             git(repo, 'push', '--quiet', '-u', 'origin', name)
             print(f'{repo}: pushed')
@@ -320,8 +360,19 @@ def cmd_push(args):
             print(f'{repo}: opened {url}')
 
     prs = [(slug(repo), pr) for repo, _, _ in members(name) for pr in [pull_request(repo, name)] if pr]
-    if len(prs) < 2:
-        return 0
+    if len(prs) >= 2:
+        link(name, prs)
+    if refused:
+        for repo, problems in refused.items():
+            for problem in problems:
+                print(f'{repo}: {problem}.')
+            print(f'{repo}: not pushed. Move each pin with tools/change pin DEP COMMIT {name}, and commit it.')
+        return 1
+    return 0
+
+
+def link(name, prs):
+    """Write the "Change set" section into the text of each open pull request of PRS."""
     section = set_section(name, prs)
     for repo_slug, pr in prs:
         if pr['state'] != 'OPEN':
@@ -330,7 +381,6 @@ def cmd_push(args):
         if body != pr['body']:
             run(['gh', 'pr', 'edit', str(pr['number']), '--repo', repo_slug, '--body', body])
             print(f'{repo_slug}#{pr["number"]}: change set section updated')
-    return 0
 
 
 def cmd_build(args):
@@ -424,6 +474,8 @@ def cmd_pin(args):
                 text = text.replace(a, b)
             path.write_text(text)
         print(f'{repo}: {args.dep} {old[:8]} -> {commit[:8]} in {", ".join(files)}')
+        for problem in sync().pin_problems(repo, where, fetch=True):
+            print(f'{repo}: {problem}. Move that pin too, and commit it. Until then, push does not push {repo}.')
     return 0
 
 
