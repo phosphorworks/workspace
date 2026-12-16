@@ -6,7 +6,7 @@
   tools/run-slot cmake --build --preset dev -j12
   tools/run-slot --exclusive ctest --test-dir build -j12    a measurement
   tools/run-slot --status [--json]                          who holds the slots and who waits
-  tools/run-slot --free N                                   stop the run that holds slot N
+  tools/run-slot --free N [--pid PID]                       stop the run that holds slot N
 
 The machine runs PHOSPHOR_BUILD_SLOTS builds at the same time (2 by default). Each build takes
 one free slot and waits while every slot is in use. The first waiter that finds a free slot
@@ -39,7 +39,9 @@ held, or unknown for a lock with no valid record) and "idle_seconds".
 --free N stops the scope of slot N with `systemctl --user stop`. It first tests the lock (the pid
 of the record holds it), then the unit (that pid is in the scope of the record, and the scope is
 active), then the pid (its start time is the recorded one). When one test fails, it stops
-nothing. It refuses an exclusive run: stop a measurement in its own pane. Every child of the
+nothing. It refuses an exclusive run: stop a measurement in its own pane. With --pid PID, it
+stops only the run of that pid. A caller that saw the holder earlier, such as a button, passes
+it, so that a run that took the slot since then keeps running. Every child of the
 command inherits the slot lock. When a process that left the scope still holds it after the
 stop, --free names that process and stops nothing more.
 
@@ -344,7 +346,7 @@ def print_status(state):
         print('no run waits')
 
 
-def free(directory, slot):
+def free(directory, slot, expected_pid=None):
     lock = slot_file(directory, slot)
     if not slot_locked(lock):
         print(f'run-slot: slot {slot} is free')
@@ -360,6 +362,10 @@ def free(directory, slot):
               'Stop a measurement in its own pane. Nothing stopped.', file=sys.stderr)
         return 1
     pid, unit = record['pid'], record.get('unit') or ''
+    if expected_pid is not None and pid != expected_pid:
+        print(f'run-slot: slot {slot} is held by pid {pid}, not by pid {expected_pid}. Nothing stopped.',
+              file=sys.stderr)
+        return 1
     # The name that this tool gives the scope of that pid: a damaged record cannot name another unit.
     if unit != f"run-slot-{slot}-{pid}-{record.get('pid_start')}.scope" or unit_of(pid) != unit \
             or systemctl('is-active', '--quiet', unit) != 0:
@@ -498,7 +504,7 @@ def run(command, exclusive):
         sys.exit(f'run-slot: cannot start systemd-run: {error}')
 
 
-USAGE = 'usage: run-slot [--exclusive] COMMAND [ARG...] | --status [--json] | --free N'
+USAGE = 'usage: run-slot [--exclusive] COMMAND [ARG...] | --status [--json] | --free N [--pid PID]'
 
 
 def main(argv):
@@ -516,10 +522,13 @@ def main(argv):
             print_status(state)
         return 0
     if argv[:1] == ['--free']:
-        if len(argv) != 2 or not argv[1].isdigit() or not 1 <= int(argv[1]) <= slot_count():
+        if len(argv) not in (2, 4) or not argv[1].isdigit() or not 1 <= int(argv[1]) <= slot_count():
             print(f'run-slot: --free needs a slot from 1 to {slot_count()}\n{USAGE}', file=sys.stderr)
             return 2
-        return free(state_dir(), int(argv[1]))
+        if len(argv) == 4 and (argv[2] != '--pid' or not argv[3].isdigit() or int(argv[3]) < 1):
+            print(f'run-slot: --pid needs the pid of the holder\n{USAGE}', file=sys.stderr)
+            return 2
+        return free(state_dir(), int(argv[1]), int(argv[3]) if len(argv) == 4 else None)
     exclusive = argv[:1] == ['--exclusive']
     command = argv[1:] if exclusive else argv
     if not command:
