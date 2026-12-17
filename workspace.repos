@@ -50,6 +50,10 @@ repositories:
     type: git
     url: git@github.com:phosphorworks/Phosphor.git
     version: main
+  Lumen:
+    type: git
+    url: git@github.com:phosphorworks/Lumen.git
+    version: main
   # In the manifest, not in the superbuild
   branding:
     type: git
