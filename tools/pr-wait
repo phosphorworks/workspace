@@ -46,7 +46,8 @@ all of these are true:
 
   - the REST head commit of the PR is the head commit that GraphQL gave, and the GraphQL
     checks belong to that commit;
-  - every check run is completed and passed or was skipped, and every commit status passed;
+  - every check run has a conclusion of success, skipped or neutral, and every commit status
+    passed. A conclusion is the result, whatever the status of the check run says;
   - the commit has no fewer checks than the most that the tool saw for it;
   - every workflow run of the commit is completed.
 
@@ -233,15 +234,17 @@ def head_checks(owner, repo, number, head, checked, most_seen):
     base = f'repos/{owner}/{repo}'
     pull = rest_lines(f'{base}/pulls/{number}', '--jq', '{sha: .head.sha}')
     runs = rest_lines('--paginate', f'{base}/commits/{head}/check-runs?per_page=100',
-                      '--jq', '.check_runs[] | {name, status, conclusion, details_url}')
+                      '--jq', '.check_runs[] | {name, conclusion, details_url}')
     statuses = rest_lines('--paginate', f'{base}/commits/{head}/status?per_page=100',
                           '--jq', '.statuses[] | {context, state, target_url}')
     workflows = rest_lines('--paginate', f'{base}/actions/runs?head_sha={head}&per_page=100',
                            '--jq', '.workflow_runs[] | {name, status, html_url}')
     if None in (pull, runs, statuses, workflows):
         return 'wait', 'GitHub did not answer the REST check', []
-    found = [(r['name'], (r.get('conclusion') or 'PENDING').upper() if r['status'] == 'completed' else 'PENDING',
-              r.get('details_url') or '') for r in runs]
+    # A check run has a conclusion only when it ended, so the conclusion is the result, as in checks().
+    # Do not read the status. GitHub can leave it at in_progress after the job ended with a conclusion
+    # and a completed_at (phosphor-libs#82), and a wait on it then never ends.
+    found = [(r['name'], (r.get('conclusion') or 'PENDING').upper(), r.get('details_url') or '') for r in runs]
     found += [(s['context'], 'PENDING' if s['state'] == 'pending' else s['state'].upper(), s.get('target_url') or '')
               for s in statuses]
     if not pull or pull[0]['sha'] != head:

@@ -55,10 +55,15 @@ The first PR that ends badly stops the wait for all of them. Add `--keep-going` 
 ## Before a merge
 
 With `--merge`, the tool reads the head commit again through the REST API just before it merges. It merges only
-when the REST head is the GraphQL head, every check run is completed and passed, every commit status passed, the
-count of checks is not smaller than the most it saw for that commit, and every workflow run of the commit is
-completed. Otherwise the PR waits for the next round, and the tool prints why. It merges with
-`--match-head-commit`, so a push after the check stops the merge.
+when all of these are true:
+
+- The REST head is the GraphQL head.
+- Every check run has a conclusion of success, skipped or neutral, whatever its status says.
+- Every commit status passed.
+- The count of checks is not smaller than the most that the tool saw for that commit.
+- Every workflow run of the commit is completed.
+
+Otherwise the PR waits for the next round, and the tool prints why. It merges with `--match-head-commit`, so a push after the check stops the merge.
 
 The log shows the checks and their states on each round where they changed, and the full list just before a
 merge. A PR that someone else merged shows `merged on GitHub, not by this run`.

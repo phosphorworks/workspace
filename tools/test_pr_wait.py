@@ -240,6 +240,20 @@ class BeforeMerge(unittest.TestCase):
         running = GREEN + [('CI / Nix (aarch64-linux)', 'IN_PROGRESS', None)]
         self.assert_waits(FakeGitHub(GREEN, rest_runs=running), 'checks still run in the REST answer')
 
+    def test_a_concluded_check_with_a_stale_status_passed(self):
+        # phosphor-libs#82: the App names job ended with every step done, a conclusion and a
+        # completed_at, but GitHub left its status at in_progress. The conclusion is the result.
+        stale = GREEN + [('App names', 'IN_PROGRESS', 'SUCCESS')]
+        fake = FakeGitHub(stale, rest_runs=stale)
+        code, out = self.merge(fake)
+        self.assertEqual((code, len(fake.merges)), (0, 1), out)
+
+    def test_a_concluded_failure_with_a_stale_status_fails(self):
+        stale = GREEN + [('App names', 'IN_PROGRESS', 'FAILURE')]
+        fake = FakeGitHub(GREEN, rest_runs=stale)
+        code, out = self.merge(fake)
+        self.assertEqual((fake.merges, code), ([], pw.EXIT['failed']), out)
+
     def test_rest_shows_a_failed_check(self):
         failed = GREEN + [('CI / Nix (aarch64-linux)', 'COMPLETED', 'FAILURE')]
         fake = FakeGitHub(GREEN, rest_runs=failed)
