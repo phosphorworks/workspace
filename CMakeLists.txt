@@ -93,7 +93,7 @@ include(KDEInstallDirs)
 # Apps, in this order. PlasmaZones adds phosphor-libs, phosphor-engine-libs and
 # phosphor-components, Lambent adds phosphor-shell-libs. An app with no
 # CMakeLists.txt yet (an empty repo) is skipped.
-set(WORKSPACE_APPS PlasmaZones Lambent Afterglow Facet Phosphor)
+set(WORKSPACE_APPS PlasmaZones Lambent Afterglow Facet Phosphor Lumen)
 set(WORKSPACE_BUILT_APPS "")
 # The first app adds phosphor-libs, before Afterglow can ask for the package
 # installer that only Afterglow links. It needs libarchive.

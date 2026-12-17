@@ -4,7 +4,8 @@
       "path": ".clang-format",
       "source": "sync/clang-format",
       "repos": ["PlasmaZones", "Afterglow", "Lambent", "Facet", "Phosphor", "phosphor-libs", "phosphor-engine-libs",
-                "phosphor-shell-libs", "phosphor-components", "phosphor-bots"]
+                "phosphor-shell-libs", "phosphor-components", "phosphor-bots",
+                "Lumen"]
     },
     {
       "path": ".editorconfig",
@@ -41,7 +42,8 @@
     "phosphor-engine-libs": {},
     "phosphor-shell-libs": {},
     "phosphor-components": {},
-    "phosphor-bots": {}
+    "phosphor-bots": {},
+    "Lumen": {}
   },
   "lefthook": "all",
   "claude": "all",
@@ -148,7 +150,8 @@
         "parts": [["The tools, the CI workflows, the Claude Code plugins and the app templates", "GPL-3.0-or-later"],
                   ["The library templates in `templates/library/`", "LGPL-2.1-or-later"]],
         "texts": "`LICENSES/`"
-      }
+      },
+      "Lumen": "app"
     }
   },
   "ref": "v11",
