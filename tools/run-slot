@@ -290,6 +290,9 @@ def remove_dead_waiters(directory):
 
 def status(directory):
     now = time.time()
+    # Read waiters before slots: run() writes the slot record before removing its waiter file,
+    # so reading in reverse order keeps a transitioning run from vanishing between the two.
+    waiting = waiters(directory)
     slots = []
     for slot in range(1, slot_count() + 1):
         lock = slot_file(directory, slot)
@@ -306,7 +309,9 @@ def status(directory):
         else:
             entry = {'slot': slot, 'state': 'free'}
         slots.append(entry)
-    return {'slots': slots, 'waiters': waiters(directory)}
+    held_runs = {(entry['pid'], entry['pid_start']) for entry in slots if entry['state'] == 'held'}
+    waiting = [entry for entry in waiting if (entry['pid'], entry['pid_start']) not in held_runs]
+    return {'slots': slots, 'waiters': waiting}
 
 
 def span(seconds):
