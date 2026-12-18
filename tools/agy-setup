@@ -40,6 +40,33 @@ HERE = Path(__file__).resolve().parent.parent
 # frontmatter and include overhead.
 MAX_RULE_BYTES = 22_000
 AGENT_TOOLS = ('read_file', 'run_command', 'send_message')
+WRITE_AGENT_TOOLS = frozenset({'edit_file', 'write_file'})
+CLAUDE_TO_AGY_TOOLS = {
+    'Read': ('read_file',),
+    'Grep': ('read_file', 'run_command'),
+    'Glob': ('read_file', 'run_command'),
+    'Edit': ('edit_file',),
+    'MultiEdit': ('edit_file',),
+    'Write': ('write_file',),
+    'Bash': ('run_command', 'manage_task'),
+    'WebSearch': ('search_web',),
+    'WebFetch': ('search_web',),
+    'Skill': ('read_file',),
+    'Agent': ('invoke_subagent', 'manage_subagents'),
+    'Task': ('invoke_subagent', 'manage_subagents'),
+    'SendMessage': ('send_message',),
+    'read_file': ('read_file',),
+    'edit_file': ('edit_file',),
+    'write_file': ('write_file',),
+    'run_command': ('run_command',),
+    'manage_task': ('manage_task',),
+    'search_web': ('search_web',),
+    'schedule': ('schedule',),
+    'invoke_subagent': ('invoke_subagent',),
+    'manage_subagents': ('manage_subagents',),
+    'define_subagent': ('define_subagent',),
+    'send_message': ('send_message',),
+}
 HOOK_MATCHER = 'run_command|edit_file|write_file|call_mcp_tool|mcp_afterglow_run'
 
 # Domain buckets for lessons from plugins/phosphor-works/lessons/*.md. Checked
@@ -260,16 +287,30 @@ def write_rules(agents_dir, checkout, workspace):
         )
 
 
+def strip_yaml_comment(line):
+    """Remove an unquoted YAML trailing # comment from LINE."""
+    quote = None
+    for index, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == '#' and (index == 0 or line[index - 1].isspace()):
+            return line[:index].rstrip()
+    return line.rstrip()
+
+
 def parse_yaml_string_list(raw):
     """Parse a YAML inline list ([a, b]) or block list (- a) into strings."""
-    raw = raw.strip()
+    raw = strip_yaml_comment(raw).strip() if '\n' not in raw else raw.strip()
     if not raw:
         return []
     if raw.startswith('[') and raw.endswith(']'):
         return [item.strip().strip('"\'') for item in raw[1:-1].split(',') if item.strip()]
     items = []
     for line in raw.splitlines():
-        stripped = line.strip()
+        stripped = strip_yaml_comment(line).strip()
         if stripped.startswith('- '):
             value = stripped[2:].strip().strip('"\'')
             if value:
@@ -498,6 +539,39 @@ def parse_frontmatter_fields(front):
     return fields
 
 
+def parse_agent_tools(raw_tools, source_path='<agent>'):
+    """Map frontmatter tools (Claude Code or Antigravity names) to an Antigravity tool list."""
+    if raw_tools is None:
+        return list(AGENT_TOOLS)
+    cleaned_lines = [strip_yaml_comment(line) for line in raw_tools.splitlines()]
+    raw = '\n'.join(line for line in cleaned_lines if line.strip()).strip()
+    if not raw:
+        raise ValueError(f'{source_path}: empty tools list in frontmatter')
+    if raw.startswith('[') or any(line.strip().startswith('- ') for line in raw.splitlines()):
+        names = parse_yaml_string_list(raw)
+    else:
+        names = [item.strip().strip('"\'') for item in raw.split(',') if item.strip()]
+
+    if not names:
+        raise ValueError(f'{source_path}: empty tools list in frontmatter')
+
+    mapped = []
+    unknown = []
+    for name in names:
+        targets = CLAUDE_TO_AGY_TOOLS.get(name)
+        if targets is None:
+            unknown.append(name)
+            continue
+        for agy_tool in targets:
+            if agy_tool not in mapped:
+                mapped.append(agy_tool)
+    if unknown:
+        raise ValueError(f'{source_path}: unknown tool(s) in frontmatter: {", ".join(unknown)}')
+    if 'send_message' not in mapped:
+        mapped.append('send_message')
+    return mapped
+
+
 def translate_agent(source_path, plugin):
     """Convert a Claude Code agent .md into an Antigravity custom subagent .md."""
     text = source_path.read_text(encoding='utf-8')
@@ -511,7 +585,9 @@ def translate_agent(source_path, plugin):
     if not description:
         raise ValueError(f'{source_path}: missing description in frontmatter')
 
-    tools_yaml = '\n'.join(f'  - {tool}' for tool in AGENT_TOOLS)
+    tools = parse_agent_tools(fields.get('tools'), source_path=source_path)
+    policy = 'auto' if (WRITE_AGENT_TOOLS & set(tools)) else 'sandbox'
+    tools_yaml = '\n'.join(f'  - {tool}' for tool in tools)
     header = (
         '---\n'
         f'name: {name}\n'
@@ -520,8 +596,9 @@ def translate_agent(source_path, plugin):
         f'{tools_yaml}\n'
         'subagent: true\n'
         'mainAgent: false\n'
+        'inheritCustomizations: true\n'
         'model: inherit\n'
-        'commandExecutionPolicy: sandbox\n'
+        f'commandExecutionPolicy: {policy}\n'
         '---\n\n'
     )
     note = ''
