@@ -79,3 +79,7 @@ repositories:
     type: git
     url: git@github.com:phosphorworks/afterglow-packages.git
     version: main
+  afterglow-agent-fleet:
+    type: git
+    url: git@github.com:phosphorworks/afterglow-agent-fleet.git
+    version: main
