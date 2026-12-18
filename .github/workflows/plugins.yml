@@ -10,9 +10,9 @@ name: Plugins
 on:
   push:
     branches: [main]
-    paths: [".agents/**", ".claude-plugin/**", "plugins/**", "tools/agy-setup", "tools/test_agy_setup.py", "tools/setup", "tools/pr-wait", "tools/test_pr_wait.py", "tools/run-slot", "tools/test_run_slot.py", "tools/change", "tools/test_change.py", "tools/sync", "tools/test_sync.py", ".github/workflows/plugins.yml"]
+    paths: [".agents/**", ".claude-plugin/**", "plugins/**", "tools/agy-setup", "tools/test_agy_setup.py", "tools/setup", "tools/pr-wait", "tools/test_pr_wait.py", "tools/run-slot", "tools/test_run_slot.py", "tools/change", "tools/test_change.py", "tools/sync", "tools/test_sync.py", "tools/nested-phosphor", "tools/test_nested_phosphor.py", ".github/workflows/plugins.yml"]
   pull_request:
-    paths: [".agents/**", ".claude-plugin/**", "plugins/**", "tools/agy-setup", "tools/test_agy_setup.py", "tools/setup", "tools/pr-wait", "tools/test_pr_wait.py", "tools/run-slot", "tools/test_run_slot.py", "tools/change", "tools/test_change.py", "tools/sync", "tools/test_sync.py", ".github/workflows/plugins.yml"]
+    paths: [".agents/**", ".claude-plugin/**", "plugins/**", "tools/agy-setup", "tools/test_agy_setup.py", "tools/setup", "tools/pr-wait", "tools/test_pr_wait.py", "tools/run-slot", "tools/test_run_slot.py", "tools/change", "tools/test_change.py", "tools/sync", "tools/test_sync.py", "tools/nested-phosphor", "tools/test_nested_phosphor.py", ".github/workflows/plugins.yml"]
   workflow_dispatch:
 
 permissions:
@@ -46,6 +46,9 @@ jobs:
 
       - name: sync tests
         run: python3 -I tools/test_sync.py
+
+      - name: nested-phosphor tests
+        run: python3 -I tools/test_nested_phosphor.py
 
       - name: Shell scripts
         run: |
