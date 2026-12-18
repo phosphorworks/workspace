@@ -249,6 +249,100 @@ class AgySetupTests(unittest.TestCase):
             ws_status = subprocess.run(['git', '-C', str(ws), 'status', '--porcelain'], capture_output=True, text=True)
             self.assertEqual(ws_status.stdout, '')
 
+    def test_agent_tool_translation_preserves_write_tools_and_keeps_reviewers_readonly(self):
+        def rendered_tools(agent_text):
+            front = agent_text.split('---\n', 2)[1]
+            fields = agy_setup.parse_frontmatter_fields(front)
+            return agy_setup.parse_yaml_string_list(fields['tools'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = make_fake_workspace(Path(tmp))
+            pw_agents = ws / 'plugins' / 'phosphor-works' / 'agents'
+            (pw_agents / 'coder.md').write_text(
+                '---\n'
+                'name: coder\n'
+                'description: "Coding subagent"\n'
+                'tools: Read, Edit, Write, Bash, Grep, Glob, WebSearch, WebFetch, Skill, Agent\n'
+                '---\n\n'
+                'Coder body.\n',
+                encoding='utf-8',
+            )
+            (pw_agents / 'yaml-list.md').write_text(
+                '---\n'
+                'name: yaml-list\n'
+                'description: "YAML list tools"\n'
+                'tools:\n'
+                '  - read_file # inspect files\n'
+                '  - edit_file # edit files\n'
+                '---\n\n'
+                'Body.\n',
+                encoding='utf-8',
+            )
+            (pw_agents / 'inline-write.md').write_text(
+                '---\n'
+                'name: inline-write\n'
+                'description: "Inline write list"\n'
+                'tools: [Read, Write, SendMessage, send_message] # trailing comment\n'
+                '---\n\n'
+                'Body.\n',
+                encoding='utf-8',
+            )
+
+            agy_setup.configure_checkout(ws, ws)
+
+            coder = (ws / '.agents' / 'agents' / 'coder.md').read_text(encoding='utf-8')
+            self.assertEqual(
+                rendered_tools(coder),
+                [
+                    'read_file',
+                    'edit_file',
+                    'write_file',
+                    'run_command',
+                    'manage_task',
+                    'search_web',
+                    'invoke_subagent',
+                    'manage_subagents',
+                    'send_message',
+                ],
+            )
+            self.assertIn('commandExecutionPolicy: auto\n', coder)
+            self.assertIn('inheritCustomizations: true\n', coder)
+
+            yaml_list = (ws / '.agents' / 'agents' / 'yaml-list.md').read_text(encoding='utf-8')
+            self.assertEqual(rendered_tools(yaml_list), ['read_file', 'edit_file', 'send_message'])
+            self.assertIn('commandExecutionPolicy: auto\n', yaml_list)
+
+            inline_write = (ws / '.agents' / 'agents' / 'inline-write.md').read_text(encoding='utf-8')
+            self.assertEqual(rendered_tools(inline_write), ['read_file', 'write_file', 'send_message'])
+            self.assertIn('commandExecutionPolicy: auto\n', inline_write)
+
+            reviewer = (ws / '.agents' / 'agents' / 'cpp-qt-reviewer.md').read_text(encoding='utf-8')
+            self.assertEqual(rendered_tools(reviewer), ['read_file', 'run_command', 'send_message'])
+            self.assertIn('commandExecutionPolicy: sandbox\n', reviewer)
+
+            scout = (ws / '.agents' / 'agents' / 'source-scout.md').read_text(encoding='utf-8')
+            self.assertEqual(rendered_tools(scout), ['run_command', 'manage_task', 'read_file', 'send_message'])
+            self.assertIn('commandExecutionPolicy: sandbox\n', scout)
+
+    def test_agent_tool_translation_rejects_unknown_or_empty_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_unknown = Path(tmp) / 'bad-unknown.md'
+            bad_unknown.write_text(
+                '---\nname: bad\ndescription: "Bad"\ntools: Read, Edti\n---\n\nBody.\n',
+                encoding='utf-8',
+            )
+            with self.assertRaises(ValueError) as ctx:
+                agy_setup.translate_agent(bad_unknown, 'phosphor-works')
+            self.assertIn('Edti', str(ctx.exception))
+
+            bad_empty = Path(tmp) / 'bad-empty.md'
+            bad_empty.write_text(
+                '---\nname: empty\ndescription: "Empty"\ntools: [] # none\n---\n\nBody.\n',
+                encoding='utf-8',
+            )
+            with self.assertRaises(ValueError):
+                agy_setup.translate_agent(bad_empty, 'phosphor-works')
+
 
 if __name__ == '__main__':
     unittest.main()

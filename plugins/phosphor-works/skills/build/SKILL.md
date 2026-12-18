@@ -191,7 +191,9 @@ binaries from the build tree, by PID.
 Reviewer and audit subagents must **not** run `ctest`, `cmake --build`, extra `cmake` configures or the test
 binaries. Six agents doing that at the same time once spawned enough daemon activations to crash the machine, and
 parallel builds give results that nobody can attribute. Reviewers read and grep. A single compiled standalone probe
-is fine. The main session runs the build and the suite once, serially.
+is fine. The main session runs the build and the suite once, serially. A `coder` subagent may build and test through
+`workspace/tools/run-slot` in its own delegated worktree. Never build concurrently in a build directory that another
+agent uses.
 
 ## Green does not mean it works
 
