@@ -61,7 +61,8 @@
     "phosphor-shell-libs": "collection",
     "Lambent": "app",
     "Phosphor": "app",
-    "afterglow-packages": "other"
+    "afterglow-packages": "other",
+    "afterglow-agent-fleet": "other"
   },
   "contributing": {
     "common": [["The configuration files, such as `.editorconfig` and `lefthook.yml`", "CC0-1.0"]],
@@ -135,6 +136,11 @@
       "afterglow-packages": {
         "parts": [["The package entries in `packages/`, `index.json` and `tools/check_package.py`", "CC0-1.0"],
                   ["The other tools and their tests", "GPL-3.0-or-later"]],
+        "texts": "`LICENSES/`"
+      },
+      "afterglow-agent-fleet": {
+        "parts": [["The Luau modules, Python tools, hook scripts, shaders and tests", "GPL-3.0-or-later"],
+                  ["`package.json` and shader `metadata.json` files", "CC0-1.0"]],
         "texts": "`LICENSES/`"
       },
       "phosphor-bots": {
