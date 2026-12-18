@@ -134,11 +134,13 @@ class LockCases(Slots):
         self.assertIn('gamma (pid', text)
 
         # The waiter takes the slot of a holder that ends, and its waiter file goes.
+        wait_file = os.path.join(self.dir, f'wait.{three.pid}.json')
         one.send_signal(signal.SIGTERM)
-        state = self.until(lambda s: three.pid in [slot.get('pid') for slot in self.held(s)],
+        state = self.until(lambda s: three.pid in [slot.get('pid') for slot in self.held(s)]
+                           and not os.path.exists(wait_file),
                            'the waiter did not take the free slot')
         self.assertEqual(state['waiters'], [])
-        self.assertFalse(os.path.exists(os.path.join(self.dir, f'wait.{three.pid}.json')))
+        self.assertFalse(os.path.exists(wait_file))
 
     def test_a_dead_waiter_counts_for_nothing(self):
         os.makedirs(self.dir)
@@ -308,6 +310,44 @@ class LockCases(Slots):
         self.assertEqual(self.tool('--free', 'x').returncode, 2)
         self.assertEqual(self.tool('--status', '--xml').returncode, 2)
         self.assertEqual(self.tool('--free', '2').returncode, 0)
+
+    def test_status_reads_waiters_before_slots_so_a_transitioning_run_never_vanishes(self):
+        os.makedirs(self.dir)
+        pid, start = os.getpid(), rs.pid_start(os.getpid())
+        wait_path = os.path.join(self.dir, f'wait.{pid}.json')
+        slot_path = os.path.join(self.dir, 'slot.1.json')
+        lock_path = os.path.join(self.dir, 'build.lock')
+        wait_record = {'pid': pid, 'pid_start': start, 'command': ['make'], 'cwd': '/', 'since': 1.0,
+                       'holder': 'gamma', 'exclusive': False}
+        slot_record = dict(wait_record, unit=f'run-slot-1-{pid}-{start}.scope')
+
+        # Simulate the waiter transitioning to a slot holder right between reading waiters and slots:
+        # status() must report the run as held (and never missing from both lists or duplicated).
+        real_waiters = rs.waiters
+        lock_fd = None
+
+        def waiters_then_take_slot(directory):
+            nonlocal lock_fd
+            found = real_waiters(directory)
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            rs.write_json(slot_path, slot_record)
+            os.unlink(wait_path)
+            return found
+
+        wait_fd = os.open(wait_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            fcntl.flock(wait_fd, fcntl.LOCK_EX)
+            os.write(wait_fd, json.dumps(wait_record).encode())
+            with mock.patch.object(rs, 'waiters', side_effect=waiters_then_take_slot), \
+                    mock.patch.dict(os.environ, {'HOME': self.home, 'PHOSPHOR_BUILD_SLOTS': '2'}):
+                state = rs.status(self.dir)
+            self.assertEqual([slot['pid'] for slot in self.held(state)], [pid])
+            self.assertEqual(state['waiters'], [])
+        finally:
+            os.close(wait_fd)
+            if lock_fd is not None:
+                os.close(lock_fd)
 
     def test_the_command_runs_and_gives_its_exit_status(self):
         self.assertEqual(self.tool('sh', '-c', 'exit 7').returncode, 7)
