@@ -24,8 +24,9 @@ source of the ranges, choices and descriptions, and the structs in `Settings.h` 
    (with a minimum and maximum), `enumKey` (with its choices), `colorKey`, `curveKey`, `stringKey`, or a raw `KeyDef`
    for a boolean, a list or a map. Pass `d.<field>` as the default. The
    store clamps and coerces from this definition, not from the struct.
-3. **The description.** It is user-facing prose under `docs/WRITING.md`: one or two short sentences, the unit, and
-   what an empty or zero value means. No em dash between clauses, no semicolons between sentences.
+3. **The description.** It is user-facing prose under `workspace/claude/writing-and-docs.md`: one or two short
+   sentences, the unit, and what an empty or zero value means. No em dash between clauses, no semicolons between
+   sentences.
 4. **The read.** Map the key into the struct in `SettingsStore::read()` (`st.read<T>(Group, QStringLiteral("key"))`).
 5. **The live apply.** Settings reload while Afterglow runs. Apply a change where the value is used: compare with
    the previous settings in `TerminalWindow::applySettings`, the reload handler in `app/Application.cpp`, or

@@ -37,8 +37,8 @@ A pack is a directory: `metadata.json`, one or more stages (`effect.frag`, buffe
 stages) and an optional `README.md`.
 
 - `metadata.json` has `id`, `name`, `category`, `description`, `author`, `version`, `fragmentShader`, and optional
-  `parameters` and `presets`. `description` and parameter names are user-facing prose (docs/WRITING.md). Metadata
-  files carry no SPDX header; `REUSE.toml` licenses them.
+  `parameters` and `presets`. `description` and parameter names are user-facing prose
+  (`workspace/claude/writing-and-docs.md`). Metadata files carry no SPDX header. `REUSE.toml` licenses them.
 - Each GLSL file starts with the SPDX header. New packs are `LGPL-2.1-or-later`. Keep the license of an existing file.
 - A stage defines `vec4 pTerminal(vec2 uv)` and returns premultiplied color. Afterglow adds `main()`, the
   parameters as `p_<id>`, and `terminal_lib.glsl`. It looks for `pTerminal` in the stage's own file, before it

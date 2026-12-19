@@ -9,7 +9,7 @@ Read by `phosphor-works:shader-reviewer` in addition to its own instructions.
 
 - Covers `data/shaders/**` (the bundled Phosphor and neutral packs, each a `metadata.json` plus GLSL, and in `data/shaders/shared/` the flat event pack implementations, the rim and spectrum headers and the terminal contract headers) and every shader pack under `examples/**` (`shaders`, `glasshouse/shaders`, `phosphor/shaders`, `packages/*/shaders`).
 - Afterglow packs are GLSL 4.50 baked to SPIR-V by QShaderBaker for Vulkan. A pack shades one canvas: a pane layer, a pane, the window, a buffer pass, the overview, the tab-switch or pane-effects pass over the window, or the overlay-transition pass over one pane.
-- docs/SHADER-API.md and docs/SHADERS.md are the user contract. docs/WRITING.md governs metadata `name`/`description` and README prose.
+- docs/SHADER-API.md and docs/SHADERS.md are the user contract. `workspace/claude/writing-and-docs.md` governs metadata `name`/`description` and README prose.
 - A contract header change must be checked against `libs/afterglow-render/include/AfterglowRender/ShaderProgram.h`, `PostChain.cpp`, every pack that includes it, and both docs.
 - Do not run `afterglow_renderpng`. Name the render that would settle a visual claim (pack, `--param`, `--time`, `--overview-amount`, `--overlay-progress` and so on).
 
