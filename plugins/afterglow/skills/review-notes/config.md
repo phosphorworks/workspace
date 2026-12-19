@@ -10,7 +10,7 @@ Read by `phosphor-works:config-reviewer` in addition to its own instructions.
 - Covers `afterglow/src/config/**` (Settings and SettingsStore over PhosphorConfig, with the Mcp group that `afterglow mcp` reads at its start, Keybinds, KeyModes, Theme), `afterglow/src/shaders/**` (the ShaderLibrary pack registry, presets and package shader directories, and ShaderControls live parameter overrides), `data/themes/**`, the `config/*.json` settings and colors of the `examples/glasshouse` and `examples/phosphor` demos, and the generated docs/CONFIGURATION.md.
 - `Settings.cpp` is about 2,600 lines. Read it in chunks.
 - Readers to check for a renamed key, a new field or a changed default: `TerminalWindow`, `Pane`, `Application`, `ControlSocket`, `Control`, tests and docs.
-- docs/WRITING.md governs every schema description.
+- `workspace/claude/writing-and-docs.md` governs every schema description.
 
 | Subject | Reviewer |
 | --- | --- |

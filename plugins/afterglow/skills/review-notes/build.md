@@ -13,7 +13,7 @@ Read by `phosphor-works:build-reviewer` in addition to its own instructions.
 - Tools and data: `tools/bench/**` with the recorded results in `data/benchmarks/**`, `tools/*.py`, `tools/headless_native.py`, `data/*.desktop`, the AppStream metainfo and `data/icons/**`.
 - Documents: `README.md`, `CHANGELOG.md`, `docs/**`, and the `README.md`, `PERFORMANCE.md`, `validation-results.json` and `preview.webp` of the `examples/glasshouse` and `examples/phosphor` demos.
 - Session tooling: `CLAUDE.md`, `.gitignore`, `.mcp.json` and `.claude/settings.json`. The guard hook, the skills and the reviewer definitions are in the workspace repo's Claude plugins.
-- docs/WRITING.md is the authority on prose in this repo.
+- `workspace/claude/writing-and-docs.md` is the authority on prose in this repo.
 - Read `.cpp` files over 800 lines in chunks.
 
 Hand-offs:
