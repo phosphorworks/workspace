@@ -165,6 +165,58 @@ class SharedRules(Case):
         self.allowed('git commit -m "fix: add -A handling"')
         self.allowed("git commit -F - <<'EOF'\ngit add -A\nEOF")
 
+    def test_git_add_pathspec_from_file(self):
+        """A pathspec file gets the checks of paths on the command line. Standard input cannot be read."""
+        lists = os.path.join(self.root, 'lists')
+        os.makedirs(lists, exist_ok=True)
+        for name, text in (('names', 'src/a.cpp\nsrc/b.cpp\n'), ('dot', 'src/a.cpp\n.\n'), ('star', '*\n'),
+                           ('local', 'build/x.o\n'), ('nul', 'src/a.cpp\0src/b.cpp\0')):
+            with open(os.path.join(lists, name), 'w') as f:
+                f.write(text)
+        self.allowed('git add --pathspec-from-file=lists/names')
+        self.allowed(f'git add --pathspec-from-file {lists}/names')
+        self.allowed('git add --pathspec-from-file=lists/nul --pathspec-file-nul')
+        self.blocked("printf '.\\n' > lists/new && git add --pathspec-from-file=lists/new", self.msg('pathspec_file'))
+        # The line may write the list before git add reads it, and the guard reads it before the line runs. So a
+        # list that another command of the line names is refused, also when an old copy of the file exists.
+        listing = 'git ls-files -m '
+        for writes in (listing + '> lists/names', listing + '>lists/names', listing + '>> lists/names',
+                       listing + '&>lists/names', listing + '&>> lists/names', listing + '>| lists/names',
+                       listing + '2>lists/names', listing + '| tee lists/names', 'cp lists/dot lists/names',
+                       'mv lists/dot lists/names', 'sort -o lists/names lists/dot', 'sort --output=lists/names lists/dot',
+                       listing + '> "$PWD/lists/names"', 'cat lists/names'):
+            for join in (' && ', '; ', '\n'):
+                command = f'{writes}{join}git add --pathspec-from-file=lists/names'
+                self.blocked(command, self.msg('pathspec_file'))
+        # A list named in an assignment value may be written through the variable or by the command.
+        self.blocked('OUT=names ./gen.sh && git add --pathspec-from-file=lists/names', self.msg('pathspec_file'))
+        self.blocked('L=lists/names; cp x $L; git add --pathspec-from-file=lists/names', self.msg('pathspec_file'))
+        # A commit message or a here-document that names the list is text, not a write.
+        self.allowed('git add --pathspec-from-file=lists/names && git commit -m "chore: stage the names"')
+        self.allowed('git add --pathspec-from-file=lists/names && git commit --message="names" -q')
+        self.allowed('git add --pathspec-from-file=lists/names && git commit -F - <<EOF\nstage names\nEOF')
+        # The guard reads what git reads, or calls the list broad: a quoted line (git unquotes it), a list larger
+        # than the guard reads, a relative list where git may run in more than one directory.
+        for name, text in (('quoted', '"build/x.o"\n'), ('large', 'src/a.cpp\n' * 120000)):
+            with open(os.path.join(lists, name), 'w') as f:
+                f.write(text)
+        self.blocked('git add --pathspec-from-file=lists/quoted', self.msg('broad'))
+        self.blocked('git add --pathspec-from-file=lists/large', self.msg('broad'))
+        self.blocked(f'env -C {lists} true; git add --pathspec-from-file=names', self.msg('broad'))
+        self.blocked('git add --pathspec-from-file=lists/names && git add --pathspec-from-file lists/names',
+                     self.msg('pathspec_file'))
+        # Only a regular file is read: /dev/stdin is the hook's own input, and a FIFO would hang the hook.
+        self.blocked('git add --pathspec-from-file=/dev/stdin', self.msg('broad'))
+        fifo = os.path.join(lists, 'fifo')
+        if not os.path.exists(fifo):
+            os.mkfifo(fifo)
+        self.blocked('git add --pathspec-from-file=lists/fifo', self.msg('broad'))
+        self.blocked('git add --pathspec-from-file=lists/dot', self.msg('broad'))
+        self.blocked('git add --pathspec-from-file=lists/star', self.msg('broad'))
+        self.blocked('git add --pathspec-from-file=lists/local', self.msg('local'))
+        self.blocked('git ls-files -m | git add --pathspec-from-file=-', self.msg('broad'))
+        self.blocked('git add --pathspec-from-file="$LIST"', self.msg('broad'))
+
     def test_workspace_issue_labels(self):
         ws = 'gh issue create -R phosphorworks/workspace --title T --body B'
         self.blocked(ws, self.msg('issue_labels'))
@@ -522,6 +574,110 @@ class SharedMainCheckouts(unittest.TestCase):
         self.assertIsNone(self.g.edit(os.path.join(self.wt, 'src', 'new.cpp')))
         self.assertIsNone(self.g.edit(os.path.join(self.claude_wt, 'x.md')))
         self.assertIsNone(self.g.edit(os.path.join(self.outside, 'x.md')))  # not beside workspace/
+
+    def test_cd_chains(self):
+        """Only `cd DIR && ...` moves the check. Every other cd keeps the directories before it."""
+        base = os.path.dirname(self.app)
+        scratch = os.path.join(base, 'scratch')
+        os.makedirs(scratch)
+        os.makedirs(os.path.join(self.app, 'src'))
+        home = os.path.join(base, 'private', 'home')
+        app, wt = self.app, self.wt
+        hinted = self.msg + ' ' + self.g.message('uncertain_cd')
+        # The media capture seeded a git repository under a private HOME from a session in the main checkout
+        seed = (f'H={home}; mkdir -p $H/Projects/aurora; cd $H/Projects/aurora && git init -q -b main . &&\n'
+                '  git config user.name Demo && git add README.md && git commit -q -m "chore: x"')
+        for allowed in (seed,
+                        f'cd {wt} && git commit -m x',
+                        f'cd {wt} >/dev/null 2>&1 && git add a.txt && git commit -m x',
+                        f'cd {wt} &>/dev/null && git commit -m x',
+                        f'git status; cd {wt} && git commit -m x | cat',
+                        f'W={wt}; cd "$W" && git add a.txt',
+                        f'W={wt}; export W; cd "$W" && git add a.txt',
+                        f'W={wt}\ncd "${{W}}" && git add a.txt',
+                        f'git init -q {scratch}/new; cd {scratch}/new && git commit -m x',
+                        f'cd {wt} || exit 1; git commit -m x',
+                        f'cd {wt} || exit; git add a.txt\ngit commit -m x',
+                        f'cd {wt} && git status --short | head -5 && git commit -m x',
+                        f'cd {wt} && make 2>&1 | tail -3 && git add a.txt && git commit -m x',
+                        f'cd {wt} && git diff --stat |& tail -1 && git commit -m x',
+                        f'H={scratch}; git -C $H/repo commit -m x'):
+            self.assertIsNone(self.g.bash(allowed, app), allowed)
+        # The main checkout stays protected: written out, through a variable, and in every unclear case
+        for where in (wt, scratch):
+            self.assertEqual(self.g.bash(f'cd {app} && git commit -m x', where), self.msg)
+            self.assertEqual(self.g.bash(f'R={app}; cd $R && git commit -m x', where), self.msg)
+            self.assertEqual(self.g.bash(f'export R={app}; cd "${{R}}/src"; git add a.txt', where), hinted)
+            self.assertEqual(self.g.bash(f'R={app}; git -C $R commit -m x', where), self.msg)
+        unclear = (
+            'cd "$ELSEWHERE" && git commit -m x', 'H=$(mktemp -d); cd $H; git commit -m x',
+            f'(cd {scratch} && git commit -m x)', f'cd {base}/missing; git commit -m x', 'cd -; git add a',
+            f'(cd {scratch}); git commit -m x', f'cd {scratch}; git commit -m x', f'cd {scratch}\ngit commit -m x',
+            f'mkdir -p {scratch}/b && cd {scratch}/b && git commit -m x',
+            # going back to the start
+            f'pushd {wt}; git status; popd; git commit -m x',
+            f'pushd {wt} >/dev/null && git status && popd && git add a.txt',
+            f'cd {wt} && git status; cd - && git commit -m x',
+            f'cd {wt} && git status && cd - && git commit -m x',
+            f'cd {wt} && cd $OLDPWD && git commit -m x',
+            f'cd {wt}; cd "${{OLDPWD}}"; git commit -m x',
+            f'pushd {wt}; pushd; git commit -m x',
+            f'cd {wt} && pushd && git commit -m x',
+            # a cd that may not run, or that runs in a subshell
+            f'cd {wt} || cd {scratch}; git commit -m x',
+            f'cd {scratch} || true; git commit -m x',
+            f'cd {wt} | true; git commit -m x',
+            f'cd {wt} & git commit -m x',
+            f'cd {wt} && git status & git commit -m x',
+            f'false && cd {wt}; git commit -m x',
+            f'[ -d {wt} ] && cd {wt}\ngit commit -m x',
+            f'true && cd {wt} && git commit -m x',
+            f'if true; then cd {wt}; fi; git commit -m x',
+            f'if true; then cd {wt} && git commit -m x; fi',
+            f'while false; do cd {wt}; done; git commit -m x',
+            f'case x in y) cd {wt};; esac; git commit -m x',
+            f'{{ cd {wt}; }}; git commit -m x',
+            f'f() {{ cd {wt}; }}; f && git commit -m x',
+            f'cd {wt} && git status; git commit -m x',
+            # a glob or the directory stack is the shell's to decide
+            f'cd {base}/Lam* && git commit -m x', f'cd {base}/Lamb?nt && git commit -m x',
+            f'pushd {wt}; cd -0 && git commit -m x', f'pushd {wt}; cd +1 && git commit -m x',
+            f'pushd {wt}; cd -1 && git commit -m x',
+            # a top-level return does not stop a bash script
+            f'cd {wt} || return; git commit -m x', f'bash -c "cd {base}/nope || return; git commit -m x"',
+            # source, . and eval run in this shell, and may cd
+            f'cd {wt} && source x.sh && git commit -m x', f'cd {wt} && . ./x.sh && git commit -m x',
+            f'cd {wt} && eval "$X" && git commit -m x',
+            f'cd {wt} && git status | cd {app} && git commit -m x',
+            f'cd {wt} || exit 1 | true; git commit -m x',
+            f'cd {wt} && env -C {app} true && git commit -m x',
+            # child shells start from every directory: they inherit OLDPWD
+            f'cd {wt} && bash -c "cd - && git commit -m x"',
+            f'cd {wt} && bash -c "git commit -m x"',
+            # an assignment that may not run, or that runs in a subshell, makes the variable unknown
+            f'R={app}; false && R={wt}; cd $R && git commit -m x',
+            f'R={app}; true || R={wt}; cd $R && git commit -m x',
+            f'R={app}; (R={wt}); cd $R && git commit -m x',
+            f'R={app}; if true; then R={wt}; fi; cd $R && git commit -m x',
+            f'R={wt}; read R < /dev/null; cd $R && git commit -m x',
+            f'R={wt}; unset R; cd $R && git commit -m x',
+            f'R={wt}; R+=/../../../Lambent; cd $R && git commit -m x',
+            f'R={wt}; declare R+=/../../../Lambent; cd $R && git commit -m x',
+            f'R={wt}; export R+=/../../../Lambent; cd $R && git commit -m x',
+            f'readonly R={app}; R={wt}; cd $R && git commit -m x',
+            f'declare -r R={app}; R={wt}; cd $R && git commit -m x',
+            f'X={app}; declare -n R=X; cd $R && git commit -m x',
+            f'R=; : ${{R:={app}}}; cd $R && git commit -m x',
+            f'R={wt}; let R=1; cd $R && git commit -m x',
+            f'cd {wt}/{{..,x}}/../../Lambent && git commit -m x',
+        )
+        for command in unclear:
+            self.assertEqual(self.g.bash(command, app), hinted, command)
+        # A chain that moves to the main checkout is refused there
+        self.assertEqual(self.g.bash(f'cd {app} || exit 1; git add a.txt', wt), self.msg)
+        # A glob that matches the main checkout is the main checkout, for cd and for git -C
+        self.assertEqual(self.g.bash(f'cd {base}/Lamb?nt && git commit -m x', wt), hinted)
+        self.assertEqual(self.g.bash(f'git -C {base}/Lam*nt commit -m x', wt), self.msg)
 
     def test_a_new_repository_takes_its_first_commit(self):
         self.assertIsNone(self.g.bash('git commit -m "feat: create Fresh"', self.new))
