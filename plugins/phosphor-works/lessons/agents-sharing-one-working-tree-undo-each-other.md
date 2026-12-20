@@ -10,4 +10,5 @@ added: 2026-11-24
 
 `git stash`, `reset --hard` and `checkout`, run to check a pre-existing failure, once wiped other agents'
 uncommitted work. Mutation checks run in a separate worktree or scratch copy, and nobody runs checkout, restore,
-stash or reset in a shared tree.
+stash or reset in a shared tree. A reviewer who reads a worktree while a mutant is in it reports a false finding.
+This once gave a false HIGH that cost a review round.
