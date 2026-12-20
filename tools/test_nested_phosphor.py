@@ -825,6 +825,38 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             (store / "good" / "bin").mkdir(parents=True)
             (store / "good" / "bin" / "sleep").symlink_to("../link")
             (store / "good" / "link").symlink_to(store / "coreutils" / "bin" / "sleep")
+
+            def program(path: Path) -> None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("")
+                path.chmod(0o755)
+
+            # The kernel resolves sub before "..", so x/bin/sleep runs out/real/sleep, outside the store
+            program(Path(tmp) / "out" / "real" / "sleep")
+            program(store / "x" / "real" / "sleep")
+            (Path(tmp) / "out" / "a").mkdir()
+            (store / "x" / "sub").symlink_to(Path(tmp) / "out" / "a")
+            (store / "x" / "bin").mkdir()
+            (store / "x" / "bin" / "sleep").symlink_to("../sub/../real/sleep")
+            # An absolute link through out, which the holder does not show
+            (store / "y" / "bin").mkdir(parents=True)
+            (store / "y" / "bin" / "sleep").symlink_to(f"{tmp}/out/../store/x/real/sleep")
+            # A link through a folder link in the store, and a relative link from the folder that it resolves to.
+            # From the folder as written, ../prog is a link out of the store.
+            program(store / "p" / "prog")
+            (store / "p" / "q").mkdir()
+            (store / "p" / "q" / "sleep").symlink_to("../prog")
+            (store / "alias").symlink_to(store / "p" / "q")
+            (store / "prog").symlink_to(Path(tmp) / "outside" / "sleep")
+            (store / "rel" / "bin").mkdir(parents=True)
+            (store / "rel" / "bin" / "sleep").symlink_to(store / "alias" / "sleep")
+            # A link with ".." that stays in the store, as distribution packages make them
+            program(store / "u" / "lib" / "core" / "sleep")
+            (store / "u" / "bin").mkdir(parents=True)
+            (store / "u" / "bin" / "sleep").symlink_to("../lib/core/sleep")
+            # An entry of HOLDER_PATHS that is a link to a folder outside them
+            program(Path(tmp) / "realstore" / "c" / "bin" / "sleep")
+            (Path(tmp) / "linkstore").symlink_to(Path(tmp) / "realstore")
             with mock.patch.object(np, "HOLDER_PATHS", [str(store)]):
                 # home-bin and other are not in the holder, the sleep of leak, chain and via links out of it, and
                 # dir/bin/sleep is a folder. So sw counts.
@@ -832,11 +864,20 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                            f"{store}/via/bin", f"{tmp}/other", f"{tmp}/sw"]
                 found = np.holder_sleep(":".join(folders))
                 self.assertEqual(found, str(store / "coreutils" / "bin" / "sleep"))
-                self.assertEqual(np.holder_sleep(f"{store}/good/bin"), str(store / "good" / "bin" / "sleep"))
+                for name in ("good", "rel", "u"):
+                    self.assertEqual(np.holder_sleep(f"{store}/{name}/bin"), str(store / name / "bin" / "sleep"))
                 for path in (f"{tmp}/home-bin", f"{store}/leak/bin", f"{store}/dir/bin", f"{store}/chain/bin",
-                             f"{store}/via/bin"):
+                             f"{store}/via/bin", f"{store}/x/bin", f"{store}/y/bin"):
                     with self.assertRaises(np.HarnessError):
                         np.holder_sleep(path)
+            with mock.patch.object(np, "HOLDER_PATHS", [f"{tmp}/linkstore"]):
+                for path in (f"{tmp}/linkstore/c/bin", f"{tmp}/realstore/c/bin"):
+                    with self.assertRaises(np.HarnessError):
+                        np.holder_sleep(path)
+            # A loop of links ends the walk
+            (store / "loop-a").symlink_to(store / "loop-b")
+            (store / "loop-b").symlink_to(store / "loop-a")
+            self.assertIsNone(np._holder_path(str(store), "loop-a/sleep", [str(store)], [40]))
             # On this host, a sleep link outside the holder does not count, and the result is below HOLDER_PATHS
             found = np.holder_sleep(f"{tmp}/home-bin:" + os.environ.get("PATH", ""))
             roots = [os.path.realpath(p) for p in np.HOLDER_PATHS]
@@ -905,6 +946,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             self.assertEqual(join([str(os.getpid()), str(start + 1), "/usr/bin/bwrap"]), 1)
             self.assertEqual(join(["999999999", "1", "/usr/bin/bwrap"]), 1)
             self.assertEqual(join(["x"]), 1)
+            self.assertEqual(join([str(os.getpid()), str(start)]), 1)  # no command
             # The holder ends between the two opens
             real_open = os.open
             calls: list[str] = []
@@ -924,6 +966,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             self.assertEqual(seen, [])
         self.assertIn("Start the session again", err.getvalue())
         self.assertIn("no free file descriptor below 10", err.getvalue())
+        self.assertIn("needs PID START COMMAND", err.getvalue())
 
         user, pid = os.readlink("/proc/self/ns/user"), os.readlink("/proc/self/ns/pid")
         join([str(os.getpid()), str(start), "/usr/bin/bwrap", "--userns", "{userns}", "--pidns", "{pidns}", "--",
