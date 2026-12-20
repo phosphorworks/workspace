@@ -792,7 +792,8 @@ def join_session_namespaces(argv: list[str]) -> int:
     and checks the holder after, so it never joins a PID that a new process reuses. It moves the two descriptors
     to free numbers below 10, because a shell can close only those. Then the first {userns} and {pidns}
     arguments (bwrap options before "--") and the first CLOSER_SCRIPT get those numbers. The program's own
-    arguments come after them and stay the same. Last, bwrap replaces this process."""
+    arguments come after them and stay the same. Last, bwrap replaces this process. When bwrap cannot start, the
+    function prints an error and returns 1."""
     error = "nested-phosphor: error: the sandbox of the session stopped. Start the session again."
     held: list[int] = []  # The descriptors that this function holds. A failed join closes them.
 
@@ -806,6 +807,9 @@ def join_session_namespaces(argv: list[str]) -> int:
     try:
         try:
             pid, start, cmd = int(argv[0]), int(argv[1]), list(argv[2:])
+            if not cmd:
+                print(f"nested-phosphor: error: {JOIN_OPTION} needs PID START COMMAND...", file=sys.stderr)
+                return 1
             for name in ("user", "pid"):
                 held.append(os.open(f"/proc/{pid}/ns/{name}", os.O_RDONLY))
         except (OSError, ValueError, IndexError):
@@ -856,32 +860,51 @@ def _comm(pid: int) -> str:
 HOLDER_STOP_WAIT = 0.2
 
 
+def _holder_path(base: str, target: str, written: list[str], links: list[int]) -> str | None:
+    """Resolve target from the resolved folder base, one part at a time, as the kernel does. Return the resolved
+    path, or None when a step is not in the holder. A step is in the holder when it is below an entry of written,
+    or when it is a folder above one, such as / or /nix. An entry of written that is a link is the same link in
+    the holder. links[0] counts the links that the kernel can still follow (40 in all)."""
+
+    def in_holder(path: str) -> bool:
+        return any(_below(path, root) or _below(root, path) for root in written)
+
+    current = "/" if target.startswith("/") else base
+    for part in [p for p in target.split("/") if p not in ("", ".")]:
+        if part == "..":
+            current = os.path.dirname(current)  # current has no link in it, so its parent is the kernel's
+            continue
+        step = os.path.join(current, part)
+        if not in_holder(step):
+            return None
+        if os.path.islink(step) and step not in written:
+            links[0] -= 1
+            resolved = _holder_path(current, os.readlink(step), written, links) if links[0] >= 0 else None
+            if resolved is None:
+                return None
+            current = resolved
+        else:
+            current = os.path.realpath(step)
+            if not in_holder(current):
+                return None
+    return current
+
+
 def holder_sleep(path_env: str) -> str:
     """Return the first sleep on PATH, then in /usr/bin, that the holder can run. Raise HarnessError when there
-    is none. The holder shows only HOLDER_PATHS, so each folder on the chain of links from sleep to its program
-    must be below one of them, as written and as resolved. The chain has at most 40 links, as in the kernel. The
-    returned path has the resolved folder and keeps the name sleep. On NixOS and busybox systems, sleep is a
-    link to one program that acts on the name that starts it."""
+    is none. The holder shows only HOLDER_PATHS, as written. So the function follows sleep and each link on the
+    way to its program as the kernel does, and refuses a step outside them (_holder_path). The returned path has
+    the resolved folder and keeps the name sleep. On NixOS and busybox systems, sleep is a link to one program
+    that acts on the name that starts it."""
     written = [os.path.normpath(p) for p in HOLDER_PATHS]
-    shown = [os.path.realpath(p) for p in HOLDER_PATHS]
-
-    def holder_shows(folder: str) -> bool:
-        return any(_below(os.path.normpath(folder), root) for root in written + shown) and any(
-            _below(os.path.realpath(folder), root) for root in shown)
-
     for folder in [d for d in path_env.split(":") if d.startswith("/")] + ["/usr/bin"]:
         candidate = os.path.join(folder, "sleep")
         if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
             continue
-        found = os.path.join(os.path.realpath(folder), "sleep")
-        step = found
-        for _ in range(41):  # the file and at most 40 links
-            if not holder_shows(os.path.dirname(step)):
-                break
-            if not os.path.islink(step):
-                return found
-            # A relative link starts in the resolved folder of the link
-            step = os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(step)), os.readlink(step)))
+        real_folder = os.path.realpath(folder)
+        program = _holder_path(real_folder, "sleep", written, [40])
+        if program and os.path.isfile(program) and any(_below(program, root) for root in written):
+            return os.path.join(real_folder, "sleep")
     raise HarnessError("no sleep program in /usr, /bin, /nix/store or /gnu for the sandbox of the session")
 
 
