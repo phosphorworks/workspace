@@ -874,6 +874,30 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 for path in (f"{tmp}/linkstore/c/bin", f"{tmp}/realstore/c/bin"):
                     with self.assertRaises(np.HarnessError):
                         np.holder_sleep(path)
+            # An entry that is a link is the same link in the holder, so the walk follows its text. A link to the
+            # store counts, and a link through a folder outside the holder does not.
+            (Path(tmp) / "storelink").symlink_to(store)
+            (store / "sl" / "bin").mkdir(parents=True)
+            (store / "sl" / "bin" / "sleep").symlink_to(f"{tmp}/storelink/coreutils/bin/coreutils")
+            (Path(tmp) / "hop-dir").symlink_to(store)
+            (Path(tmp) / "hoplink").symlink_to(Path(tmp) / "hop-dir")
+            (store / "hl" / "bin").mkdir(parents=True)
+            (store / "hl" / "bin" / "sleep").symlink_to(f"{tmp}/hoplink/coreutils/bin/coreutils")
+            with mock.patch.object(np, "HOLDER_PATHS", [str(store), f"{tmp}/storelink", f"{tmp}/hoplink"]):
+                self.assertEqual(np.holder_sleep(f"{store}/sl/bin"), str(store / "sl" / "bin" / "sleep"))
+                with self.assertRaises(np.HarnessError):
+                    np.holder_sleep(f"{store}/hl/bin")
+            # bwrap makes the folders above an entry, so a host link there (/nix -> /opt/nixroot) does not count
+            program(Path(tmp) / "nixroot" / "store" / "x" / "bin" / "sleep")
+            (Path(tmp) / "nixlink").symlink_to(Path(tmp) / "nixroot")
+            with mock.patch.object(np, "HOLDER_PATHS", [f"{tmp}/nixlink/store"]):
+                self.assertEqual(np.holder_sleep(f"{tmp}/nixlink/store/x/bin"), f"{tmp}/nixlink/store/x/bin/sleep")
+            # The kernel refuses a part after a file or a missing folder, and a final "/" or "." after a file
+            for target in ("coreutils/bin/coreutils/x", "coreutils/bin/coreutils/..", "missing/../coreutils",
+                           "coreutils/bin/coreutils/", "coreutils/bin/coreutils/."):
+                self.assertIsNone(np._holder_path(str(store), target, [str(store)], [40]), target)
+            self.assertEqual(np._holder_path(str(store), "coreutils/bin/../bin/", [str(store)], [40]),
+                             str(store / "coreutils" / "bin"))
             # A loop of links ends the walk
             (store / "loop-a").symlink_to(store / "loop-b")
             (store / "loop-b").symlink_to(store / "loop-a")
