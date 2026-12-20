@@ -36,6 +36,19 @@ CPU time of the scope (cpu.stat of its cgroup) did not grow, measured from one -
 next. --json prints {"slots": [...], "waiters": [...]} with the fields above, "state" (free,
 held, or unknown for a lock with no valid record) and "idle_seconds".
 
+With --exclusive, the run also watches the memory of each GPU, because it does not own the GPUs.
+It reads mem_info_vram_used and mem_info_vram_total of each card in /sys/class/drm (or in
+RUN_SLOT_DRM). It prints a warning when the run starts with a GPU whose memory is GPU_FULL percent
+full or more. It prints a warning each time the memory in use is GPU_STEP bytes or more away from
+its value at the start, or at the last warning. A model that another process loads is an example.
+Something may disturb such a run. In workspace#157, another process filled the memory of a GPU.
+The clients of that GPU dropped frames for some minutes after it. The likely cause is that the
+driver moves buffers out of the memory, but no trace shows it. A memory that stays full for longer
+did not disturb a run. So repeat the measurement when the memory is steady for 5 minutes. The
+first warning covers every card that reports its memory, an integrated GPU too. The watcher is a
+process of its own that holds no slot lock and ends with the command. It looks every GPU_PERIOD
+seconds (RUN_SLOT_GPU_PERIOD).
+
 --free N stops the scope of slot N with `systemctl --user stop`. It first tests the lock (the pid
 of the record holds it), then the unit (that pid is in the scope of the record, and the scope is
 active), then the pid (its start time is the recorded one). When one test fails, it stops
@@ -51,13 +64,18 @@ is still held, 2 on a wrong argument.
 
 import fcntl
 import json
+import math
 import os
+import select
 import signal
 import subprocess
 import sys
 import time
 
 IDLE_NOTE = 360  # A scope whose CPU time did not grow for this many seconds shows as idle.
+GPU_FULL = 85  # An exclusive run warns when it starts with the memory of a GPU this full, in percent.
+GPU_STEP = 4 * 2**30  # It warns when the memory in use is this far from the last value it named, in bytes.
+GPU_PERIOD = 1  # Seconds from one look at the GPUs to the next, while an exclusive run lasts.
 
 
 def state_dir():
@@ -460,8 +478,121 @@ def take(path, flags, waiter):
     return fd
 
 
+def read_number(path):
+    try:
+        with open(path, encoding='ascii') as f:
+            return int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def gpus():
+    """The GPUs that report their memory, by name (the PCI address): the bytes in use and in all."""
+    root = os.environ.get('RUN_SLOT_DRM', '/sys/class/drm')
+    found = {}
+    try:
+        cards = sorted(os.listdir(root))
+    except OSError:
+        return found
+    for card in cards:
+        device = os.path.join(root, card, 'device')
+        if not card.startswith('card') or not card[4:].isdigit():
+            continue
+        used = read_number(os.path.join(device, 'mem_info_vram_used'))
+        total = read_number(os.path.join(device, 'mem_info_vram_total'))
+        if used is not None and total:
+            found[os.path.basename(os.path.realpath(device))] = (used, total)
+    return found
+
+
+GPU_ADVICE = ('A measurement that uses this GPU may be disturbed, mostly when another process filled the memory '
+              'in the last minutes. Repeat it when the memory is steady for 5 minutes.')
+
+
+def gib(count):
+    return f'{count / 2**30:.1f}'
+
+
+def gpu_warnings(base, now):
+    """The warnings for one look. `base` has the bytes in use that each GPU is compared with.
+
+    It is empty at the start of the run. Each look adds the GPUs that are new. A warning moves
+    the value of its GPU. So a slow load gives one warning for each GPU_STEP, not one for each look."""
+    lines = []
+    for name, (used, total) in now.items():
+        if not base and used * 100 // total >= GPU_FULL:
+            lines.append(f'run-slot: warning: GPU {name}: its memory is {used * 100 // total}% full '
+                         f'({gib(used)} of {gib(total)} GiB). {GPU_ADVICE}')
+        elif name in base and abs(used - base[name]) >= GPU_STEP:
+            lines.append(f'run-slot: warning: GPU {name}: its memory in use changed from {gib(base[name])} '
+                         f"to {gib(used)} GiB at {time.strftime('%H:%M:%S')}. {GPU_ADVICE}")
+            base[name] = used
+    for name, (used, _) in now.items():
+        base.setdefault(name, used)
+    return lines
+
+
+def gpu_period():
+    try:
+        period = float(os.environ.get('RUN_SLOT_GPU_PERIOD', GPU_PERIOD))
+    except ValueError:
+        period = math.inf
+    if not math.isfinite(period):
+        sys.exit('run-slot: RUN_SLOT_GPU_PERIOD is not a number')
+    return max(0.05, period)
+
+
+def watch_gpus():
+    """Starts the process that warns about each GPU in use. Returns the pipe that tells it to look.
+
+    The watcher starts before the run opens a lock file, so it never holds a slot lock. It looks
+    when the run has its slots, then every period. It ends when the command ends, because the
+    command keeps the pid of this process. A second fork makes it no child of the command, so a
+    command that waits for all its children does not wait for it. With no watcher, the run goes on."""
+    period = gpu_period()
+    if not gpus():
+        return None
+    try:
+        watched = os.pidfd_open(os.getpid())
+    except OSError:
+        return None
+    ready, go = os.pipe()
+    try:
+        first = os.fork()
+    except OSError:
+        for fd in (watched, ready, go):
+            os.close(fd)
+        return None
+    if first:
+        os.close(watched)
+        os.close(ready)
+        try:
+            os.waitpid(first, 0)
+        except ChildProcessError:
+            pass  # The caller ignores SIGCHLD, so the kernel took the first child.
+        return go
+    try:
+        os.close(go)
+        if os.fork():
+            os._exit(0)
+        null = os.open(os.devnull, os.O_RDWR)
+        os.dup2(null, 0)
+        os.dup2(null, 1)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if os.read(ready, 1):
+            base = {}
+            while True:
+                for line in gpu_warnings(base, gpus()):
+                    os.write(2, f'{line}\n'.encode())
+                if select.select([watched], [], [], period)[0]:
+                    break
+    finally:
+        os._exit(0)
+
+
 def run(command, exclusive):
     directory, slots = state_dir(), slot_count()
+    go = watch_gpus() if exclusive else None
     waiter = Waiter(directory, command, exclusive)
     # A run holds the gate only while it takes its slots: an exclusive run alone, shared runs
     # together. So a waiting exclusive run gets the gate as soon as no shared run is looking, and
@@ -497,6 +628,14 @@ def run(command, exclusive):
         # The holder record is there before the waiter record goes, so a reader always sees this run.
         waiter.stop()
 
+    if go is not None:
+        try:
+            # SIGPIPE is still ignored here, so a watcher that died gives an error, not a signal.
+            os.write(go, b'1')
+        except OSError:
+            pass
+        finally:
+            os.close(go)
     memory = os.environ.get('PHOSPHOR_BUILD_MEMORY', '20G')
     argv = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit', unit,
             '-p', f'MemoryMax={memory}', '-p', 'MemorySwapMax=0', '--', *command]
