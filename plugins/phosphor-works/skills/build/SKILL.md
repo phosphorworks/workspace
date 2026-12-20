@@ -59,6 +59,9 @@ build at the cap. Several sessions can work at the same time, so build slots lim
 - `run-slot` takes one of 2 slots and waits while both are in use. It runs the command in a systemd scope with
   `MemoryMax=20G` and no swap. It releases the slot when the command ends, so run only the step in it, and read the
   results or edit code after it.
+- When the command ends, `run-slot` stops each process that the command left in its scope. Start a session that must
+  continue to run, such as a nested compositor or a server, outside `run-slot`. Use its own tool (such as
+  `workspace/tools/nested-phosphor start` or `tools/nested-kwin/run-nested.sh` of PlasmaZones) or an Afterglow pane.
 - Run a measurement (a benchmark, a profile, a timing comparison) with `run-slot --exclusive <command>`. It takes
   both slots for the whole phase, so that no build of another session runs beside it and changes the numbers.
 - `run-slot --exclusive` does not own the GPU. It prints `run-slot: warning: GPU ...` when it starts with the

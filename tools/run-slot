@@ -19,22 +19,62 @@ Slot 1 is the lock file build.lock, which a plain `flock ~/.cache/phosphor-works
 also takes. Slot N is build.lock.N. The lock is the truth for a slot. The files below only
 describe it, and a reader ignores each one that its lock does not confirm.
 
-  slot.N.json    The holder of slot N: pid, pid_start (the start time of the pid, in clock ticks
-                 since boot), unit (the scope), command, cwd, since (seconds since the epoch),
-                 holder (the text of RUN_SLOT_HOLDER) and exclusive. It is valid only while that
-                 pid, with that start time, holds the lock of the slot.
+  slot.N.json    The holder of slot N, with the fields below. It is valid only while that pid,
+                 with that start time, holds the lock of the slot.
   wait.PID.json  A run that waits for a slot: pid, pid_start, command, cwd, since, holder and
                  exclusive. The waiter holds a lock on the file while it waits. It is valid only
                  while that lock is held, so the file of a waiter that died counts for nothing.
   idle.N.json    The CPU time of the scope of slot N at the last --status, and when it last grew.
 
+The fields of a record:
+
+  pid             The process of run-slot.
+  pid_start       The start time of that pid, in clock ticks since boot.
+  unit            The scope of the command.
+  main_pid        The pid of the main process of the scope, or null until it starts.
+  main_pid_start  The start time of main_pid.
+  command         The command and its arguments.
+  cwd             The working directory of the command.
+  since           When the run took the slot, in seconds since the epoch.
+  holder          The text of RUN_SLOT_HOLDER.
+  exclusive       Whether the run holds every slot.
+
+A record of an older run-slot has no main_pid. Its pid is the command, which runs in the scope.
+
 The scope of a run is run-slot-N-PID-PIDSTART.scope (N is x for an exclusive run), started with
 --collect. A reused pid has another start time, so two names never collide.
+
+run-slot stays the parent of the run. It takes the slot locks on descriptors that close at an
+exec, starts `systemd-run --user --scope` as its child and waits for it. So no process of the
+command holds a slot, and a process that outlives the command cannot keep the slot. When the
+command ends, run-slot stops what is still in the scope with `systemctl --user stop`. A process
+in a child cgroup of the scope counts too. The stop has no time limit of its own. systemd kills
+what is left after TimeoutStopSec of the scope. Then run-slot ends with the exit status of the
+command. When a signal ended the command, run-slot ends by the same signal (exit status 128+N
+for a signal that dumps a core). run-slot passes SIGINT, SIGTERM, SIGHUP and SIGQUIT on to the
+command. The terminal sends ^C and ^\\ to the whole foreground process group. So run-slot does
+not pass on these when the command is in the process group of run-slot. The kernel sends a
+hangup of the terminal to the session leader. So run-slot passes a hangup from the kernel on
+only when it leads the session. A signal that a caller sends to the process group, or to each
+process of the tree, reaches the command twice. run-slot cannot tell it apart from a signal for
+run-slot alone.
+
+A guard process stops the scope when run-slot ends before the command. A SIGKILL is an example.
+The guard also stops the scope when run-slot cannot confirm that the scope stopped at the end of
+the run. When systemd-run is not in the scope 120 seconds after run-slot ended, the guard kills
+systemd-run. The guard is no descendant of run-slot, so a stop that signals the whole process
+tree does not reach it. In a test, the Bash tool of Claude Code stopped a command that way. It
+sent SIGTERM to each descendant, also to one in a session of its own. The guard holds copies of
+the slot locks and keeps them until the scope has stopped. So a new run never shares the machine
+with a run that still stops. run-slot waits up to 10 seconds for the guard to end before it ends
+itself. The guard stays in the cgroup of the caller. A stop of that whole cgroup, such as a
+logout, ends the guard too, and the scope then runs on without a slot.
 
 --status prints each slot and each waiter. For a held slot it gives the idle time: how long the
 CPU time of the scope (cpu.stat of its cgroup) did not grow, measured from one --status to the
 next. --json prints {"slots": [...], "waiters": [...]} with the fields above, "state" (free,
-held, or unknown for a lock with no valid record) and "idle_seconds".
+held, or unknown for a lock with no valid record) and "idle_seconds". An unknown slot also has
+"open_by", the processes that hold the lock. A guard that stops a scope is one.
 
 With --exclusive, the run also watches the memory of each GPU, because it does not own the GPUs.
 It reads mem_info_vram_used and mem_info_vram_total of each card in /sys/class/drm (or in
@@ -46,20 +86,28 @@ The clients of that GPU dropped frames for some minutes after it. The likely cau
 driver moves buffers out of the memory, but no trace shows it. A memory that stays full for longer
 did not disturb a run. So repeat the measurement when the memory is steady for 5 minutes. The
 first warning covers every card that reports its memory, an integrated GPU too. The watcher is a
-process of its own that holds no slot lock and ends with the command. It looks every GPU_PERIOD
+process of its own that holds no slot lock and ends with run-slot. It looks every GPU_PERIOD
 seconds (RUN_SLOT_GPU_PERIOD).
 
---free N stops the scope of slot N with `systemctl --user stop`. It first tests the lock (the pid
-of the record holds it), then the unit (that pid is in the scope of the record, and the scope is
-active), then the pid (its start time is the recorded one). When one test fails, it stops
-nothing. It refuses an exclusive run: stop a measurement in its own pane. With --pid PID, it
-stops only the run of that pid. A caller that saw the holder earlier, such as a button, passes
-it, so that a run that took the slot since then keeps running. Every child of the
-command inherits the slot lock. When a process that left the scope still holds it after the
-stop, --free names that process and stops nothing more.
+--free N stops the scope of slot N with `systemctl --user stop`. It first tests that the pid of
+the record holds the lock, with the recorded start time. Then it tests the unit. The unit has
+the name that run-slot gives the scope of that pid. For a record of an older run-slot, its pid
+must also be in that scope. When one test fails, it stops nothing. Right after the start of a
+run, systemd-run can still make the scope, and --free waits up to 10 seconds for it. After that,
+it stops nothing when the scope has not started. A scope that already stops is stopped again,
+and --free waits for it. When the command of the run has ended and its scope is not active,
+--free stops nothing. It waits for run-slot to finish the run. If ^Z stopped that run-slot,
+--free continues it and its children first. In all other cases, --free stops nothing when the
+scope is not active. It refuses an exclusive run. Stop a measurement in its own pane. With --pid
+PID, it stops only the run of that pid. A caller that saw the holder earlier, such as a button,
+passes it. Then a run that took the slot since then keeps running. When the scope stops,
+run-slot ends and the slot frees. An older run-slot passed the slot lock to each child of the
+command. When a process still holds the lock of such a run after the stop, --free names that
+process and stops nothing more.
 
-Exit status of --free: 0 when the slot is free afterward, 1 when it stopped nothing or the slot
-is still held, 2 on a wrong argument.
+Exit status of --free: 0 when the slot is free, or when the run of the record no longer holds
+it afterward. 1 when --free refuses, when systemctl cannot stop the scope, or when that run still
+holds the slot after 10 seconds. 2 on a wrong argument.
 """
 
 import fcntl
@@ -68,6 +116,7 @@ import math
 import os
 import select
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -136,21 +185,32 @@ def flock_owners(path):
     return owners
 
 
-def has_open(pid, path):
-    """Whether the process has a descriptor on the file at path."""
+def descriptors_on(pid, path):
+    """The descriptors of the process that are on the file at path. It reads each link first, and
+    stats only a link with the file name of path. A stat follows the link into its file system,
+    and a stuck network mount would block it. The directory of the link is not compared, because
+    a process in another mount namespace, such as a sandbox, sees the file at another path."""
     try:
-        want = os.stat(path)
+        want, base = os.stat(path), '/' + os.path.basename(os.path.realpath(path))
         names = os.listdir(f'/proc/{pid}/fd')
     except OSError:
-        return False
+        return []
+    found = []
     for name in names:
         try:
+            if not os.readlink(f'/proc/{pid}/fd/{name}').endswith(base):
+                continue
             st = os.stat(f'/proc/{pid}/fd/{name}')
         except OSError:
             continue
         if (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino):
-            return True
-    return False
+            found.append(name)
+    return found
+
+
+def has_open(pid, path):
+    """Whether the process has a descriptor on the file at path."""
+    return bool(descriptors_on(pid, path))
 
 
 def open_pids(path):
@@ -162,15 +222,46 @@ def open_pids(path):
     return sorted(found)
 
 
+def lock_holders(path):
+    """Every process of this user with a descriptor that holds a flock on the file at path. The
+    fdinfo of such a descriptor has a "lock:" line, and that of a blocked waiter has none. It
+    finds a holder also where /proc/locks leaves out the line of a taker that ended, as in a pid
+    namespace."""
+    found = []
+    for pid in open_pids(path):
+        for name in descriptors_on(pid, path):
+            try:
+                with open(f'/proc/{pid}/fdinfo/{name}', encoding='utf-8') as f:
+                    if any(line.startswith('lock:') and ' FLOCK ' in line for line in f):
+                        found.append(pid)
+                        break
+            except OSError:
+                continue
+    return found
+
+
+PROC_PID_INIT_INO = 0xEFFFFFFC  # The inode of /proc/self/ns/pid in the first pid namespace.
+
+
+def in_first_pid_namespace():
+    try:
+        return os.stat('/proc/self/ns/pid').st_ino == PROC_PID_INIT_INO
+    except OSError:
+        return False
+
+
 def slot_locked(path):
-    """Whether a process holds the lock of a slot. It reads /proc/locks and takes no lock itself,
-    so a reader never makes a free slot look taken to a run that tries it at that moment."""
+    """Whether a process holds the lock of a slot. It reads /proc and takes no lock itself, so a
+    reader never makes a free slot look taken to a run that tries it at that moment."""
     owners = flock_owners(path)
     if any(has_open(pid, path) for pid in owners):
         return True
-    # A taker that ended can still hold the lock through a child that has its descriptor. No lock
-    # exists on a file that no process has open, so a line of another file with this inode fails here.
-    return bool(owners) and bool(open_pids(path))
+    # A taker that ended can still hold the lock through a process that has a copy of its descriptor.
+    # In the first pid namespace, /proc/locks keeps the line of that taker. So a free slot, with no
+    # line, costs no scan of /proc there.
+    if not owners and in_first_pid_namespace():
+        return False
+    return bool(lock_holders(path))
 
 
 def is_locked(path):
@@ -219,6 +310,18 @@ def holder_record(directory, slot):
     return record
 
 
+def main_process(record):
+    """The pid of the main process of the scope of a holder record, or None when it ended. A record
+    of an older run-slot has no main_pid: its pid is the command, which runs in the scope. A
+    zombie has ended. run-slot did not reap it yet, for example because ^Z stopped run-slot."""
+    if 'main_pid' not in record:
+        return record['pid']
+    pid = record.get('main_pid')
+    if not isinstance(pid, int) or pid_start(pid) != record.get('main_pid_start') or process_state(pid) == 'Z':
+        return None
+    return pid
+
+
 def cgroup_of(pid):
     """The cgroup path of a pid (cgroup v2), or ''."""
     try:
@@ -231,14 +334,21 @@ def cgroup_of(pid):
     return ''
 
 
-def unit_of(pid):
-    """The systemd unit of the cgroup of a pid: the last part of its cgroup path."""
-    return cgroup_of(pid).rsplit('/', 1)[-1]
+def unit_group(pid, unit):
+    """The cgroup path of the unit when the pid is in that cgroup or in a child cgroup of it,
+    else ''. A process of a scope can make a child cgroup and move to it."""
+    group = cgroup_of(pid) + '/'
+    at = group.find(f'/{unit}/')
+    return group[:at + len(unit) + 1] if at >= 0 else ''
 
 
-def cpu_usec(pid):
-    """The CPU time of the cgroup of a pid in microseconds, or None."""
-    group = cgroup_of(pid)
+def in_unit(pid, unit):
+    """Whether the pid is in the cgroup of the unit or in a child cgroup of it."""
+    return bool(unit_group(pid, unit))
+
+
+def cpu_usec(group):
+    """The CPU time of a cgroup and its child cgroups in microseconds, or None."""
     if not group:
         return None
     try:
@@ -253,11 +363,10 @@ def cpu_usec(pid):
 
 def idle_seconds(directory, slot, record, now):
     """How long the CPU time of the scope of a slot did not grow, from the samples of --status.
-    None when the pid is not in the scope of the record, or when the cgroup gives no CPU time."""
-    pid, unit = record['pid'], record.get('unit') or ''
-    if not unit or unit_of(pid) != unit:
-        return None
-    used = cpu_usec(pid)
+    None when the main process is not in the scope of the record, or when the cgroup gives no CPU time."""
+    pid, unit = main_process(record), record.get('unit') or ''
+    group = unit_group(pid, unit) if unit and pid is not None else ''
+    used = cpu_usec(group)
     if used is None:
         return None
     path = os.path.join(directory, f'idle.{slot}.json')
@@ -318,12 +427,14 @@ def status(directory):
         if record:
             entry = {'slot': slot, 'state': 'held'}
             entry.update({key: record.get(key) for key in
-                          ('pid', 'pid_start', 'unit', 'command', 'cwd', 'since', 'holder', 'exclusive')})
+                          ('pid', 'pid_start', 'unit', 'main_pid', 'main_pid_start', 'command', 'cwd', 'since',
+                           'holder', 'exclusive')})
             entry['idle_seconds'] = idle_seconds(directory, slot, record, now)
         elif slot_locked(lock):
             # A plain `flock build.lock`, or a run whose record is gone.
             owners = flock_owners(lock)
-            entry = {'slot': slot, 'state': 'unknown', 'pid': owners[0] if owners else None}
+            entry = {'slot': slot, 'state': 'unknown', 'pid': owners[0] if owners else None,
+                     'open_by': lock_holders(lock)}
         else:
             entry = {'slot': slot, 'state': 'free'}
         slots.append(entry)
@@ -351,7 +462,8 @@ def print_status(state):
         if slot['state'] == 'free':
             print(f"slot {slot['slot']}: free")
         elif slot['state'] == 'unknown':
-            print(f"slot {slot['slot']}: held with no record (lock taken by pid {slot.get('pid') or '?'})")
+            print(f"slot {slot['slot']}: held with no record (lock taken by pid {slot.get('pid') or '?'}, "
+                  f"held by pid {', '.join(str(pid) for pid in slot.get('open_by') or []) or '?'})")
         else:
             idle = slot.get('idle_seconds')
             notes = [f"pid {slot['pid']}", f"for {span(now - (slot.get('since') or now))}"]
@@ -369,6 +481,9 @@ def print_status(state):
         print('no run waits')
 
 
+FREE_WAIT = 10  # Seconds that --free waits for the main process of a run to enter its scope.
+
+
 def free(directory, slot, expected_pid=None):
     lock = slot_file(directory, slot)
     if not slot_locked(lock):
@@ -377,8 +492,9 @@ def free(directory, slot, expected_pid=None):
     record = holder_record(directory, slot)
     if not record:
         owners = flock_owners(lock)
+        holders = ', '.join(str(p) for p in lock_holders(lock)) or '?'
         print(f"run-slot: slot {slot} is held, but no record matches its lock (lock taken by pid "
-              f"{owners[0] if owners else '?'}). Nothing stopped.", file=sys.stderr)
+              f"{owners[0] if owners else '?'}, held by pid {holders}). Nothing stopped.", file=sys.stderr)
         return 1
     if record.get('exclusive'):
         print(f"run-slot: slot {slot} belongs to an exclusive run (pid {record['pid']}). "
@@ -390,43 +506,160 @@ def free(directory, slot, expected_pid=None):
               file=sys.stderr)
         return 1
     # The name that this tool gives the scope of that pid: a damaged record cannot name another unit.
-    if unit != f"run-slot-{slot}-{pid}-{record.get('pid_start')}.scope" or unit_of(pid) != unit \
-            or systemctl('is-active', '--quiet', unit) != 0:
-        print(f'run-slot: pid {pid} of slot {slot} is not in an active scope {unit}. Nothing stopped.',
-              file=sys.stderr)
+    # A new run-slot is outside its scope. The scope of an older one holds the pid of the record.
+    older = 'main_pid' not in record
+    if unit != f"run-slot-{slot}-{pid}-{record.get('pid_start')}.scope" or (older and not in_unit(pid, unit)):
+        print(f'run-slot: the record of slot {slot} names the scope {unit}, which is not the scope of '
+              f'pid {pid}. Nothing stopped.', file=sys.stderr)
         return 1
-    if pid_start(pid) != record.get('pid_start'):
-        print(f'run-slot: pid {pid} of slot {slot} is not the process of the record. Nothing stopped.',
-              file=sys.stderr)
-        return 1
-    if systemctl('stop', unit) != 0:
-        print(f'run-slot: systemctl could not stop {unit}', file=sys.stderr)
-        return 1
-    print(f'run-slot: stopped {unit} ({words(record)})', flush=True)
-    # The lock of the stopped run keeps the pid of its taker in /proc/locks while a process of the
-    # run still has the descriptor. Another run that takes the freed slot has another pid there.
+    try:
+        # A pidfd names this process, so a later signal cannot reach a process that reuses the pid.
+        handle = None if older else os.pidfd_open(pid)
+    except OSError:
+        handle = None
+    try:
+        if pid_start(pid) != record.get('pid_start'):
+            print(f'run-slot: pid {pid} of slot {slot} is not the process of the record. Nothing stopped.',
+                  file=sys.stderr)
+            return 1
+        # Right after the start, systemd-run can still make the scope. A stop before that stops nothing.
+        # Until the main process starts, the record has no main_pid, and --free reads it again.
+        end = time.monotonic() + FREE_WAIT
+        while not older and time.monotonic() < end:
+            if record.get('main_pid') is None:
+                newer = holder_record(directory, slot)
+                if not newer or (newer['pid'], newer.get('pid_start')) != (pid, record.get('pid_start')):
+                    break
+                record = newer
+            if record.get('main_pid') is not None and (main_process(record) is None
+                                                       or in_unit(record['main_pid'], unit)):
+                break
+            time.sleep(0.1)
+        # A run whose command started and ended. run-slot still stops leftovers or waits for its guard.
+        ended = not older and record.get('main_pid') is not None and main_process(record) is None
+        note = None
+        # Outside the first pid namespace, /proc/locks leaves out the taker that ended. The processes
+        # that hold the lock before the stop then tell whether the run still holds it: the guard of a
+        # run, or a child of the command of an older run.
+        hidden = not in_first_pid_namespace()
+        before = set(lock_holders(lock)) if hidden else set()
+        if unit_state(unit) in ('active', 'deactivating'):
+            # A stop of a scope that already stops waits for that stop.
+            if systemctl('stop', unit, timeout=None) != 0:
+                print(f'run-slot: systemctl could not stop {unit}', file=sys.stderr)
+                return 1
+            print(f'run-slot: stopped {unit} ({words(record)})', flush=True)
+        elif ended and process_state(pid) == 'T':
+            note = (f'run-slot: the scope {unit} ended while run-slot (pid {pid}) was stopped. '
+                    '--free continues run-slot.')
+        elif ended:
+            print(f'run-slot: the run of slot {slot} has ended, and run-slot (pid {pid}) finishes it.', flush=True)
+        else:
+            print(f'run-slot: the scope {unit} of the run of pid {pid} of slot {slot} is not active. '
+                  'Nothing stopped.', file=sys.stderr)
+            return 1
+        # A run-slot that ^Z stopped cannot see that its command ended. ^Z also stopped the
+        # systemctl that it can wait for.
+        sent = True
+        try:
+            if handle is not None:
+                signal.pidfd_send_signal(handle, signal.SIGCONT)
+            elif not older and pid_start(pid) == record.get('pid_start'):
+                # With no pidfd, the start time names the process.
+                os.kill(pid, signal.SIGCONT)
+            else:
+                sent = False
+            if sent:
+                continue_children(pid, record.get('pid_start'))
+                if note:
+                    print(note, flush=True)
+        except ProcessLookupError:
+            pass
+    finally:
+        if handle is not None:
+            os.close(handle)
+    # run-slot ends when its command ends, and the lock goes with it. The lock of a run of an older
+    # run-slot keeps the pid of its taker in /proc/locks while a process of the run still has the
+    # descriptor. Another run that takes the freed slot has another pid there.
+    def still_held():
+        # A process that took the lock after the stop is no part of the run.
+        return pid in flock_owners(lock) or bool(before & set(lock_holders(lock)))
+
     end = time.monotonic() + 10
-    while pid in flock_owners(lock) and time.monotonic() < end:
+    while still_held() and time.monotonic() < end:
         time.sleep(0.2)
-    if pid in flock_owners(lock):
-        rest = ', '.join(str(p) for p in open_pids(lock)) or '?'
-        print(f'run-slot: slot {slot} is still held by a process that left the scope: pid {rest}. '
-              'Nothing more stopped.', file=sys.stderr)
+    if still_held():
+        rest = ', '.join(str(p) for p in lock_holders(lock) if not hidden or p in before) or '?'
+        print(f'run-slot: slot {slot} is still held after the stop, by pid {rest}. Nothing more stopped.',
+              file=sys.stderr)
         return 1
     return 0
 
 
-def systemctl(*args):
-    """The exit status of `systemctl --user ARGS`, or 1 when it gives none in 120 seconds."""
+def continue_children(pid, start):
+    """Sends SIGCONT to each child of the process with that pid and start time."""
     try:
-        return subprocess.run(['systemctl', '--user', *args], check=False, timeout=120).returncode
+        tasks = os.listdir(f'/proc/{pid}/task')
+    except OSError:
+        return
+    children = []
+    for task in tasks:
+        try:
+            with open(f'/proc/{pid}/task/{task}/children', encoding='ascii') as f:
+                children += [int(word) for word in f.read().split()]
+        except (OSError, ValueError):
+            continue
+    # A process that reused the pid has another start time, and its children get no signal.
+    if pid_start(pid) != start:
+        return
+    for child in children:
+        try:
+            handle = os.pidfd_open(child)
+        except OSError:
+            continue
+        try:
+            # The pidfd names the process, so a process that reused the pid gets no signal.
+            if parent_of(child) == pid:
+                signal.pidfd_send_signal(handle, signal.SIGCONT)
+        except OSError:
+            pass
+        finally:
+            os.close(handle)
+
+
+def parent_of(pid):
+    """The parent pid of a process, or None."""
+    try:
+        with open(f'/proc/{pid}/stat', encoding='utf-8') as f:
+            return int(f.read().rsplit(')', 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def process_state(pid):
+    """The state letter of a process (R, S, T and so on), or '' when it does not run."""
+    try:
+        with open(f'/proc/{pid}/stat', encoding='utf-8', errors='replace') as f:
+            return f.read().rsplit(')', 1)[-1].split()[0]
+    except (OSError, IndexError):
+        return ''
+
+
+def systemctl(*args, quiet=False, timeout=120):
+    """The exit status of `systemctl --user ARGS`, or 1 when it gives none in `timeout` seconds. With
+    quiet, its output goes nowhere. With timeout None, it waits until systemctl ends."""
+    out = subprocess.DEVNULL if quiet else None
+    try:
+        return subprocess.run(['systemctl', '--user', *args], stdout=out, stderr=out, check=False,
+                              timeout=timeout).returncode
     except (OSError, subprocess.TimeoutExpired):
         return 1
 
 
 def take_lock(path, flags):
-    """Opens the file at path and locks it. Returns the descriptor, or None when LOCK_NB did not get it."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    """Opens the file at path and locks it. Returns the descriptor, or None when LOCK_NB did not get it.
+    The descriptor closes at an exec, so no command that run-slot starts holds the lock."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
     try:
         fcntl.flock(fd, flags)
     except OSError:
@@ -546,9 +779,8 @@ def watch_gpus():
     """Starts the process that warns about each GPU in use. Returns the pipe that tells it to look.
 
     The watcher starts before the run opens a lock file, so it never holds a slot lock. It looks
-    when the run has its slots, then every period. It ends when the command ends, because the
-    command keeps the pid of this process. A second fork makes it no child of the command, so a
-    command that waits for all its children does not wait for it. With no watcher, the run goes on."""
+    when the run has its slots, then every period. It ends when run-slot ends, after the command.
+    A second fork makes it no child of run-slot or of the command. With no watcher, the run goes on."""
     period = gpu_period()
     if not gpus():
         return None
@@ -590,9 +822,267 @@ def watch_gpus():
         os._exit(0)
 
 
+def guard_scope():
+    """Starts the guard of the scope. Returns the socket that talks to it, or None with no guard.
+
+    The guard stops the scope of the run when run-slot ends before it says that the run is done.
+    A SIGKILL is an example. A second fork and a session of its own make the guard no descendant
+    of run-slot. So a stop that signals the process tree or the process group does not reach it.
+    It ignores SIGINT, SIGTERM, SIGHUP and SIGQUIT, so such a stop does not end it either. It
+    starts before the run opens a lock file, and it closes every other descriptor. So it keeps no
+    pipe of the caller open. When run-slot has its slots, it sends the guard copies of the lock
+    descriptors. The guard keeps them until it ends, so a slot stays held while the guard stops a
+    scope. It ends with run-slot, when the socket closes."""
+    try:
+        mine, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError:
+        return None
+    try:
+        first = os.fork()
+    except OSError:
+        mine.close()
+        theirs.close()
+        return None
+    if first:
+        theirs.close()
+        try:
+            os.waitpid(first, 0)
+        except ChildProcessError:
+            pass  # The caller ignores SIGCHLD, so the kernel took the first child.
+        return mine
+    try:
+        if os.fork():
+            os._exit(0)
+        os.setsid()
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+            signal.signal(number, signal.SIG_IGN)
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        keep = theirs.fileno()
+        os.closerange(3, keep)
+        os.closerange(keep + 1, os.sysconf('SC_OPEN_MAX'))
+        guard(theirs)
+    finally:
+        os._exit(0)
+
+
+GUARD_WAIT = 120  # Seconds that the guard waits for the main process to enter the scope, or for the scope to start.
+
+
+def guard(channel):
+    """The work of the guard. run-slot sends the unit with the lock descriptors, "spawn" before it
+    starts systemd-run, "main PID START" after it, and "done" at the end of the run. The copies of
+    the lock descriptors in `locks` stay open until the guard ends."""
+    text, locks = '', []
+    while 'done\n' not in text:
+        # SCM_MAX_FD: an exclusive run sends one descriptor for each slot.
+        data, fds, _, _ = socket.recv_fds(channel, 4096, 253)
+        for fd in fds:
+            os.set_inheritable(fd, False)  # recv_fds gives descriptors that a child would get.
+        locks += fds
+        if not data:
+            break
+        text += data.decode(errors='replace')
+    lines = text.split('\n')
+    unit = lines[0]
+    if 'done' in lines or 'spawn' not in lines or not unit.startswith('run-slot-') or not unit.endswith('.scope'):
+        return
+    # run-slot can die before systemd-run makes the scope, and a stop before that stops nothing.
+    # So the guard waits until systemd-run is in the scope, or until it ended.
+    end = time.monotonic() + GUARD_WAIT
+    main = next((line.split()[1:] for line in lines if line.startswith('main ')), None)
+    if main and len(main) == 2 and all(word.isdigit() for word in main):
+        pid, start = int(main[0]), int(main[1])
+        while (pid_start(pid) == start and process_state(pid) != 'Z' and not in_unit(pid, unit)
+               and time.monotonic() < end):
+            time.sleep(0.1)
+        # systemd-run is still outside the scope, for example stopped by ^Z or held by a slow user
+        # manager. Nobody waits for it now, and it must not start the command without a slot. A
+        # command that left the scope, such as a nested systemd-run, has another name.
+        try:
+            handle = os.pidfd_open(pid)
+        except OSError:
+            handle = None
+        if handle is not None:
+            try:
+                if (pid_start(pid) == start and process_state(pid) != 'Z' and not in_unit(pid, unit)
+                        and command_name(pid) == 'systemd-run'):
+                    signal.pidfd_send_signal(handle, signal.SIGKILL)
+            except OSError:
+                pass
+            finally:
+                os.close(handle)
+    else:
+        # run-slot died before it could name the main process. The unit shows when the scope starts.
+        seen = False
+        while time.monotonic() < end:
+            state = unit_state(unit)
+            if state == 'active' or (seen and state in ('inactive', 'failed')):
+                break
+            seen = seen or state in ('activating', 'active')
+            time.sleep(0.2)
+    # The stop waits for the scope to end, and the lock copies keep the slots held until then.
+    # systemd ends the stop after TimeoutStopSec. Only a process that the kernel cannot end stays.
+    systemctl('stop', unit, quiet=True, timeout=None)
+
+
+def command_name(pid):
+    """The command name of a process (comm), or ''."""
+    try:
+        with open(f'/proc/{pid}/comm', encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def unit_state(unit):
+    """The ActiveState of a unit of the user ("inactive" for a unit that does not exist), or ''."""
+    try:
+        return subprocess.run(['systemctl', '--user', 'show', '--property=ActiveState', '--value', unit],
+                              capture_output=True, text=True, check=False, timeout=30).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def finish_guard(channel, done=True):
+    """Tells the guard that the run is done, and waits until the guard ends. The guard holds copies
+    of the slot locks, so a slot is free only when the guard has closed them. With done False, the
+    guard stops the scope before it ends."""
+    if channel is None:
+        return
+    if done:
+        tell_guard(channel, 'done')
+    try:
+        channel.shutdown(socket.SHUT_WR)
+        channel.settimeout(10)
+        # The guard sends nothing. The socket gives EOF when the guard has ended.
+        while channel.recv(16):
+            pass
+    except OSError:
+        pass
+    channel.close()
+
+
+def tell_guard(channel, text, fds=()):
+    """Sends a line to the guard. Python ignores SIGPIPE, so a guard that died gives an error, not a signal."""
+    if channel is not None:
+        try:
+            socket.send_fds(channel, [f'{text}\n'.encode()], list(fds))
+        except OSError:
+            pass
+
+
+# The signals that run-slot passes on to the command. Each one that the caller ignores stays ignored.
+FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+# The signals that the terminal sends to its whole foreground process group.
+FROM_TERMINAL = (signal.SIGINT, signal.SIGQUIT)
+SI_KERNEL = 0x80  # The si_code of a signal that the kernel sent, such as one from the terminal.
+# The signals whose default action dumps a core. run-slot does not end by these. It gives 128+N.
+CORE_SIGNALS = {signal.SIGQUIT, signal.SIGILL, signal.SIGTRAP, signal.SIGABRT, signal.SIGBUS, signal.SIGFPE,
+                signal.SIGSEGV, signal.SIGSYS, signal.SIGXCPU, signal.SIGXFSZ}
+
+
+def forward(child, info):
+    """Passes a signal that run-slot got on to the command. The terminal sends ^C and ^\\ to the
+    whole foreground process group. So the command has such a signal already when it is in that
+    group. The kernel sends a hangup to the session leader. It sends it to the foreground group
+    only when the leader ends. So run-slot passes a hangup on when it leads the session."""
+    try:
+        if info.si_code == SI_KERNEL and os.getpgid(child) == os.getpgrp() and (
+                info.si_signo in FROM_TERMINAL or (info.si_signo == signal.SIGHUP and os.getsid(0) != os.getpid())):
+            return
+        os.kill(child, info.si_signo)
+    except OSError:
+        pass  # The command ended, or it changed its user (sudo) and run-slot may not signal it.
+
+
+def say(text):
+    """Writes a line to stderr. A closed stderr loses the line and does not stop the run."""
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+def stop_leftovers(unit, guarded=True):
+    """Stops the processes that stay in the scope after its main process ended. The stop waits for
+    them, so the slot is free only when the scope is empty. A process of the scope can move to a
+    child cgroup of the scope, so the test reads `populated`, which counts the child cgroups.
+    Returns whether the scope is empty. When run-slot cannot tell, it stops the scope anyway.
+    With guarded, a guard stops the scope again when run-slot cannot confirm the stop."""
+    try:
+        result = subprocess.run(['systemctl', '--user', 'show', '--property=ControlGroup', '--value', unit],
+                                capture_output=True, text=True, check=False, timeout=120)
+        # A unit that ended and is gone has no cgroup.
+        group = result.stdout.strip() if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        group = None
+    if group == '':
+        return True
+    # A cgroup file that run-slot cannot find, as in a sandbox, does not show an empty scope.
+    populated = scope_populated(group)
+    if populated is False:
+        return True
+    if populated:
+        left = []
+        for directory, _, _ in os.walk(f'/sys/fs/cgroup{group}'):
+            try:
+                with open(os.path.join(directory, 'cgroup.procs'), encoding='ascii') as f:
+                    left += f.read().split()
+            except OSError:
+                pass
+        if left:
+            say(f"run-slot: the command ended, and {len(left)} of its processes stayed in {unit} "
+                f"(pid {', '.join(left[:5])}). Stopping them.")
+    # systemctl gives 5 for a unit that is gone.
+    # After the stop, systemd has removed the cgroup of the scope.
+    if systemctl('stop', unit, quiet=True, timeout=None) not in (0, 5) or scope_populated(group, gone=False):
+        say(f'run-slot: cannot confirm that {unit} has stopped. ' +
+            ('The guard stops it again.' if guarded else f'Stop it with `systemctl --user stop {unit}`.'))
+        return False
+    return True
+
+
+def scope_populated(group, gone=None):
+    """Whether the cgroup or one of its child cgroups has a process: True, False, or None when
+    run-slot cannot read it. A cgroup that does not exist gives `gone`."""
+    if not group:
+        return None
+    try:
+        with open(f'/sys/fs/cgroup{group}/cgroup.events', encoding='ascii') as f:
+            return 'populated 1' in f.read().splitlines()
+    except FileNotFoundError:
+        return gone
+    except OSError:
+        return None
+
+
+def end_like(status):
+    """Ends run-slot as the command ended: with its exit status, or by the signal that ended it.
+    The wait status of an end by signal N with no core dump is N, so end_like(N) ends by signal N."""
+    code = os.waitstatus_to_exitcode(status)
+    if code >= 0:
+        return code
+    number = -code
+    if number not in CORE_SIGNALS:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None:  # Python has no stream for a descriptor that the caller closed.
+                    stream.flush()
+            except (OSError, ValueError):
+                pass
+        if number != signal.SIGKILL:
+            signal.signal(number, signal.SIG_DFL)
+        os.kill(os.getpid(), number)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {number})
+    return 128 + number
+
+
 def run(command, exclusive):
     directory, slots = state_dir(), slot_count()
     go = watch_gpus() if exclusive else None
+    channel = guard_scope()
     waiter = Waiter(directory, command, exclusive)
     # A run holds the gate only while it takes its slots: an exclusive run alone, shared runs
     # together. So a waiting exclusive run gets the gate as soon as no shared run is looking, and
@@ -618,16 +1108,16 @@ def run(command, exclusive):
         os.close(gate)
         name = 'x' if exclusive else str(held[0][0])
         unit = f'run-slot-{name}-{os.getpid()}-{pid_start(os.getpid())}.scope'
+        # The main process is not there yet. A reader sees None until it is.
         record = describe(command, exclusive)
-        record['unit'] = unit
-        for slot, fd in held:
-            # The slot locks stay held by the open descriptors, which the command inherits.
-            os.set_inheritable(fd, True)
+        record.update(unit=unit, main_pid=None, main_pid_start=None)
+        for slot, _ in held:
             write_json(os.path.join(directory, f'slot.{slot}.json'), record)
     finally:
         # The holder record is there before the waiter record goes, so a reader always sees this run.
         waiter.stop()
 
+    tell_guard(channel, unit, [fd for _, fd in held])
     if go is not None:
         try:
             # SIGPIPE is still ignored here, so a watcher that died gives an error, not a signal.
@@ -639,19 +1129,70 @@ def run(command, exclusive):
     memory = os.environ.get('PHOSPHOR_BUILD_MEMORY', '20G')
     argv = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit', unit,
             '-p', f'MemoryMax={memory}', '-p', 'MemorySwapMax=0', '--', *command]
-    # Python ignores SIGPIPE and SIGXFSZ, and an exec keeps that. The command gets the defaults back.
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    # A signal that comes before the wait stays pending until the wait takes it.
+    watched = {signal.SIGCHLD} | {number for number in FORWARDED if signal.getsignal(number) != signal.SIG_IGN}
+    # A caller that ignores SIGCHLD makes the kernel reap the command, and its exit status is lost.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+    tell_guard(channel, 'spawn')
+    pending = signal.sigpending() & (watched - {signal.SIGCHLD})
+    if pending:
+        # A signal that is pending before the spawn came before the command, which did not get it.
+        finish_guard(channel)
+        for _, fd in held:
+            os.close(fd)
+        return end_like(min(pending))
     try:
-        os.execvp(argv[0], argv)
+        # The lock descriptors close at the exec, so the command and its children never hold a slot.
+        # Python ignores SIGPIPE and SIGXFSZ, and an exec keeps that. The command gets the defaults back.
+        child = os.posix_spawnp(argv[0], argv, os.environ, setsigmask=mask,
+                                setsigdef=(signal.SIGPIPE, signal.SIGXFSZ))
     except OSError as error:
+        # The guard has "done" before a pending signal can end run-slot.
+        finish_guard(channel)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         sys.exit(f'run-slot: cannot start systemd-run: {error}')
+    child_start = pid_start(child)
+    tell_guard(channel, f'main {child} {child_start}')
+    record.update(main_pid=child, main_pid_start=child_start)
+    for slot, _ in held:
+        try:
+            write_json(os.path.join(directory, f'slot.{slot}.json'), record)
+        except OSError:
+            pass  # The main process is a detail of the record. The run goes on without it.
+    while True:
+        info = signal.sigwaitinfo(watched)
+        if info.si_signo != signal.SIGCHLD:
+            forward(child, info)
+        done, status = os.waitpid(child, os.WNOHANG)
+        if done:
+            break
+    # A ^C or a SIGTERM while the leftovers stop ends run-slot. The guard then stops the scope.
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    # When the scope may still run, the guard gets no "done" and stops the scope again.
+    finish_guard(channel, done=stop_leftovers(unit, guarded=channel is not None))
+    for _, fd in held:
+        os.close(fd)
+    return end_like(status)
 
 
 USAGE = 'usage: run-slot [--exclusive] COMMAND [ARG...] | --status [--json] | --free N [--pid PID]'
 
 
+def open_standard_streams():
+    """Opens /dev/null on each of the descriptors 0, 1 and 2 that the caller closed. Else the socket of the
+    guard or the pipes of the GPU watcher could get one of these numbers. The guard puts /dev/null
+    on 0, 1 and 2, and the GPU watcher on 0 and 1. That would close a descriptor of its own."""
+    for fd in (0, 1, 2):
+        try:
+            os.fstat(fd)
+        except OSError:
+            # os.open gives a descriptor that closes at an exec. The command must get this one.
+            os.set_inheritable(os.open(os.devnull, os.O_RDWR), True)
+
+
 def main(argv):
+    open_standard_streams()
     if argv[:1] in (['--help'], ['-h']):
         print(__doc__)
         return 0
@@ -679,10 +1220,10 @@ def main(argv):
         print(USAGE, file=sys.stderr)
         return 2
     try:
-        run(command, exclusive)
+        return run(command, exclusive)
     except KeyboardInterrupt:
-        return 130
-    return 0
+        # End by SIGINT, as Python does, but with no traceback.
+        return end_like(signal.SIGINT)
 
 
 if __name__ == '__main__':
