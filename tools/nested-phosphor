@@ -13,12 +13,22 @@
   tools/nested-phosphor logs [NAME] [-n N]       show logs for compositor, shell, dbus, or an app
   tools/nested-phosphor stop [--clean]           stop all managed processes by verified PID
 
-Every process runs in a private HOME, XDG_RUNTIME_DIR, XDG_*_HOME, and private D-Bus session bus
-with host display, session bus, terminal, editor, and agent variables scrubbed. No command touches
-the user's running desktop, and stop terminates only recorded PIDs whose /proc start time matches.
+Every process runs in a private HOME, XDG_RUNTIME_DIR, XDG_*_HOME, private D-Bus session bus and
+empty private system bus, with host display, session bus, terminal, editor, and agent variables
+scrubbed. No command touches the user's running desktop, and stop terminates only recorded PIDs
+whose /proc start time matches.
 
 Phosphor runs with --test-mode (capture and dump) unless start gets --no-test-mode. It loads the
 Vulkan validation layers only when start gets --vulkan-validation.
+
+Which binary runs (phosphor, lambent, afterglow, lumen, facet, and their control tools):
+  1. --*-bin, then --*-build (no usable binary there is an error), then --build-dir.
+  2. The change set: the build directories of the app's worktree and of the set's workspace.
+  3. Every other build directory: the app's main checkout and the workspace superbuilds.
+  4. PATH.
+In a step, the binary with the newest modification time wins. A build counts only when it holds
+the app's control tool beside it (phosphorctl, lambentctl, aglow for afterglow). The control tool
+comes from the build of its app. start, shell and run print each binary that they choose and why.
 """
 
 from __future__ import annotations
@@ -27,9 +37,11 @@ import argparse
 import fcntl
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
+import struct
 import signal
 import socket
 import stat
@@ -91,6 +103,12 @@ SCRUBBED_ENV_PREFIXES = (
     "VSCODE_",
 )
 
+# Where a demo identity sandbox shows the suite checkout, so that no path names the host account.
+SANDBOX_SUITE = "/opt/phosphor-works"
+# Colon-separated path lists that the sandbox translates entry by entry.
+PATH_LIST_VARS = ("PATH", "QT_PLUGIN_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH", "LD_LIBRARY_PATH")
+
+
 SAFE_DIR_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 OUTPUT_SPEC_RE = re.compile(r"^[1-9][0-9]*x[1-9][0-9]*(@[0-9]+(\.[0-9]+)?)?([+-][0-9]+,[+-]?[0-9]+)?$")
@@ -101,10 +119,17 @@ SUITE_APP_LAYOUTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "phosphorctl": ("Phosphor", ("phosphorctl", "bin/phosphorctl")),
     "lambent": ("Lambent", ("bin/lambent", "lambent/bin/lambent", "lambent")),
     "lambentctl": ("Lambent", ("bin/lambentctl", "lambent/bin/lambentctl", "lambentctl")),
-    "afterglow": ("Afterglow", ("afterglow", "bin/afterglow")),
-    "aglow": ("Afterglow", ("aglow", "bin/aglow")),
+    "afterglow": ("Afterglow", ("afterglow/afterglow", "bin/afterglow", "afterglow")),
+    "aglow": ("Afterglow", ("afterglow/aglow", "bin/aglow", "aglow")),
     "facet": ("Facet", ("bin/facet", "facet")),
     "lumen": ("Lumen", ("bin/lumen", "lumen")),
+}
+
+# The control tools that a build must hold beside an app before the harness chooses that build.
+REQUIRED_COMPANIONS: dict[str, tuple[str, ...]] = {
+    "phosphor": ("phosphorctl",),
+    "lambent": ("lambentctl",),
+    "afterglow": ("aglow",),
 }
 
 
@@ -159,18 +184,67 @@ def drop_home_dirs(colon_list: str, home_dir: str) -> str:
     return ":".join(kept)
 
 
+def no_system_bus_address(session_dir: Path) -> str:
+    """A system bus address that nothing listens on. When DBUS_SYSTEM_BUS_ADDRESS is unset, libdbus uses the
+    host's /run/dbus/system_bus_socket. So an unset variable does not isolate the session."""
+    return f"unix:path={session_dir / 'runtime' / 'no-system-bus'}"
+
+
+def host_account_words(host_env: dict[str, str]) -> list[str]:
+    """The strings that name the host account: the user name and HOME. Each has 3 characters or more, so that a
+    short name does not match everything."""
+    words = {host_env.get("HOME", "").rstrip("/"), host_env.get("USER", ""), host_env.get("LOGNAME", "")}
+    try:
+        words.add(pwd.getpwuid(os.getuid()).pw_name)
+    except KeyError:
+        pass
+    return sorted(w for w in words if len(w) >= 3)
+
+
+def host_identity_words(host_env: dict[str, str]) -> list[str]:
+    """host_account_words and the host name."""
+    words = set(host_account_words(host_env))
+    host = socket.gethostname()
+    if len(host) >= 3:
+        words.add(host)
+    return sorted(words)
+
+
+# With a demo identity, only these host variables and the prefixes below reach the session. A denylist cannot
+# know every variable that names the user, such as EMAIL, GIT_AUTHOR_NAME, DEBFULLNAME and NAME.
+IDENTITY_ENV_ALLOW = frozenset(
+    {"PATH", "LANG", "LANGUAGE", "TERM", "COLORTERM", "SHELL", "LD_LIBRARY_PATH", "QT_PLUGIN_PATH", "QML_IMPORT_PATH",
+     "QML2_IMPORT_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_LAYER_PATH", "VK_ADD_LAYER_PATH", "DRI_PRIME",
+     "ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS", "TSAN_OPTIONS", "MSAN_OPTIONS"}
+)
+IDENTITY_ENV_ALLOW_PREFIXES = (
+    "LC_", "MESA_", "RADV_", "AMD_", "__GLX_", "__NV_", "__GL_", "LIBGL_", "QT_", "QSG_", "QML_"
+)
+
+
 def build_private_env(
     host_env: dict[str, str],
     session_dir: Path,
     *,
     keep_system_bus: bool = False,
     keep_pipewire: bool = False,
+    system_bus_address: str = "",
+    identity: dict[str, Any] | None = None,
+    tz: str = "",
 ) -> dict[str, str]:
-    """Construct a scrubbed private environment rooted inside session_dir."""
+    """Construct a scrubbed private environment rooted inside session_dir.
+
+    The system bus is the host's only with keep_system_bus. Else it is system_bus_address (a private bus), or an
+    address that nothing listens on. With an identity, only the host variables of IDENTITY_ENV_ALLOW stay, and
+    of those, none that names the host user, HOME or machine (path lists lose such entries). USER, LOGNAME and
+    HOSTNAME name the demo user and host. HOME is /home/<user> when the identity runs in bubblewrap.
+    """
     host_home = host_env.get("HOME", "")
     host_runtime = host_env.get("XDG_RUNTIME_DIR", "")
     host_system_bus = host_env.get("DBUS_SYSTEM_BUS_ADDRESS", "")
     host_pipewire = host_env.get("PIPEWIRE_RUNTIME_DIR", "") or host_runtime
+    leaks = host_identity_words(host_env) if identity else []
+    suite_root = (identity or {}).get("suite_root", "") if (identity or {}).get("bwrap") else ""
 
     env: dict[str, str] = {}
     for key, value in host_env.items():
@@ -178,9 +252,21 @@ def build_private_env(
             continue
         if any(key.startswith(prefix) for prefix in SCRUBBED_ENV_PREFIXES):
             continue
+        if identity and key not in IDENTITY_ENV_ALLOW and not key.startswith(IDENTITY_ENV_ALLOW_PREFIXES):
+            continue
+        # A path in the suite checkout shows at SANDBOX_SUITE in the sandbox, so only the rest of it counts
+        def shown(text: str) -> str:
+            return to_sandbox_path(text, suite_root).replace(SANDBOX_SUITE, "") if suite_root else text
+
+        if leaks and key in PATH_LIST_VARS:
+            value = ":".join(e for e in value.split(":") if e and not any(w in shown(e) for w in leaks))
+        elif leaks and any(w in shown(value) or w in key for w in leaks):
+            continue
         env[key] = value
 
     home_dir = session_dir / "home"
+    if identity and identity.get("bwrap"):
+        home_dir = Path("/home") / identity["user"]
     runtime_dir = session_dir / "runtime"
     env["HOME"] = str(home_dir)
     env["XDG_RUNTIME_DIR"] = str(runtime_dir)
@@ -196,12 +282,366 @@ def build_private_env(
     env["QT_FORCE_STDERR_LOGGING"] = "1"
     env["QT_LOGGING_RULES"] = host_env.get("PHOSPHOR_NESTED_LOGGING_RULES", "phosphor*=true;org.phosphor.*=true")
 
-    if keep_system_bus and host_system_bus:
-        env["DBUS_SYSTEM_BUS_ADDRESS"] = host_system_bus
+    if keep_system_bus:
+        if host_system_bus:
+            env["DBUS_SYSTEM_BUS_ADDRESS"] = host_system_bus
+    else:
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = system_bus_address or no_system_bus_address(session_dir)
     if keep_pipewire and host_pipewire:
         env["PIPEWIRE_RUNTIME_DIR"] = host_pipewire
+    if identity:
+        env["USER"] = env["LOGNAME"] = identity["user"]
+        env["HOSTNAME"] = identity["host"]
+    if tz:
+        env["TZ"] = tz
 
     return env
+
+
+def env_options(state: dict[str, Any]) -> dict[str, Any]:
+    """The build_private_env options that a session's state records."""
+    return {
+        "keep_system_bus": bool(state.get("keep_system_bus", False)),
+        "keep_pipewire": bool(state.get("keep_pipewire", False)),
+        "system_bus_address": state.get("system_dbus_address", ""),
+        "identity": state.get("identity") or None,
+        "tz": state.get("tz", ""),
+    }
+
+
+IDENTITY_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+IDENTITY_HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+TZ_RE = re.compile(r"^[A-Za-z0-9_+:/-]{1,64}$")
+
+
+def parse_identity(spec: str) -> tuple[str, str]:
+    """Split NAME@HOST of --demo-identity and check both parts."""
+    user, sep, host = spec.partition("@")
+    if not sep or not IDENTITY_USER_RE.match(user) or not IDENTITY_HOST_RE.match(host):
+        raise HarnessError(f"--demo-identity must be NAME@HOST (for example demo@phosphor), got {spec!r}")
+    return user, host
+
+
+def write_identity_files(session_dir: Path, user: str, host: str, *, etc: Path = Path("/etc")) -> Path:
+    """Write the passwd, group and hostname files that bubblewrap shows in /etc.
+
+    The system accounts of the host stay (uid and gid below 1000, and nobody). The host user is replaced by the
+    demo user with the same uid and gid, and its name leaves every group member list.
+    """
+    uid, gid = os.getuid(), os.getgid()
+    try:
+        real = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        real = ""
+
+    def system_lines(path: Path, own_id: int) -> list[str]:
+        lines: list[str] = []
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return lines
+        for line in text.splitlines():
+            fields = line.split(":")
+            if len(fields) < 4 or not fields[2].isdigit():
+                continue
+            number = int(fields[2])
+            if number == own_id or not (number < 1000 or number == 65534) or fields[0] == real:
+                continue
+            if path.name == "group":
+                fields[3] = ",".join(m for m in fields[3].split(",") if m and m != real)
+            lines.append(":".join(fields))
+        return lines
+
+    kept_passwd, kept_group = system_lines(etc / "passwd", uid), system_lines(etc / "group", gid)
+    if user in {line.split(":", 1)[0] for line in kept_passwd + kept_group}:
+        raise HarnessError(f"--demo-identity user {user!r} is a system account or group of this machine")
+    ident_dir = session_dir / "identity"
+    ident_dir.mkdir(parents=True, exist_ok=True)
+    passwd = kept_passwd + [f"{user}:x:{uid}:{gid}:{user}:/home/{user}:/bin/bash"]
+    group = kept_group + [f"{user}:x:{gid}:"]
+    (ident_dir / "passwd").write_text("\n".join(passwd) + "\n", encoding="utf-8")
+    (ident_dir / "group").write_text("\n".join(group) + "\n", encoding="utf-8")
+    (ident_dir / "hostname").write_text(host + "\n", encoding="utf-8")
+    return ident_dir
+
+
+def _sandboxed(state: dict[str, Any]) -> bool:
+    identity = state.get("identity") or {}
+    return bool(identity.get("bwrap"))
+
+
+def to_sandbox_path(value: str, suite_root: str) -> str:
+    """value with every path in the suite checkout moved to SANDBOX_SUITE."""
+    if not suite_root or suite_root == "/":
+        return value
+    return re.sub(re.escape(suite_root.rstrip("/")) + r"(?=/|:|$)", SANDBOX_SUITE, value)
+
+
+def elf_dynamic(path: Path) -> tuple[list[str], list[str]]:
+    """The DT_NEEDED names and the DT_RUNPATH (else DT_RPATH) directories of the ELF file at path, in order, with
+    $ORIGIN expanded. Empty lists when path is not an ELF file that the harness can read."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return [], []
+    if data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] not in (1, 2):
+        return [], []
+    wide, order = data[4] == 2, "<" if data[5] == 1 else ">"
+    try:
+        if wide:
+            phoff = struct.unpack_from(order + "Q", data, 32)[0]
+            phentsize, phnum = struct.unpack_from(order + "HH", data, 54)
+            phdr, dyn, dyn_size = order + "IIQQQQQQ", order + "qQ", 16
+        else:
+            phoff = struct.unpack_from(order + "I", data, 28)[0]
+            phentsize, phnum = struct.unpack_from(order + "HH", data, 42)
+            phdr, dyn, dyn_size = order + "IIIIIIII", order + "iI", 8
+        loads, dynamic = [], None
+        for k in range(phnum):
+            fields = struct.unpack_from(phdr, data, phoff + k * phentsize)
+            if wide:
+                p_type, p_offset, p_vaddr, p_filesz = fields[0], fields[2], fields[3], fields[5]
+            else:
+                p_type, p_offset, p_vaddr, p_filesz = fields[0], fields[1], fields[2], fields[4]
+            if p_type == 1:  # PT_LOAD
+                loads.append((p_vaddr, p_offset, p_filesz))
+            elif p_type == 2:  # PT_DYNAMIC
+                dynamic = (p_offset, p_filesz)
+        if dynamic is None:
+            return [], []
+        entries = []
+        for off in range(dynamic[0], dynamic[0] + dynamic[1], dyn_size):
+            tag, value = struct.unpack_from(dyn, data, off)
+            if tag == 0:
+                break
+            entries.append((tag, value))
+        strtab_vaddr = next((v for t, v in entries if t == 5), None)  # DT_STRTAB
+        strtab = next((o + strtab_vaddr - va for va, o, size in loads if va <= (strtab_vaddr or -1) < va + size), None)
+        if strtab is None:
+            return [], []
+
+        def string(offset: int) -> str:
+            end = data.index(b"\0", strtab + offset)
+            return data[strtab + offset : end].decode("utf-8", "replace")
+
+        needed = [string(v) for t, v in entries if t == 1]  # DT_NEEDED
+        runpath = [string(v) for t, v in entries if t == 29] or [string(v) for t, v in entries if t == 15]
+    except (struct.error, ValueError):
+        return [], []
+    origin = str(path.resolve().parent)
+    dirs = [
+        os.path.normpath(d.replace("${ORIGIN}", origin).replace("$ORIGIN", origin))
+        for rp in runpath
+        for d in rp.split(":")
+        if d
+    ]
+    return needed, dirs
+
+
+# Folders that the demo identity sandbox does not show at their host path. A RUNPATH entry below them must be
+# bound at its own path. A RUNPATH entry in the suite checkout is listed at its sandbox path instead.
+SANDBOX_BOUND_LIBRARY_ROOTS = ("/tmp", "/run/user")
+
+
+def library_dirs(binary: Path, suite_root: Path) -> list[Path]:
+    """The library folders that the sandbox lists in LD_LIBRARY_PATH for binary, in the loader's order.
+
+    A build's binaries find their libraries through a RUNPATH of build-tree paths. The sandbox shows the suite
+    checkout at SANDBOX_SUITE only, and shows /tmp and /run/user only as far as it binds them. So the folders
+    of these RUNPATH entries go into LD_LIBRARY_PATH, which the loader searches before RUNPATH. The other
+    entries (system folders) work as they are, and a folder in /home outside the suite cannot show.
+
+    The list follows each library that binary needs, where the loader finds it. The loader looks first in this
+    list (LD_LIBRARY_PATH), then in the RUNPATH of the object that needs it. The RUNPATH of each library found
+    adds its folders after the others. A folder of the tree in no RUNPATH (a test variant of a library) stays
+    out.
+    """
+    suite = Path(suite_root)
+
+    def listed(folder: Path) -> bool:
+        return folder.is_relative_to(suite) or any(folder.is_relative_to(r) for r in SANDBOX_BOUND_LIBRARY_ROOTS)
+
+    found: list[Path] = []
+    objects: dict[Path, list[Path]] = {}
+    pending = [binary.resolve()]
+    while pending:
+        obj = pending.pop(0)
+        if obj in objects:
+            continue
+        needed, dirs = elf_dynamic(obj)
+        objects[obj] = [Path(d) for d in dirs]
+        found += [d for d in objects[obj] if listed(d) and d.is_dir() and d not in found]
+        for name in needed:
+            lib = next((d / name for d in [*found, *objects[obj]] if (d / name).exists()), None)
+            if lib is not None:
+                pending.append(lib.resolve())
+        if not pending:  # a folder found later may now come first for a library that was looked up before
+            for other, own in objects.items():
+                for name in elf_dynamic(other)[0]:
+                    lib = next((d / name for d in [*found, *own] if (d / name).exists()), None)
+                    if lib is not None and lib.resolve() not in objects:
+                        pending.append(lib.resolve())
+    return found
+
+
+def _bind_entries(parent: str, skip: tuple[str, ...]) -> list[str]:
+    """bwrap arguments that show each entry of the host directory parent at its own path, except skip."""
+    args: list[str] = []
+    try:
+        entries = sorted(os.listdir(parent))
+    except OSError:
+        return args
+    for entry in entries:
+        path = os.path.join(parent, entry)
+        if entry in skip:
+            continue
+        if os.path.islink(path):
+            args += ["--symlink", os.readlink(path), path]
+        elif os.path.exists(path):
+            args += ["--bind", path, path]
+    return args
+
+
+def wrap_identity(state: dict[str, Any], cmd: list[str], binds: list[str] | None = None) -> list[str]:
+    """cmd inside bubblewrap when the session has a demo identity and bwrap is installed, else cmd.
+
+    The sandbox shows the host's file system with these changes. They hide the places where the host's paths
+    name the account:
+    - /home is empty but for the private HOME at /home/<user>.
+    - The suite checkout is at SANDBOX_SUITE (read-only), and every argument in it moves there. /opt holds that
+      folder and the entries of the host's /opt.
+    - /tmp is the session's own tmp folder, the same in every process of the session.
+    - /run/user holds only the session directory and the sockets that the session passes through.
+    - /media, /mnt and /run/media are empty. /run/dbus is empty unless the session uses the host system bus.
+    - /etc/passwd and /etc/group show the demo user, and uname and /etc/hostname show the demo host.
+    Other host folders show as they are, and so do the devices, /proc, /sys and the network. A program outside
+    the suite checkout must not be in /home or have a path that names the host account.
+    """
+    if not _sandboxed(state):
+        return cmd
+    identity = state["identity"]
+    suite_root = identity["suite_root"]
+    session_dir = Path(state["session_dir"])
+    ident_dir = session_dir / "identity"
+    home = f"/home/{identity['user']}"
+    program = cmd[0]
+    extra = list(binds or [])
+    if os.path.isabs(program):
+        real = os.path.realpath(program)
+        inside = real == suite_root or real.startswith(suite_root.rstrip("/") + "/")
+        if not inside and (real.startswith("/home/") or any(w in real for w in identity.get("account_words", []))):
+            raise HarnessError(
+                f"--demo-identity cannot run {program}: its path names the host account and is outside the suite"
+            )
+        if inside:
+            program = real
+        elif real.startswith(("/tmp/", "/run/user/")):
+            extra.append(os.path.dirname(real))
+    host_bus = state.get("system_bus") == "host"
+    tmp_dir = session_dir / "tmp"
+    tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    args = [identity["bwrap"]]
+    args += _bind_entries("/", ("home", "tmp", "opt", "run", "proc", "dev", "media", "mnt"))
+    args += _bind_entries("/run", ("user", "media") + (() if host_bus else ("dbus",)))
+    args += ["--dev-bind", "/dev", "/dev", "--bind", "/proc", "/proc", "--bind", str(tmp_dir), "/tmp"]
+    args += ["--tmpfs", "/home", "--tmpfs", "/media", "--tmpfs", "/mnt", "--tmpfs", "/run/media"]
+    args += [] if host_bus else ["--tmpfs", "/run/dbus"]
+    args += ["--tmpfs", "/opt"] + _bind_entries("/opt", (os.path.basename(SANDBOX_SUITE),))
+    args += ["--ro-bind", suite_root, SANDBOX_SUITE]
+    args += ["--bind", str(session_dir), str(session_dir)]
+    for path in dict.fromkeys(extra):
+        if os.path.exists(path) and not Path(path).is_relative_to(session_dir):
+            args += ["--bind", path, path]
+    args += [
+        "--bind",
+        str(session_dir / "home"),
+        home,
+        "--ro-bind",
+        str(ident_dir / "passwd"),
+        "/etc/passwd",
+        "--ro-bind",
+        str(ident_dir / "group"),
+        "/etc/group",
+        "--ro-bind",
+        str(ident_dir / "hostname"),
+        "/etc/hostname",
+        "--unshare-uts",
+        "--hostname",
+        identity["host"],
+        "--chdir",
+        sandbox_cwd(os.getcwd(), state, home),
+        "--",
+    ]
+    return args + [to_sandbox_path(a, suite_root) for a in [program, *cmd[1:]]]
+
+
+def sandbox_cwd(cwd: str, state: dict[str, Any], home: str) -> str:
+    """The folder of the sandbox that shows cwd: the caller's folder when the sandbox shows it (at its sandbox
+    path in the suite checkout), else the private HOME. /home, /tmp and /run/user are private in the sandbox."""
+    identity = state["identity"]
+    suite_root = identity["suite_root"].rstrip("/")
+    session_dir = str(Path(state["session_dir"]))
+    if cwd == suite_root or cwd.startswith(suite_root + "/"):
+        return to_sandbox_path(cwd, suite_root)
+    if cwd == session_dir or cwd.startswith(session_dir + "/"):
+        return cwd
+    hidden = ("/home", "/tmp", "/run/user", "/opt")
+    if any(cwd == h or cwd.startswith(h + "/") for h in hidden):
+        return home
+    if any(w in cwd for w in identity.get("account_words", [])) or not os.path.isdir(cwd):
+        return home
+    return cwd
+
+
+# The variables that point a process at its session. The sandbox never drops them: without
+# DBUS_SYSTEM_BUS_ADDRESS, libdbus falls back to the host's system bus.
+SESSION_ENV_KEYS = frozenset(
+    {"HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+     "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "PHOSPHOR_SOCKET", "LAMBENT_SOCKET", "WAYLAND_DISPLAY",
+     "PHOSPHOR_NESTED_DIR", "PHOSPHOR_NESTED_SESSION", "PIPEWIRE_RUNTIME_DIR"}
+)
+
+
+def prepare_launch(state: dict[str, Any], cmd: list[str], env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    """The command and environment of a session process, in the demo identity sandbox when the session has one.
+
+    In the sandbox, every path in the suite checkout moves to SANDBOX_SUITE. A path-list entry or variable that
+    still names the host account is dropped, except the variables of the session itself (SESSION_ENV_KEYS).
+    start refuses a session directory that names the account, so those name no account. LD_LIBRARY_PATH lists
+    the library directories of the program (see library_dirs), then those of the session's other binaries. So
+    a suite program that a session process starts by name finds its libraries too."""
+    if not _sandboxed(state):
+        return cmd, env
+    suite_root = state["identity"]["suite_root"]
+    leaks = state["identity"].get("account_words") or host_account_words(dict(os.environ))
+    moved = {k: to_sandbox_path(v, suite_root) for k, v in env.items()}
+    out: dict[str, str] = {}
+    for key, value in moved.items():
+        if key in PATH_LIST_VARS:
+            value = ":".join(e for e in value.split(":") if e and not any(w in e for w in leaks))
+            if value:
+                out[key] = value
+        elif key in SESSION_ENV_KEYS or not any(w in value or w in key for w in leaks):
+            out[key] = value
+    programs = [cmd[0]] if os.path.isabs(cmd[0]) else []
+    programs += [p for p in (state.get("binaries") or {}).values() if p and p not in programs]
+    libs: list[str] = []
+    binds: list[str] = []
+    for program in programs:  # the program's own libraries first, then those of the session's other binaries
+        for d in library_dirs(Path(program), Path(suite_root)):
+            if not d.is_relative_to(suite_root):
+                binds.append(str(d))  # below /tmp or /run/user: shown at its own path
+            if (moved_dir := to_sandbox_path(str(d), suite_root)) not in libs:
+                libs.append(moved_dir)
+    if libs:
+        out["LD_LIBRARY_PATH"] = ":".join(libs + ([out["LD_LIBRARY_PATH"]] if out.get("LD_LIBRARY_PATH") else []))
+    display = out.get("WAYLAND_DISPLAY", "")
+    if os.path.isabs(display):
+        binds.append(display)  # the host display of a --visible compositor
+    if out.get("PIPEWIRE_RUNTIME_DIR"):
+        runtime = Path(out["PIPEWIRE_RUNTIME_DIR"])
+        binds += [str(p) for p in sorted(runtime.glob("pipewire-*")) if not p.name.endswith(".lock")]
+    return wrap_identity(state, cmd, binds), out
 
 
 def build_compositor_command(
@@ -318,21 +758,137 @@ def _candidate_repo_roots(ctx: RepoContext, repo_name: str) -> list[Path]:
     return roots
 
 
-def _candidate_superbuild_dirs(ctx: RepoContext, build_dir: str | None) -> list[Path]:
-    dirs: list[Path] = []
-    if build_dir:
-        dirs.append(Path(build_dir).expanduser().resolve())
+@dataclass(frozen=True)
+class BinaryChoice:
+    """A suite binary and the reason the harness chose it. root is the directory that its layout path starts
+    from, or None for an explicit path or PATH."""
+
+    tool: str
+    path: Path
+    root: Path | None
+    reason: str
+
+
+def _build_dirs(parent: Path) -> list[Path]:
+    """The build directories (build, build-*) directly in parent."""
+    if not parent.is_dir():
+        return []
+    return sorted(p for p in parent.iterdir() if p.name.startswith("build") and p.is_dir())
+
+
+def _search_tiers(
+    ctx: RepoContext, repo_name: str, explicit_build: str | None, superbuild_dir: str | None
+) -> list[tuple[str, list[Path], bool]]:
+    """The build directories to search, as (label, directories, strict) tiers in order.
+
+    1. The build directory given on the command line (strict: no usable binary there is an error).
+    2. The superbuild directory of --build-dir.
+    3. The change set: every build directory of the repository's worktree and of the set's workspace worktree.
+    4. Every other build directory: the main checkout of the repository and the workspace superbuilds.
+    """
+    tiers: list[tuple[str, list[Path], bool]] = []
+    if explicit_build:
+        tiers.append(("the given build directory", [Path(explicit_build).expanduser().resolve()], True))
+    if superbuild_dir:
+        tiers.append(("--build-dir", [Path(superbuild_dir).expanduser().resolve()], False))
     if ctx.change_set:
-        wt_ws = ctx.suite_root / ".worktrees" / ctx.change_set / "workspace"
-        for sub in ("build", "build-relwithdebinfo", "build-release", "build-phosphor", "build-lambent"):
-            p = wt_ws / sub
-            if p.is_dir():
-                dirs.append(p)
-    for sub in ("build", "build-relwithdebinfo", "build-release", "build-phosphor", "build-lambent"):
-        p = ctx.workspace_dir / sub
-        if p.is_dir():
-            dirs.append(p)
-    return dirs
+        set_root = ctx.suite_root / ".worktrees" / ctx.change_set
+        tiers.append(
+            (
+                f"change set {ctx.change_set}",
+                _build_dirs(set_root / repo_name) + _build_dirs(set_root / "workspace"),
+                False,
+            )
+        )
+    tiers.append(
+        (
+            "the builds of the suite",
+            _build_dirs(ctx.suite_root / repo_name)
+            + _build_dirs(ctx.suite_root / "workspace")
+            + _build_dirs(ctx.workspace_dir),
+            False,
+        )
+    )
+    seen: set[Path] = set()
+    unique: list[tuple[str, list[Path], bool]] = []
+    for label, dirs, strict in tiers:
+        kept: list[Path] = []
+        for d in dirs:
+            if d.resolve() not in seen:
+                seen.add(d.resolve())
+                kept.append(d)
+        unique.append((label, kept, strict))
+    return unique
+
+
+def find_in_root(tool: str, root: Path) -> Path | None:
+    """The executable of tool at one of its layout paths below root, or None."""
+    layout = SUITE_APP_LAYOUTS.get(tool)
+    for rel in layout[1] if layout else (tool,):
+        cand = root / rel
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def choose_suite_binary(
+    tool_name: str,
+    ctx: RepoContext,
+    *,
+    explicit_bin: str | None = None,
+    explicit_build: str | None = None,
+    superbuild_dir: str | None = None,
+) -> BinaryChoice | None:
+    """Choose a suite binary by one rule, so that a stale build never wins by its place in a list.
+
+    An explicit binary wins. Else the harness searches the tiers of _search_tiers in order and takes the first
+    tier that holds a valid build. A build is valid when it holds the binary and every control tool of
+    REQUIRED_COMPANIONS beside it (lambentctl for lambent). In a tier, the binary with the newest modification
+    time wins. PATH comes last. A build that misses a control tool is never chosen: when only such builds exist,
+    the error names them.
+    """
+    if explicit_bin:
+        p = Path(explicit_bin).expanduser().resolve()
+        if p.is_file() and os.access(p, os.X_OK):
+            return BinaryChoice(tool_name, p, None, "given on the command line")
+        raise HarnessError(f"{tool_name} binary not found or not executable: {p}")
+
+    layout = SUITE_APP_LAYOUTS.get(tool_name)
+    if layout is None:
+        found = shutil.which(tool_name)
+        return BinaryChoice(tool_name, Path(found), None, "PATH") if found else None
+
+    repo_name = layout[0]
+    skipped: list[str] = []
+    for label, builds, strict in _search_tiers(ctx, repo_name, explicit_build, superbuild_dir):
+        valid: list[tuple[float, Path, Path]] = []
+        for build in builds:
+            for root in (build, build / repo_name):
+                found = find_in_root(tool_name, root)
+                if found is None:
+                    continue
+                missing = [c for c in REQUIRED_COMPANIONS.get(tool_name, ()) if find_in_root(c, root) is None]
+                if missing:
+                    skipped.append(f"{found} (no {', '.join(missing)} beside it)")
+                    continue
+                valid.append((found.stat().st_mtime, found, root))
+        if valid:
+            mtime, found, root = max(valid, key=lambda v: v[0])
+            built = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+            return BinaryChoice(
+                tool_name, found.resolve(), root, f"newest of {len(valid)} in {label}, built {built}"
+            )
+        if strict:
+            detail = "".join(f"\n  skipped {s}" for s in skipped)
+            raise HarnessError(f"no usable {tool_name} in {builds[0]}{detail}")
+
+    found = shutil.which(tool_name)
+    if found:
+        return BinaryChoice(tool_name, Path(found), None, "PATH")
+    if skipped:
+        detail = "".join(f"\n  skipped {s}" for s in skipped)
+        raise HarnessError(f"no usable {tool_name} build found{detail}")
+    return None
 
 
 def resolve_suite_binary(
@@ -343,72 +899,146 @@ def resolve_suite_binary(
     explicit_build: str | None = None,
     superbuild_dir: str | None = None,
 ) -> Path | None:
-    """Find a suite binary across explicit paths, worktrees, superbuilds, main checkouts, and PATH."""
-    if explicit_bin:
-        p = Path(explicit_bin).expanduser().resolve()
-        if p.is_file() and os.access(p, os.X_OK):
-            return p
-        raise HarnessError(f"{tool_name} binary not found or not executable: {p}")
-
-    layout = SUITE_APP_LAYOUTS.get(tool_name)
-    if layout is None:
-        found = shutil.which(tool_name)
-        return Path(found) if found else None
-
-    repo_name, rel_paths = layout
-    candidates: list[Path] = []
-
-    if explicit_build:
-        bdir = Path(explicit_build).expanduser().resolve()
-        for rel in rel_paths:
-            candidates.append(bdir / rel)
-            candidates.append(bdir / repo_name / rel)
-
-    for repo_root in _candidate_repo_roots(ctx, repo_name):
-        for build_name in ("build", "build-relwithdebinfo", "build-release"):
-            for rel in rel_paths:
-                candidates.append(repo_root / build_name / rel)
-
-    for sb in _candidate_superbuild_dirs(ctx, superbuild_dir):
-        for rel in rel_paths:
-            candidates.append(sb / repo_name / rel)
-            candidates.append(sb / rel)
-
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand.resolve()
-
-    found = shutil.which(tool_name)
-    return Path(found) if found else None
+    """The path of choose_suite_binary, or None."""
+    choice = choose_suite_binary(
+        tool_name, ctx, explicit_bin=explicit_bin, explicit_build=explicit_build, superbuild_dir=superbuild_dir
+    )
+    return choice.path if choice else None
 
 
-def resolve_plugin_paths(lambent_bin: Path | None, ctx: RepoContext, superbuild_dir: str | None = None) -> list[str]:
-    """Find build-tree Qt plugin directories (e.g. phosphor-layer-shell) ahead of system paths."""
-    found: list[Path] = []
-    if lambent_bin is not None:
-        for parent in (lambent_bin.parent, lambent_bin.parent.parent, lambent_bin.parent.parent.parent):
+def companion_binary(
+    companion: str, choice: BinaryChoice, ctx: RepoContext, superbuild_dir: str | None = None
+) -> BinaryChoice | None:
+    """The control tool of the same build as choice (phosphorctl of phosphor), else the one the rule chooses."""
+    roots = [choice.root] if choice.root else [choice.path.parent, choice.path.parent.parent]
+    for root in roots:
+        found = find_in_root(companion, root)
+        if found is not None:
+            return BinaryChoice(companion, found.resolve(), root, f"beside {choice.tool}")
+    return choose_suite_binary(companion, ctx, superbuild_dir=superbuild_dir)
+
+
+def report_choice(choice: BinaryChoice | None) -> None:
+    """Print which binary the harness chose and why, on stderr."""
+    if choice is not None:
+        print(f"nested-phosphor: {choice.tool}: {choice.path} ({choice.reason})", file=sys.stderr)
+
+
+def plugin_dirs_near(binary: Path | None) -> list[str]:
+    """The Qt plugin directories of the build that holds binary (plugins/ beside it or up to two levels up)."""
+    found: list[str] = []
+    if binary is not None:
+        for parent in (binary.parent, binary.parent.parent, binary.parent.parent.parent):
             plug = parent / "plugins"
-            if plug.is_dir():
-                found.append(plug.resolve())
-    for sb in _candidate_superbuild_dirs(ctx, superbuild_dir):
+            if plug.is_dir() and str(plug.resolve()) not in found:
+                found.append(str(plug.resolve()))
+    return found
+
+
+def resolve_plugin_paths(lambent_bin: Path | None, superbuild_dir: str | None = None) -> list[str]:
+    """The build-tree Qt plugin directories (phosphor-layer-shell) of the chosen Lambent build and of --build-dir.
+    Other builds stay out: their plugins can be older than the chosen binary."""
+    found = plugin_dirs_near(lambent_bin)
+    if superbuild_dir:
+        sb = Path(superbuild_dir).expanduser().resolve()
         for plug in (sb / "Lambent" / "plugins", sb / "plugins"):
-            if plug.is_dir():
-                found.append(plug.resolve())
-    deduped: list[str] = []
-    for p in found:
-        s = str(p)
-        if s not in deduped:
-            deduped.append(s)
-    return deduped
+            if plug.is_dir() and str(plug.resolve()) not in found:
+                found.append(str(plug.resolve()))
+    return found
 
 
-def resolve_lambent_shell_tree(ctx: RepoContext) -> Path | None:
-    """Locate lambent/shell/ for optional editable seeding."""
+def build_tree_of(binary: Path, suite_root: Path | None = None) -> Path | None:
+    """The build tree of binary: the highest directory above it that holds CMakeCache.txt, below suite_root
+    when binary is in the suite."""
+    limit = suite_root if suite_root is not None and binary.is_relative_to(suite_root) else None
+    build: Path | None = None
+    for parent in binary.parents:
+        if limit is not None and (parent == limit or not parent.is_relative_to(limit)):
+            break
+        if (parent / "CMakeCache.txt").is_file():
+            build = parent
+    return build
+
+
+def cache_value(build: Path, key: str) -> str:
+    """The value of key in build/CMakeCache.txt, or an empty string."""
+    try:
+        text = (build / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    match = re.search(rf"^{re.escape(key)}:[A-Z]+=(.*)$", text, re.M)
+    return match.group(1).strip() if match else ""
+
+
+def resolve_lambent_shell_tree(ctx: RepoContext, lambent_bin: Path | None = None) -> tuple[Path, str] | None:
+    """lambent/shell/ to seed, and where it comes from.
+
+    The first choice is the source tree of the build of lambent_bin: Lambent_SOURCE_DIR of its CMakeCache,
+    which a standalone build and a superbuild both write. Else the change set's Lambent worktree, else the main
+    checkout."""
+    if lambent_bin is not None:
+        build = build_tree_of(lambent_bin.resolve(), ctx.suite_root.resolve())
+        source = cache_value(build, "Lambent_SOURCE_DIR") if build else ""
+        if source and (Path(source) / "lambent" / "shell" / "shell.qml").is_file():
+            return Path(source) / "lambent" / "shell", f"source tree of {build}"
     for repo_root in _candidate_repo_roots(ctx, "Lambent"):
         shell_dir = repo_root / "lambent" / "shell"
         if (shell_dir / "shell.qml").is_file():
-            return shell_dir
+            return shell_dir, "change set" if ".worktrees" in shell_dir.parts else "main checkout"
     return None
+
+
+# The list of files that the last --seed-shell copied, in the seeded directory.
+SHELL_SEED_MANIFEST = ".nested-phosphor-shell-seed.json"
+
+
+# The kinds of code file that a shell QML tree holds. An older harness wrote no list of the files that --seed-shell
+# copied. So a first seed into such a folder removes these files and qmldir files. It keeps the rest: settings,
+# and images that a seeded HOME may hold.
+SHELL_TREE_SUFFIXES = (".qml", ".js", ".mjs", ".qmltypes", ".frag", ".vert", ".qsb")
+
+
+def seed_shell_tree(source: Path, dest: Path) -> None:
+    """Copy the shell QML tree into dest. Only the files of the tree change. Settings that the shell writes
+    there (appearance.json) stay.
+
+    A file that the last seed copied and the tree no longer has is removed, and so is a folder that this
+    leaves empty. A file that the tree turned into a folder, or the reverse, is replaced. With no manifest
+    (a folder from an older harness), the code files (SHELL_TREE_SUFFIXES and qmldir) are the old seed."""
+    files = sorted(str(p.relative_to(source)) for p in source.rglob("*") if p.is_file())
+    manifest = dest / SHELL_SEED_MANIFEST
+    try:
+        previous = json.loads(manifest.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        previous = [
+            str(p.relative_to(dest)) for p in dest.rglob("*")
+            if p.is_file() and not p.is_symlink() and (p.suffix in SHELL_TREE_SUFFIXES or p.name == "qmldir")
+        ] if dest.is_dir() else []
+    except (OSError, json.JSONDecodeError):
+        previous = []
+    root = dest.resolve()
+    for rel in previous if isinstance(previous, list) else []:
+        stale = dest / rel if isinstance(rel, str) else None
+        if stale is None or rel in files or not stale.resolve().is_relative_to(root) or stale.resolve() == root:
+            continue
+        if stale.is_file() or stale.is_symlink():
+            stale.unlink()
+        parent = stale.parent
+        while parent.resolve() != root and parent.resolve().is_relative_to(root) and parent.is_dir():
+            if any(parent.iterdir()):
+                break
+            parent.rmdir()
+            parent = parent.parent
+    for rel in files:
+        target = dest / rel
+        for up in reversed(Path(rel).parents[:-1]):  # a file where the tree now has a folder
+            if (dest / up).is_file() or (dest / up).is_symlink():
+                (dest / up).unlink()
+        if target.is_dir() and not target.is_symlink():  # a folder where the tree now has a file
+            shutil.rmtree(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / rel, target)
+    manifest.write_text(json.dumps(files, indent=1) + "\n", encoding="utf-8")
 
 
 def parse_proc_stat(raw: str) -> int | None:
@@ -453,7 +1083,11 @@ def process_matches(pid: Any, expected_start: Any) -> bool:
     return True
 
 
-def record_process(proc: subprocess.Popen[Any], *, name: str, cmd: list[str], log: Path | None = None) -> dict[str, Any]:
+def record_process(
+    proc: subprocess.Popen[Any], *, name: str, cmd: list[str], log: Path | None = None, group: bool = False
+) -> dict[str, Any]:
+    """The state record of a started process. group marks a process started with start_new_session whose whole
+    process group is stopped together (bubblewrap and the program that it runs)."""
     return {
         "name": name,
         "pid": proc.pid,
@@ -461,7 +1095,43 @@ def record_process(proc: subprocess.Popen[Any], *, name: str, cmd: list[str], lo
         "cmd": cmd,
         "log": str(log) if log else "",
         "started_at": time.time(),
+        "group": group,
     }
+
+
+def group_pids(pgid: int) -> list[int]:
+    """The live processes of this user in process group pgid."""
+    pids: list[int] = []
+    uid = os.getuid()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        fields = raw[raw.rfind(")") + 2 :].split()
+        if len(fields) > 2 and fields[0] not in ("Z", "X", "x") and fields[2] == str(pgid):
+            pids.append(int(entry.name))
+    return pids
+
+
+def record_alive(entry: dict[str, Any]) -> bool:
+    """Whether the recorded process, or for a group record any process of its group, still runs.
+
+    A group can outlive its leader. The kernel does not give a PID to a new process while a process group of
+    that number exists. So when the PID runs another program, the group is gone.
+    """
+    pid, start = entry.get("pid"), entry.get("pid_start")
+    if process_matches(pid, start):
+        return True
+    if not entry.get("group") or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if proc_start_time(pid) is not None:
+        return False
+    return bool(group_pids(pid))
 
 
 def _reap_proc(proc: subprocess.Popen[Any] | None, timeout: float = 1.0) -> None:
@@ -485,61 +1155,75 @@ def stop_recorded_process(
     *,
     proc: subprocess.Popen[Any] | None = None,
 ) -> bool:
-    """Stop one process only if its PID and start time still match. Returns True if stopped or already gone."""
+    """Stop one process only if its PID and start time still match. A group record stops its whole group while
+    the group runs. Returns True if stopped or already gone."""
     pid = entry.get("pid")
-    start = entry.get("pid_start")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
-    if not process_matches(pid, start):
-        _reap_proc(proc, timeout=0.2)
-        return True
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        _reap_proc(proc, timeout=0.2)
-        return True
-    except PermissionError:
-        return False
+    group = bool(entry.get("group"))
 
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
-            return True
-        if not process_matches(pid, start):
-            _reap_proc(proc, timeout=0.2)
-            return True
-        time.sleep(0.05)
-
-    if process_matches(pid, start):
+    def send(sig: signal.Signals) -> bool | None:
+        """Signal the process or its group. None when sent, else the result to return."""
         try:
-            os.kill(pid, signal.SIGKILL)
+            if group:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
         except ProcessLookupError:
             _reap_proc(proc, timeout=0.2)
             return True
         except PermissionError:
             return False
-        kill_deadline = time.monotonic() + 1.0
-        while time.monotonic() < kill_deadline:
-            if proc is not None and proc.poll() is not None:
+        return None
+
+    def wait_gone(seconds: float) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if proc is not None and not group and proc.poll() is not None:
                 return True
-            if not process_matches(pid, start):
+            if proc is not None:
+                proc.poll()  # reap the leader so that it does not stay a zombie of this process
+            if not record_alive(entry):
                 _reap_proc(proc, timeout=0.2)
                 return True
             time.sleep(0.05)
+        return False
+
+    if not record_alive(entry):
+        _reap_proc(proc, timeout=0.2)
+        return True
+    if (result := send(signal.SIGTERM)) is not None:
+        return result
+    if wait_gone(timeout):
+        return True
+    if record_alive(entry):
+        if (result := send(signal.SIGKILL)) is not None:
+            return result
+        if wait_gone(1.0):
+            return True
     _reap_proc(proc, timeout=0.2)
-    return not process_matches(pid, start)
+    return not record_alive(entry)
 
 
-def write_dbus_config(session_dir: Path, *, allow_service_activation: bool = False) -> Path:
-    """Write a private dbus-daemon config that disables host service activation by default."""
-    runtime_dir = session_dir / "runtime"
-    service_dirs_xml = "  <standard_session_servicedirs/>\n" if allow_service_activation else ""
+def write_dbus_config(session_dir: Path, *, allow_service_activation: bool = False, bus_type: str = "session") -> Path:
+    """Write a private dbus-daemon config that disables host service activation by default.
+
+    bus_type "system" writes the empty private system bus. It has no services and never activates one. So a
+    client sees no NetworkManager, BlueZ, UPower or polkit of the host.
+    """
+    if bus_type == "system":
+        listen_dir = session_dir / "runtime" / "system-bus"
+        listen_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        service_dirs_xml = ""
+    else:
+        listen_dir = session_dir / "runtime"
+        service_dirs_xml = "  <standard_session_servicedirs/>\n" if allow_service_activation else ""
     conf = (
         '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"\n'
         ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
         "<busconfig>\n"
-        "  <type>session</type>\n"
-        f"  <listen>unix:dir={runtime_dir}</listen>\n"
+        f"  <type>{bus_type}</type>\n"
+        f"  <listen>unix:dir={listen_dir}</listen>\n"
         f"{service_dirs_xml}"
         '  <policy context="default">\n'
         '    <allow send_destination="*" eavesdrop="true"/>\n'
@@ -548,7 +1232,7 @@ def write_dbus_config(session_dir: Path, *, allow_service_activation: bool = Fal
         "  </policy>\n"
         "</busconfig>\n"
     )
-    conf_path = session_dir / "dbus-session.conf"
+    conf_path = session_dir / f"dbus-{bus_type}.conf"
     conf_path.write_text(conf, encoding="utf-8")
     return conf_path
 
@@ -559,14 +1243,16 @@ def start_private_dbus(
     *,
     allow_service_activation: bool = False,
     timeout: float = 5.0,
+    bus_type: str = "session",
 ) -> tuple[dict[str, Any], subprocess.Popen[Any], str]:
     """Start a private dbus-daemon and return its process record, Popen handle, and bus address."""
     dbus_bin = shutil.which("dbus-daemon")
     if not dbus_bin:
         raise HarnessError("dbus-daemon not found on PATH")
 
-    conf_path = write_dbus_config(session_dir, allow_service_activation=allow_service_activation)
-    log_path = session_dir / "dbus.log"
+    conf_path = write_dbus_config(session_dir, allow_service_activation=allow_service_activation, bus_type=bus_type)
+    name = "dbus" if bus_type == "session" else "system-dbus"
+    log_path = session_dir / f"{name}.log"
     read_fd, write_fd = os.pipe()
     os.set_inheritable(write_fd, True)
     cmd = [
@@ -609,11 +1295,11 @@ def start_private_dbus(
     finally:
         os.close(read_fd)
 
-    entry = record_process(proc, name="dbus", cmd=cmd, log=log_path)
+    entry = record_process(proc, name=name, cmd=cmd, log=log_path)
     if not address:
         stop_recorded_process(entry, proc=proc)
         log_tail = _tail_file(log_path, 20)
-        raise HarnessError(f"private dbus-daemon failed to publish an address:\n{log_tail}")
+        raise HarnessError(f"private {bus_type} dbus-daemon failed to publish an address:\n{log_tail}")
     return entry, proc, address
 
 
@@ -727,14 +1413,32 @@ def write_env_file(session_dir: Path, state: dict[str, Any], host_env: dict[str,
     if binaries.get("lambentctl"):
         curated["LAMBENTCTL_BIN"] = binaries["lambentctl"]
 
-    if keep_system_bus and host_env.get("DBUS_SYSTEM_BUS_ADDRESS"):
-        curated["DBUS_SYSTEM_BUS_ADDRESS"] = host_env["DBUS_SYSTEM_BUS_ADDRESS"]
+    if keep_system_bus:
+        if host_env.get("DBUS_SYSTEM_BUS_ADDRESS"):
+            curated["DBUS_SYSTEM_BUS_ADDRESS"] = host_env["DBUS_SYSTEM_BUS_ADDRESS"]
+    else:
+        curated["DBUS_SYSTEM_BUS_ADDRESS"] = state.get("system_dbus_address") or no_system_bus_address(session_dir)
+    if state.get("tz"):
+        curated["TZ"] = state["tz"]
+    identity = state.get("identity") or {}
+    if identity:
+        curated["USER"] = curated["LOGNAME"] = identity["user"]
+        curated["HOSTNAME"] = identity["host"]
     if keep_pipewire:
         host_pipewire = host_env.get("PIPEWIRE_RUNTIME_DIR") or host_env.get("XDG_RUNTIME_DIR", "")
         if host_pipewire:
             curated["PIPEWIRE_RUNTIME_DIR"] = host_pipewire
 
     unset_vars = sorted(var for var in SCRUBBED_ENV_VARS if var not in curated)
+    if identity:
+        # The host variables that the identity keeps out of the session (EMAIL, GIT_AUTHOR_NAME, MAIL...).
+        # HOME stays the host path of the private HOME: a shell on the host cannot see /home/<user>.
+        kept = build_private_env(host_env, session_dir, **env_options(state))
+        unset_vars += sorted(
+            k for k in host_env
+            if k not in kept and k not in curated and k not in unset_vars and k not in ("PWD", "SHLVL", "_")
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)
+        )
     lines = [
         "# Generated by workspace/tools/nested-phosphor. Source in bash or zsh to target this session.",
         f"unset {' '.join(unset_vars)}",
@@ -789,15 +1493,11 @@ def _tail_file(path: Path, lines: int = 40) -> str:
     return "\n".join(content[-lines:])
 
 
-def build_client_env(state: dict[str, Any]) -> dict[str, str]:
-    """Build the clean client environment for launching apps, shells, and ctl against an active session."""
+def build_client_env(state: dict[str, Any], extra_plugin_paths: list[str] | None = None) -> dict[str, str]:
+    """Build the clean client environment for launching apps, shells, and ctl against an active session.
+    extra_plugin_paths (the plugin directories of an app's own build) come before the session's."""
     session_dir = Path(state["session_dir"])
-    env = build_private_env(
-        os.environ.copy(),
-        session_dir,
-        keep_system_bus=bool(state.get("keep_system_bus", False)),
-        keep_pipewire=bool(state.get("keep_pipewire", False)),
-    )
+    env = build_private_env(os.environ.copy(), session_dir, **env_options(state))
     env["WAYLAND_DISPLAY"] = state["wayland_display"]
     env["PHOSPHOR_SOCKET"] = state["phosphor_socket"]
     env["LAMBENT_SOCKET"] = state["lambent_socket"]
@@ -806,7 +1506,8 @@ def build_client_env(state: dict[str, Any]) -> dict[str, str]:
     env["PHOSPHOR_NESTED_DIR"] = str(session_dir)
     env["PHOSPHOR_NESTED_SESSION"] = state["session"]
 
-    plugin_paths: list[str] = list(state.get("qt_plugin_paths", []))
+    plugin_paths: list[str] = list(extra_plugin_paths or [])
+    plugin_paths += [p for p in state.get("qt_plugin_paths", []) if p not in plugin_paths]
     existing_plugins = env.get("QT_PLUGIN_PATH", "")
     if existing_plugins:
         plugin_paths.append(existing_plugins)
@@ -838,7 +1539,7 @@ def _session_is_alive(session_dir: Path) -> bool:
     except HarnessError:
         return False
     comp = state.get("processes", {}).get("compositor")
-    return isinstance(comp, dict) and process_matches(comp.get("pid"), comp.get("pid_start"))
+    return isinstance(comp, dict) and record_alive(comp)
 
 
 def _sweep_dbus_activated(dbus_address: str) -> None:
@@ -872,50 +1573,41 @@ def _launch_lambent(
     state: dict[str, Any],
     ctx: RepoContext,
     *,
-    lambent_bin: Path,
+    lambent: BinaryChoice,
     seed_shell: bool,
     timeout: float,
-    lambent_build: str | None = None,
 ) -> tuple[dict[str, Any], subprocess.Popen[Any]]:
+    lambent_bin = lambent.path
     session_dir = Path(state["session_dir"])
     prev_shell = state.get("processes", {}).get("shell")
     if isinstance(prev_shell, dict):
         stop_recorded_process(prev_shell)
 
     if seed_shell:
-        shell_src = resolve_lambent_shell_tree(ctx)
-        if shell_src is None:
+        found = resolve_lambent_shell_tree(ctx, lambent_bin)
+        if found is None:
             raise HarnessError("cannot seed editable shell: lambent/shell/shell.qml not found")
-        dest = session_dir / "home" / "config" / "phosphor-works" / "lambent"
-        if dest.exists():
-            shutil.rmtree(dest)
-        shutil.copytree(shell_src, dest)
+        shell_src, origin = found
+        print(f"nested-phosphor: lambent shell QML: {shell_src} ({origin})", file=sys.stderr)
+        seed_shell_tree(shell_src, session_dir / "home" / "config" / "phosphor-works" / "lambent")
 
     # Refresh plugin paths, lambentctl, and PATH prepend for this lambent binary.
-    plugin_paths = resolve_plugin_paths(lambent_bin, ctx, state.get("superbuild_dir") or None)
+    plugin_paths = resolve_plugin_paths(lambent_bin, state.get("superbuild_dir") or None)
     state["qt_plugin_paths"] = plugin_paths
+    previous = [state["binaries"].pop(k, "") for k in ("lambent", "lambentctl")]
     state["binaries"]["lambent"] = str(lambent_bin)
-    lambentctl_bin = resolve_suite_binary(
-        "lambentctl",
-        ctx,
-        explicit_build=lambent_build or str(lambent_bin.parent),
-        superbuild_dir=state.get("superbuild_dir") or None,
-    )
-    if lambentctl_bin is None:
-        lambentctl_bin = resolve_suite_binary(
-            "lambentctl",
-            ctx,
-            explicit_build=str(lambent_bin.parent.parent),
-            superbuild_dir=state.get("superbuild_dir") or None,
-        )
-    if lambentctl_bin is not None:
-        state["binaries"]["lambentctl"] = str(lambentctl_bin)
+    lambentctl = companion_binary("lambentctl", lambent, ctx, state.get("superbuild_dir") or None)
+    report_choice(lambentctl)
+    if lambentctl is not None:
+        state["binaries"]["lambentctl"] = str(lambentctl.path)
 
-    path_prepend: list[str] = list(state.get("path_prepend", []))
+    # The folder of the previous lambent leaves PATH, unless another binary of the session is there too. The
+    # new folder comes first, so that a bare lambent or lambentctl is this build's.
+    others = {str(Path(p).parent) for k, p in state["binaries"].items() if p and k not in ("lambent", "lambentctl")}
+    old_dirs = {str(Path(p).parent) for p in previous if p} - others
     lambent_dir = str(lambent_bin.parent)
-    if lambent_dir not in path_prepend:
-        path_prepend.append(lambent_dir)
-    state["path_prepend"] = path_prepend
+    path_prepend = [d for d in state.get("path_prepend", []) if d not in old_dirs and d != lambent_dir]
+    state["path_prepend"] = [lambent_dir, *path_prepend]
 
     lambent_sock = Path(state["lambent_socket"])
     if lambent_sock.exists():
@@ -924,9 +1616,8 @@ def _launch_lambent(
         except OSError:
             pass
 
-    client_env = build_client_env(state)
     shell_log = session_dir / "shell.log"
-    cmd = [str(lambent_bin)]
+    cmd, client_env = prepare_launch(state, [str(lambent_bin)], build_client_env(state))
     with shell_log.open("wb") as log_file:
         proc = subprocess.Popen(
             cmd,
@@ -936,7 +1627,7 @@ def _launch_lambent(
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    entry = record_process(proc, name="shell", cmd=cmd, log=shell_log)
+    entry = record_process(proc, name="shell", cmd=cmd, log=shell_log, group=cmd[0] != str(lambent_bin))
     if not wait_for_unix_socket(lambent_sock, proc, timeout):
         stop_recorded_process(entry, proc=proc)
         tail = _tail_file(shell_log, 40)
@@ -945,18 +1636,48 @@ def _launch_lambent(
     return entry, proc
 
 
-def _resolve_app_command(spec: str, ctx: RepoContext, superbuild_dir: str | None) -> tuple[str, list[str]]:
+def _resolve_suite_command(
+    raw_cmd: list[str], ctx: RepoContext, superbuild_dir: str | None, binaries: dict[str, str] | None = None
+) -> list[str]:
+    """raw_cmd with a bare suite app name (afterglow, lumen) replaced by the binary that the rule chooses.
+
+    A tool that the session recorded (phosphorctl, lambentctl) is the session's. A control tool of another app
+    (aglow) comes from the build of the app that the rule chooses."""
+    first = raw_cmd[0]
+    recorded = (binaries or {}).get(first, "")
+    if "/" not in first and recorded and Path(recorded).is_file():
+        print(f"nested-phosphor: {first}: {recorded} (the binary of this session)", file=sys.stderr)
+        return [recorded, *raw_cmd[1:]]
+    owner = next((app for app, tools in REQUIRED_COMPANIONS.items() if first in tools), None)
+    if owner is not None and "/" not in first:
+        app = choose_suite_binary(owner, ctx, superbuild_dir=superbuild_dir)
+        choice = companion_binary(first, app, ctx, superbuild_dir) if app else None
+        if choice is None:
+            raise HarnessError(f"suite tool {first!r} binary not found (build {owner} first or pass a path)")
+        report_choice(choice)
+        return [str(choice.path), *raw_cmd[1:]]
+    if first in SUITE_APP_LAYOUTS and "/" not in first:
+        choice = choose_suite_binary(first, ctx, superbuild_dir=superbuild_dir)
+        if choice is None:
+            raise HarnessError(f"suite app {first!r} binary not found (build it first or pass an explicit path)")
+        report_choice(choice)
+        return [str(choice.path), *raw_cmd[1:]]
+    return raw_cmd
+
+
+def _resolve_app_command(
+    spec: str, ctx: RepoContext, superbuild_dir: str | None, binaries: dict[str, str] | None = None
+) -> tuple[str, list[str]]:
     tokens = shlex.split(spec)
     if not tokens:
         raise HarnessError("empty --app command")
-    first = tokens[0]
-    if first in SUITE_APP_LAYOUTS and "/" not in first:
-        resolved = resolve_suite_binary(first, ctx, superbuild_dir=superbuild_dir)
-        if resolved is None:
-            raise HarnessError(f"suite app {first!r} binary not found (build it first or pass an explicit path)")
-        return first, [str(resolved), *tokens[1:]]
-    name = Path(first).name or "app"
-    return name, tokens
+    name = tokens[0] if tokens[0] in SUITE_APP_LAYOUTS else (Path(tokens[0]).name or "app")
+    return name, _resolve_suite_command(tokens, ctx, superbuild_dir, binaries)
+
+
+def _app_plugin_paths(cmd: list[str]) -> list[str]:
+    """The Qt plugin directories of the build that holds the program of cmd, when it is a path."""
+    return plugin_dirs_near(Path(cmd[0]).resolve()) if os.path.isabs(cmd[0]) else []
 
 
 def _launch_app_bg(
@@ -975,19 +1696,103 @@ def _launch_app_bg(
         suffix += 1
 
     log_path = session_dir / f"app-{unique_name}.log"
-    client_env = build_client_env(state)
+    wrapped, client_env = prepare_launch(state, cmd, build_client_env(state, _app_plugin_paths(cmd)))
     with log_path.open("wb") as log_file:
         proc = subprocess.Popen(
-            cmd,
+            wrapped,
             env=client_env,
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    entry = record_process(proc, name=unique_name, cmd=cmd, log=log_path)
+    entry = record_process(proc, name=unique_name, cmd=wrapped, log=log_path, group=wrapped is not cmd)
     apps.append(entry)
     return entry, proc
+
+
+def usable_bwrap() -> str:
+    """The path of bwrap when it is installed and can make the namespaces of the sandbox here, else ''."""
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return ""
+    try:
+        probe = subprocess.run(
+            [bwrap, "--dev-bind", "/", "/", "--unshare-uts", "true"], capture_output=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return bwrap if probe.returncode == 0 else ""
+
+
+def _identity_options(args: argparse.Namespace, ctx: RepoContext) -> tuple[dict[str, Any] | None, str]:
+    """The identity record and time zone of start's --demo-identity and --tz. A demo identity implies TZ=UTC."""
+    tz = args.tz or ""
+    if tz and not TZ_RE.match(tz):
+        raise HarnessError(f"--tz must be a time zone name such as UTC or Europe/Berlin, got {tz!r}")
+    if not args.demo_identity:
+        return None, tz
+    user, host = parse_identity(args.demo_identity)
+    bwrap = usable_bwrap()
+    if not bwrap:
+        print(
+            "nested-phosphor: warning: bwrap (bubblewrap) is not installed or cannot make namespaces here. "
+            f"USER, LOGNAME and HOSTNAME name {user}@{host}. But getpwuid() and uname() still give the host's "
+            "user and host names, and HOME keeps its session path. Install bubblewrap for a complete demo "
+            "identity.",
+            file=sys.stderr,
+        )
+    identity = {
+        "user": user,
+        "host": host,
+        "bwrap": bwrap,
+        "suite_root": str(ctx.suite_root.resolve()),
+        "account_words": host_account_words(dict(os.environ)),
+    }
+    return identity, tz or "UTC"
+
+
+def _reset_session_dir(session_dir: Path, *, keep_home: bool) -> None:
+    """Remove the state of an earlier session. The private HOME stays with keep_home."""
+    for sub in ("runtime", "identity") if keep_home else ("home", "runtime", "identity"):
+        p = session_dir / sub
+        if p.exists():
+            shutil.rmtree(p)
+    for stale in session_dir.glob("*.log"):
+        stale.unlink(missing_ok=True)
+    for stale_name in (
+        "env.sh",
+        "state.json",
+        "compositor.stdout",
+        "compositor.stderr",
+        "dbus-session.conf",
+        "dbus-system.conf",
+    ):
+        (session_dir / stale_name).unlink(missing_ok=True)
+
+
+def check_seed(seed: Path, session_dir: Path) -> None:
+    """Refuse a --seed-home that is not a directory, or that holds the session or is in it. Also refuse one
+    with a link that is absolute or points out of the seed. Such a link shows a host path in the private HOME."""
+    if not seed.is_dir():
+        raise HarnessError(f"--seed-home must be a directory, got {seed}")
+    if session_dir.resolve().is_relative_to(seed.resolve()):
+        raise HarnessError(f"--seed-home {seed} holds the session directory {session_dir}")
+    if seed.resolve().is_relative_to(session_dir.resolve()):
+        raise HarnessError(f"--seed-home {seed} is in the session directory, which start resets")
+    for path in seed.rglob("*"):
+        if not path.is_symlink():
+            continue
+        if os.path.isabs(os.readlink(path)):
+            raise HarnessError(f"--seed-home holds {path}, an absolute link. Use a link relative to its folder")
+        if not path.resolve().is_relative_to(seed.resolve()):
+            raise HarnessError(f"--seed-home holds {path}, a link to {path.resolve()} outside the seed")
+
+
+def seed_home(home_dir: Path, seed: Path) -> None:
+    """Copy the files of seed into the private HOME before any process starts. Symbolic links stay links.
+    The layout follows the session: config/ is XDG_CONFIG_HOME, data/ XDG_DATA_HOME, and so on."""
+    shutil.copytree(seed, home_dir, symlinks=True, dirs_exist_ok=True)
 
 
 def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
@@ -996,46 +1801,54 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
     for spec in outputs:
         if not OUTPUT_SPEC_RE.match(spec):
             raise HarnessError(f"invalid --output spec {spec!r}. Expected WxH[@scale][+x,y]")
+    seed = Path(args.seed_home).expanduser().resolve() if args.seed_home else None
+    if seed is not None:
+        check_seed(seed, session_dir)
+    identity, tz = _identity_options(args, ctx)
+    if identity and identity["bwrap"]:
+        named = [w for w in identity["account_words"] if w in str(session_dir)]
+        if str(session_dir).startswith("/home/") or named:
+            default = resolve_session_dir(args.session, None, os.environ, ctx)
+            hint = f"Leave out --dir to use {default}." if not any(w in str(default) for w in named) else ""
+            raise HarnessError(
+                f"--demo-identity needs a session directory outside /home whose path does not name the host "
+                f"account, got {session_dir}. {hint}".rstrip()
+            )
+    system_bus = args.system_bus
 
-    phosphor_bin = resolve_suite_binary(
+    phosphor = choose_suite_binary(
         "phosphor",
         ctx,
         explicit_bin=args.phosphor_bin,
         explicit_build=args.phosphor_build,
         superbuild_dir=args.build_dir,
     )
-    if phosphor_bin is None:
+    if phosphor is None:
         raise HarnessError(
             "phosphor binary not found. Build Phosphor first, pass --phosphor-bin / --phosphor-build, or use --set."
         )
-    phosphorctl_bin = resolve_suite_binary(
-        "phosphorctl",
-        ctx,
-        explicit_build=args.phosphor_build or str(phosphor_bin.parent),
-        superbuild_dir=args.build_dir,
-    )
+    report_choice(phosphor)
+    phosphor_bin = phosphor.path
+    phosphorctl = companion_binary("phosphorctl", phosphor, ctx, args.build_dir)
+    report_choice(phosphorctl)
 
-    lambent_bin: Path | None = None
-    lambentctl_bin: Path | None = None
+    lambent: BinaryChoice | None = None
     if args.shell or args.lambent_bin or args.lambent_build:
-        lambent_bin = resolve_suite_binary(
+        lambent = choose_suite_binary(
             "lambent",
             ctx,
             explicit_bin=args.lambent_bin,
             explicit_build=args.lambent_build,
             superbuild_dir=args.build_dir,
         )
-        if args.shell and lambent_bin is None:
+        if args.shell and lambent is None:
             raise HarnessError(
                 "lambent binary not found. Build Lambent first, pass --lambent-bin / --lambent-build, or use --set."
             )
-    if lambent_bin is not None:
-        lambentctl_bin = resolve_suite_binary(
-            "lambentctl",
-            ctx,
-            explicit_build=args.lambent_build or str(lambent_bin.parent.parent),
-            superbuild_dir=args.build_dir,
-        )
+    lambent_bin = lambent.path if lambent else None
+    lambentctl = companion_binary("lambentctl", lambent, ctx, args.build_dir) if lambent else None
+    if lambent is not None and not args.shell:
+        report_choice(lambent)
 
     host_wayland = resolve_host_wayland_socket(os.environ) if args.visible else ""
 
@@ -1056,53 +1869,80 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
                 f"a nested Phosphor session is already live in {session_dir}. Stop it first or pass --session NAME"
             )
 
-        # Clean previous state cleanly.
-        for sub in ("home", "runtime"):
-            p = session_dir / sub
-            if p.exists():
-                shutil.rmtree(p)
-        for stale in session_dir.glob("*.log"):
-            stale.unlink(missing_ok=True)
-        for stale_name in ("env.sh", "state.json", "compositor.stdout", "compositor.stderr", "dbus-session.conf"):
-            (session_dir / stale_name).unlink(missing_ok=True)
-
+        _reset_session_dir(session_dir, keep_home=args.keep_home)
         for sub in ("home/config", "home/data", "home/cache", "home/state", "runtime"):
             (session_dir / sub).mkdir(parents=True, exist_ok=True)
         os.chmod(session_dir / "runtime", 0o700)
+        if seed is not None:
+            seed_home(session_dir / "home", seed)
+        if identity:
+            write_identity_files(session_dir, identity["user"], identity["host"])
 
+        runtime_dir = session_dir / "runtime"
+        state: dict[str, Any] = {
+            "version": 2,
+            "session": args.session,
+            "session_dir": str(session_dir),
+            "change_set": ctx.change_set or "",
+            "superbuild_dir": args.build_dir or "",
+            "backend": "wayland" if args.visible else "headless",
+            "outputs": outputs,
+            "wayland_display": "",
+            "phosphor_socket": "",
+            "lambent_socket": str(runtime_dir / "lambent.sock"),
+            "dbus_address": "",
+            "system_bus": system_bus,
+            "system_dbus_address": "",
+            "keep_system_bus": system_bus == "host",
+            "keep_pipewire": bool(args.keep_pipewire),
+            "allow_service_activation": bool(args.allow_service_activation),
+            "identity": identity or {},
+            "tz": tz,
+            "qt_plugin_paths": resolve_plugin_paths(lambent_bin, args.build_dir),
+            "path_prepend": [],
+            "binaries": {
+                "phosphor": str(phosphor_bin),
+                "phosphorctl": str(phosphorctl.path) if phosphorctl else "",
+                "lambent": str(lambent_bin) if lambent_bin else "",
+                "lambentctl": str(lambentctl.path) if lambentctl else "",
+            },
+            "processes": {"dbus": None, "system_dbus": None, "compositor": None, "shell": None, "apps": []},
+        }
         host_env = os.environ.copy()
-        base_env = build_private_env(
-            host_env,
-            session_dir,
-            keep_system_bus=args.keep_system_bus,
-            keep_pipewire=args.keep_pipewire,
-        )
 
-        # 1. Start private D-Bus session bus.
+        # 1. Start the private D-Bus session bus, and the empty private system bus unless --system-bus says else.
         dbus_entry, dbus_proc, dbus_address = start_private_dbus(
             session_dir,
-            base_env,
+            build_private_env(host_env, session_dir, **env_options(state)),
             allow_service_activation=args.allow_service_activation,
             timeout=min(args.timeout, 10.0),
         )
         started_records.append((dbus_entry, dbus_proc))
+        state["dbus_address"] = dbus_address
+        state["processes"]["dbus"] = dbus_entry
+        if system_bus == "private":
+            sys_entry, sys_proc, sys_address = start_private_dbus(
+                session_dir,
+                build_private_env(host_env, session_dir, **env_options(state)),
+                timeout=min(args.timeout, 10.0),
+                bus_type="system",
+            )
+            started_records.append((sys_entry, sys_proc))
+            state["system_dbus_address"] = sys_address
+            state["processes"]["system_dbus"] = sys_entry
+        base_env = build_private_env(host_env, session_dir, **env_options(state))
 
         # 2. Start Phosphor compositor (with QT_QPA_PLATFORM unset so its built-in QPA plugin runs).
-        runtime_dir = session_dir / "runtime"
         ipc_socket = runtime_dir / "phosphor-ipc.sock"
-        lambent_socket = runtime_dir / "lambent.sock"
-        backend = "wayland" if args.visible else "headless"
-
         comp_cmd = build_compositor_command(
             phosphor_bin,
-            backend,
+            state["backend"],
             outputs,
             test_mode=not args.no_test_mode,
             xwayland=args.xwayland,
             vulkan_validation=args.vulkan_validation,
             extra_args=args.compositor_arg or [],
         )
-
         comp_env = dict(base_env)
         comp_env["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
         comp_env["PHOSPHOR_SOCKET"] = str(ipc_socket)
@@ -1110,6 +1950,7 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
         if host_wayland:
             # Only the visible compositor sees the host display socket.
             comp_env["WAYLAND_DISPLAY"] = host_wayland
+        comp_cmd, comp_env = prepare_launch(state, comp_cmd, comp_env)
 
         stdout_log = session_dir / "compositor.stdout"
         stderr_log = session_dir / "compositor.stderr"
@@ -1122,8 +1963,11 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
                 stderr=err_f,
                 start_new_session=True,
             )
-        comp_entry = record_process(comp_proc, name="compositor", cmd=comp_cmd, log=stderr_log)
+        comp_entry = record_process(
+            comp_proc, name="compositor", cmd=comp_cmd, log=stderr_log, group=comp_cmd[0] != str(phosphor_bin)
+        )
         started_records.append((comp_entry, comp_proc))
+        state["processes"]["compositor"] = comp_entry
 
         wayland_display, effective_ipc = wait_for_compositor_ready(
             comp_proc, stdout_log, runtime_dir, ipc_socket, args.timeout
@@ -1132,6 +1976,8 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             raise HarnessError(
                 f"phosphor did not become ready within {args.timeout:.1f}s:\n{_tail_file(stderr_log, 40)}"
             )
+        state["wayland_display"] = wayland_display
+        state["phosphor_socket"] = effective_ipc
 
         path_prepend: list[str] = []
         for bin_path in (phosphor_bin, lambent_bin):
@@ -1139,52 +1985,22 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
                 d = str(bin_path.parent)
                 if d not in path_prepend:
                     path_prepend.append(d)
-
-        state: dict[str, Any] = {
-            "version": 1,
-            "session": args.session,
-            "session_dir": str(session_dir),
-            "change_set": ctx.change_set or "",
-            "superbuild_dir": args.build_dir or "",
-            "backend": backend,
-            "outputs": outputs,
-            "wayland_display": wayland_display,
-            "phosphor_socket": effective_ipc,
-            "lambent_socket": str(lambent_socket),
-            "dbus_address": dbus_address,
-            "keep_system_bus": bool(args.keep_system_bus),
-            "keep_pipewire": bool(args.keep_pipewire),
-            "allow_service_activation": bool(args.allow_service_activation),
-            "qt_plugin_paths": resolve_plugin_paths(lambent_bin, ctx, args.build_dir),
-            "path_prepend": path_prepend,
-            "binaries": {
-                "phosphor": str(phosphor_bin),
-                "phosphorctl": str(phosphorctl_bin) if phosphorctl_bin else "",
-                "lambent": str(lambent_bin) if lambent_bin else "",
-                "lambentctl": str(lambentctl_bin) if lambentctl_bin else "",
-            },
-            "processes": {
-                "dbus": dbus_entry,
-                "compositor": comp_entry,
-                "shell": None,
-                "apps": [],
-            },
-        }
+        state["path_prepend"] = path_prepend
 
         write_env_file(session_dir, state, host_env)
         save_state(session_dir, state)
 
         # 3. Optional Lambent shell.
         if args.shell:
-            if lambent_bin is None:
+            if lambent is None:
                 raise HarnessError("lambent binary was not resolved for --shell")
+            report_choice(lambent)
             shell_entry, shell_proc = _launch_lambent(
                 state,
                 ctx,
-                lambent_bin=lambent_bin,
+                lambent=lambent,
                 seed_shell=args.seed_shell,
                 timeout=args.timeout,
-                lambent_build=args.lambent_build,
             )
             started_records.append((shell_entry, shell_proc))
             write_env_file(session_dir, state, host_env)
@@ -1192,7 +2008,7 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
 
         # 4. Optional suite apps or arbitrary commands.
         for app_spec in args.app or []:
-            app_name, app_cmd = _resolve_app_command(app_spec, ctx, args.build_dir)
+            app_name, app_cmd = _resolve_app_command(app_spec, ctx, args.build_dir, state["binaries"])
             app_entry, app_proc = _launch_app_bg(state, app_name, app_cmd)
             started_records.append((app_entry, app_proc))
             save_state(session_dir, state)
@@ -1206,8 +2022,12 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             print(f"wayland_display: {wayland_display}")
             print(f"phosphor_socket: {effective_ipc}")
             if state["processes"]["shell"]:
-                print(f"lambent_socket:  {lambent_socket}")
+                print(f"lambent_socket:  {state['lambent_socket']}")
             print(f"dbus_address:    {dbus_address}")
+            print(f"system_bus:      {system_bus} {state['system_dbus_address']}".rstrip())
+            if identity:
+                sandbox = "bwrap" if identity["bwrap"] else "environment only"
+                print(f"identity:        {identity['user']}@{identity['host']} ({sandbox}), TZ={tz}")
         return 0
     except Exception:
         for rec, proc in reversed(started_records):
@@ -1228,26 +2048,30 @@ def cmd_shell(args: argparse.Namespace, ctx: RepoContext) -> int:
     try:
         state = load_state(session_dir)
         comp = state.get("processes", {}).get("compositor")
-        if not isinstance(comp, dict) or not process_matches(comp.get("pid"), comp.get("pid_start")):
+        if not isinstance(comp, dict) or not record_alive(comp):
             raise HarnessError(f"compositor is not running in {session_dir}")
 
-        lambent_bin = resolve_suite_binary(
-            "lambent",
-            ctx,
-            explicit_bin=args.lambent_bin or state.get("binaries", {}).get("lambent") or None,
-            explicit_build=args.lambent_build,
-            superbuild_dir=args.build_dir or state.get("superbuild_dir") or None,
-        )
-        if lambent_bin is None:
+        recorded = state.get("binaries", {}).get("lambent", "")
+        if not (args.lambent_bin or args.lambent_build or args.build_dir) and recorded and Path(recorded).is_file():
+            lambent: BinaryChoice | None = BinaryChoice("lambent", Path(recorded), None, "the binary of this session")
+        else:
+            lambent = choose_suite_binary(
+                "lambent",
+                ctx,
+                explicit_bin=args.lambent_bin,
+                explicit_build=args.lambent_build,
+                superbuild_dir=args.build_dir or state.get("superbuild_dir") or None,
+            )
+        if lambent is None:
             raise HarnessError("lambent binary not found. Pass --lambent-bin or --lambent-build")
+        report_choice(lambent)
 
         entry, _proc = _launch_lambent(
             state,
             ctx,
-            lambent_bin=lambent_bin,
+            lambent=lambent,
             seed_shell=args.seed_shell,
             timeout=args.timeout,
-            lambent_build=args.lambent_build,
         )
         write_env_file(session_dir, state, os.environ.copy())
         save_state(session_dir, state)
@@ -1262,7 +2086,7 @@ def cmd_run(args: argparse.Namespace, ctx: RepoContext) -> int:
     session_dir = resolve_session_dir(args.session, args.dir, os.environ, ctx)
     state = load_state(session_dir)
     comp = state.get("processes", {}).get("compositor")
-    if not isinstance(comp, dict) or not process_matches(comp.get("pid"), comp.get("pid_start")):
+    if not isinstance(comp, dict) or not record_alive(comp):
         raise HarnessError(f"compositor is not running in {session_dir}")
 
     raw_cmd = list(args.command)
@@ -1270,12 +2094,7 @@ def cmd_run(args: argparse.Namespace, ctx: RepoContext) -> int:
         raw_cmd = raw_cmd[1:]
     if not raw_cmd:
         raise HarnessError("run requires a command after '--'")
-
-    first = raw_cmd[0]
-    if first in SUITE_APP_LAYOUTS and "/" not in first:
-        resolved = resolve_suite_binary(first, ctx, superbuild_dir=state.get("superbuild_dir") or None)
-        if resolved is not None:
-            raw_cmd[0] = str(resolved)
+    raw_cmd = _resolve_suite_command(raw_cmd, ctx, state.get("superbuild_dir") or None, state.get("binaries"))
 
     if args.bg:
         lock_fd = _acquire_session_lock(session_dir)
@@ -1290,12 +2109,15 @@ def cmd_run(args: argparse.Namespace, ctx: RepoContext) -> int:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
 
-    client_env = build_client_env(state)
-    proc = subprocess.run(raw_cmd, env=client_env, check=False)
+    run_cmd, client_env = prepare_launch(state, raw_cmd, build_client_env(state, _app_plugin_paths(raw_cmd)))
+    proc = subprocess.run(run_cmd, env=client_env, check=False)
     return proc.returncode
 
 
-def _run_ctl(state: dict[str, Any], ctx: RepoContext, target: str, ctl_args: list[str]) -> int:
+def _run_ctl(
+    state: dict[str, Any], ctx: RepoContext, target: str, ctl_args: list[str], *, replace: tuple[str, str] | None = None
+) -> int:
+    """Run phosphorctl or lambentctl against the session. replace=(old, new) rewrites old to new in its output."""
     if target == "phosphor":
         ctl_bin_str = state.get("binaries", {}).get("phosphorctl", "")
         ctl_bin = Path(ctl_bin_str) if ctl_bin_str and Path(ctl_bin_str).is_file() else resolve_suite_binary(
@@ -1316,7 +2138,11 @@ def _run_ctl(state: dict[str, Any], ctx: RepoContext, target: str, ctl_args: lis
         raise HarnessError(f"unknown ctl target {target!r}. Expected 'phosphor' or 'lambent'")
 
     client_env = build_client_env(state)
-    proc = subprocess.run(cmd, env=client_env, check=False)
+    if replace is None:
+        return subprocess.run(cmd, env=client_env, check=False).returncode
+    proc = subprocess.run(cmd, env=client_env, check=False, capture_output=True, text=True)
+    sys.stdout.write(proc.stdout.replace(*replace))
+    sys.stderr.write(proc.stderr.replace(*replace))
     return proc.returncode
 
 
@@ -1334,15 +2160,24 @@ def cmd_capture(args: argparse.Namespace, ctx: RepoContext) -> int:
     state = load_state(session_dir)
     out_path = Path(args.png_path).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # A compositor in the demo identity sandbox has its own /tmp and /home. So it writes into the session
+    # directory, which has the same path inside and outside, and the harness moves the file.
+    staged = session_dir / "runtime" / f"capture-{os.getpid()}.png" if _sandboxed(state) else out_path
+    staged.parent.mkdir(parents=True, exist_ok=True)
     ctl_args = [
         "call",
         "test.capture",
         "--arg",
         f"outputName={args.output_name or ''}",
         "--arg",
-        f"pngPath={out_path}",
+        f"pngPath={staged}",
     ]
-    return _run_ctl(state, ctx, "phosphor", ctl_args)
+    if staged == out_path:
+        return _run_ctl(state, ctx, "phosphor", ctl_args)
+    code = _run_ctl(state, ctx, "phosphor", ctl_args, replace=(str(staged), str(out_path)))
+    if staged.is_file():
+        shutil.move(staged, out_path)
+    return code
 
 
 def cmd_dump(args: argparse.Namespace, ctx: RepoContext) -> int:
@@ -1354,7 +2189,7 @@ def cmd_dump(args: argparse.Namespace, ctx: RepoContext) -> int:
 def _process_status(entry: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(entry, dict):
         return {"running": False}
-    alive = process_matches(entry.get("pid"), entry.get("pid_start"))
+    alive = record_alive(entry)
     return {
         "name": entry.get("name", ""),
         "pid": entry.get("pid"),
@@ -1378,6 +2213,7 @@ def cmd_status(args: argparse.Namespace, ctx: RepoContext) -> int:
     comp_st = _process_status(procs.get("compositor"))
     shell_st = _process_status(procs.get("shell"))
     dbus_st = _process_status(procs.get("dbus"))
+    system_dbus_st = _process_status(procs.get("system_dbus"))
     apps_st = [_process_status(a) for a in procs.get("apps", [])]
     report = {
         "session": state["session"],
@@ -1389,9 +2225,16 @@ def cmd_status(args: argparse.Namespace, ctx: RepoContext) -> int:
         "phosphor_socket": state.get("phosphor_socket", ""),
         "lambent_socket": state.get("lambent_socket", ""),
         "dbus_address": state.get("dbus_address", ""),
+        # A session of the first state version left the system bus unset, which libdbus reads as the host's.
+        "system_bus": state.get("system_bus", "host"),
+        "system_dbus_address": state.get("system_dbus_address", ""),
+        "identity": state.get("identity") or {},
+        "tz": state.get("tz", ""),
+        "binaries": state.get("binaries", {}),
         "compositor": comp_st,
         "shell": shell_st,
         "dbus": dbus_st,
+        "system_dbus": system_dbus_st,
         "apps": apps_st,
     }
     if args.json:
@@ -1401,6 +2244,13 @@ def cmd_status(args: argparse.Namespace, ctx: RepoContext) -> int:
         print(f"session {report['session']}: {status_word} ({report['session_dir']})")
         print(f"  compositor: {'up' if comp_st['running'] else 'down'} (pid {comp_st.get('pid')})")
         print(f"  dbus:       {'up' if dbus_st['running'] else 'down'} (pid {dbus_st.get('pid')})")
+        if procs.get("system_dbus"):
+            print(f"  system bus: {'up' if system_dbus_st['running'] else 'down'} (pid {system_dbus_st.get('pid')})")
+        else:
+            print(f"  system bus: {report['system_bus']}")
+        if report["identity"]:
+            ident = report["identity"]
+            print(f"  identity:   {ident['user']}@{ident['host']} ({'bwrap' if ident.get('bwrap') else 'environment only'})")
         if procs.get("shell"):
             print(f"  shell:      {'up' if shell_st['running'] else 'down'} (pid {shell_st.get('pid')})")
         for app in apps_st:
@@ -1423,8 +2273,8 @@ def cmd_logs(args: argparse.Namespace, ctx: RepoContext) -> int:
         log_path = session_dir / "compositor.stdout"
     elif target == "shell":
         log_path = session_dir / "shell.log"
-    elif target == "dbus":
-        log_path = session_dir / "dbus.log"
+    elif target in ("dbus", "system-dbus"):
+        log_path = session_dir / f"{target}.log"
     else:
         log_path = session_dir / f"app-{target}.log"
     resolved_session = session_dir.resolve()
@@ -1458,6 +2308,8 @@ def cmd_stop(args: argparse.Namespace, ctx: RepoContext) -> int:
             _sweep_dbus_activated(state.get("dbus_address", ""))
             if isinstance(procs.get("dbus"), dict):
                 stop_recorded_process(procs["dbus"])
+            if isinstance(procs.get("system_dbus"), dict):
+                stop_recorded_process(procs["system_dbus"])
 
         if args.clean:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -1472,6 +2324,37 @@ def cmd_stop(args: argparse.Namespace, ctx: RepoContext) -> int:
         if lock_fd >= 0:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
+
+
+MEDIA_HELP = """\
+showcase media with no personal data:
+  The defaults already hide the host: a private HOME and session bus, and an empty private
+  system bus (no Wi-Fi, Bluetooth, battery or polkit of the machine). For screenshots and
+  videos, also give the session a neutral identity and time zone, and seed its config:
+
+    tools/nested-phosphor start --session demo --shell --output 1920x1080 \\
+        --demo-identity demo@studio --seed-home ~/demo-home
+    tools/nested-phosphor run --session demo --bg -- afterglow
+    tools/nested-phosphor capture --session demo /tmp/shot.png
+    tools/nested-phosphor stop --session demo --clean
+
+  --demo-identity NAME@HOST sets USER, LOGNAME, HOSTNAME and TZ=UTC (change it with --tz).
+  Of the host variables, only the locale, terminal, shell, graphics and Qt ones stay, and
+  none that names the host user, HOME or machine. With bubblewrap
+  installed, every process runs in a sandbox. It sees NAME in /etc/passwd and HOST in uname.
+  HOME is /home/NAME, the only folder in /home. /tmp is a folder of the session, and /media,
+  /mnt and /run/media are empty. The session directory must not name the account (the
+  default does not). The suite checkout is at /opt/phosphor-works, and PATH, QT_PLUGIN_PATH
+  and LD_LIBRARY_PATH use that path. Two things
+  still hold the real checkout path: the line of that bind mount in /proc/self/mountinfo, and
+  the strings in the binaries (RUNPATH, source file names). Only a build outside the account's
+  home folder removes them. A capture goes through the session directory, so any path works.
+  Without bubblewrap, start warns, and programs that read /etc/passwd or uname see the host.
+  --seed-home DIR fills the fresh HOME before the compositor and the shell read it: put
+  config files in DIR/config, data in DIR/data, and shell files (.bashrc) in DIR.
+  Use --keep-home to start again with the HOME of the last session.
+  Before you publish a capture, examine it for names, paths and host details.
+"""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1501,10 +2384,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nested-phosphor",
         description="Manage an isolated nested Phosphor compositor session for testing the phosphor-works suite.",
+        epilog=MEDIA_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    p_start = sub.add_parser("start", parents=[common], help="start isolated D-Bus + Phosphor (+ optional shell/apps)")
+    p_start = sub.add_parser(
+        "start",
+        parents=[common],
+        help="start isolated D-Bus + Phosphor (+ optional shell/apps)",
+        epilog=MEDIA_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p_start.add_argument("--output", action="append", help="output spec WxH[@scale][+x,y] (repeatable, default 1280x720)")
     p_start.add_argument("--visible", action="store_true", help="open visible host Wayland windows (--backend=wayland)")
     p_start.add_argument("--xwayland", action="store_true", help="enable XWayland inside Phosphor (disabled by default)")
@@ -1521,7 +2412,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--phosphor-build", default=None, help="explicit Phosphor build directory")
     p_start.add_argument("--lambent-bin", default=None, help="explicit path to lambent binary")
     p_start.add_argument("--lambent-build", default=None, help="explicit Lambent build directory")
-    p_start.add_argument("--keep-system-bus", action="store_true", help="keep host DBUS_SYSTEM_BUS_ADDRESS")
+    p_start.add_argument(
+        "--system-bus",
+        choices=("private", "none", "host"),
+        default="private",
+        help="system bus of the session. private (default) is an empty bus of its own. none is an address that "
+        "does not answer. host is the machine's bus, with its NetworkManager, BlueZ and UPower",
+    )
+    p_start.add_argument(
+        "--keep-system-bus", dest="system_bus", action="store_const", const="host", help="same as --system-bus host"
+    )
+    p_start.add_argument(
+        "--seed-home",
+        default=None,
+        metavar="DIR",
+        help="copy DIR into the fresh private HOME before anything starts (config/ is XDG_CONFIG_HOME)",
+    )
+    p_start.add_argument(
+        "--keep-home", action="store_true", help="keep the private HOME of the last session instead of a fresh one"
+    )
+    p_start.add_argument(
+        "--demo-identity",
+        default=None,
+        metavar="NAME@HOST",
+        help="show user NAME on host HOST to every process (bubblewrap when installed) and imply --tz UTC",
+    )
+    p_start.add_argument("--tz", default=None, metavar="ZONE", help="TZ of every process of the session")
     p_start.add_argument("--keep-pipewire", action="store_true", help="expose host PIPEWIRE_RUNTIME_DIR to nested clients")
     p_start.add_argument(
         "--allow-service-activation",
@@ -1564,7 +2480,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.set_defaults(func=cmd_status)
 
     p_logs = sub.add_parser("logs", parents=[common], help="print session log output")
-    p_logs.add_argument("name", nargs="?", default="compositor", help="compositor, shell, dbus, or app name")
+    p_logs.add_argument(
+        "name", nargs="?", default="compositor", help="compositor, shell, dbus, system-dbus, or app name"
+    )
     p_logs.add_argument("-n", "--lines", type=int, default=80, help="number of trailing lines (default: 80)")
     p_logs.set_defaults(func=cmd_logs)
 
