@@ -861,32 +861,39 @@ HOLDER_STOP_WAIT = 0.2
 
 
 def _holder_path(base: str, target: str, written: list[str], links: list[int]) -> str | None:
-    """Resolve target from the resolved folder base, one part at a time, as the kernel does. Return the resolved
-    path, or None when a step is not in the holder. A step is in the holder when it is below an entry of written,
-    or when it is a folder above one, such as / or /nix. An entry of written that is a link is the same link in
-    the holder. links[0] counts the links that the kernel can still follow (40 in all)."""
+    """Resolve target in the holder from the folder base, one part at a time, as the kernel does. Return the
+    path, or None when the kernel in the holder cannot reach it. base is a folder of the holder, with no link in
+    it. A step is in the holder when it is below an entry of written, or when it is a folder above one, such as /
+    or /nix. bwrap makes the folders above the entries, so a host link there does not count. An entry that is a
+    link is the same link in the holder, so the function follows its text like any other link. A part after a
+    file or a missing folder is refused. links[0] counts the links that the kernel can still follow (40 in all)."""
 
-    def in_holder(path: str) -> bool:
-        return any(_below(path, root) or _below(root, path) for root in written)
+    def below(path: str) -> bool:
+        return any(_below(path, root) for root in written)
 
     current = "/" if target.startswith("/") else base
     for part in [p for p in target.split("/") if p not in ("", ".")]:
+        if below(current) and not os.path.isdir(current):
+            return None
         if part == "..":
             current = os.path.dirname(current)  # current has no link in it, so its parent is the kernel's
             continue
         step = os.path.join(current, part)
-        if not in_holder(step):
-            return None
-        if os.path.islink(step) and step not in written:
+        if not below(step):
+            if not any(_below(root, step) for root in written):
+                return None
+            current = step  # a folder that bwrap makes
+        elif os.path.islink(step):
             links[0] -= 1
             resolved = _holder_path(current, os.readlink(step), written, links) if links[0] >= 0 else None
             if resolved is None:
                 return None
             current = resolved
         else:
-            current = os.path.realpath(step)
-            if not in_holder(current):
-                return None
+            current = step
+    if (target.endswith("/") or target.rsplit("/", 1)[-1] in (".", "..")) and below(current) and not os.path.isdir(
+            current):
+        return None
     return current
 
 
@@ -901,7 +908,8 @@ def holder_sleep(path_env: str) -> str:
         candidate = os.path.join(folder, "sleep")
         if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
             continue
-        real_folder = os.path.realpath(folder)
+        # A folder outside the holder counts by its host target, such as /run/current-system/sw/bin on NixOS
+        real_folder = _holder_path("/", folder, written, [40]) or os.path.realpath(folder)
         program = _holder_path(real_folder, "sleep", written, [40])
         if program and os.path.isfile(program) and any(_below(program, root) for root in written):
             return os.path.join(real_folder, "sleep")
