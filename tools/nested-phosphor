@@ -49,9 +49,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # Environment variables removed before starting the private bus, compositor, or clients.
 SCRUBBED_ENV_VARS = frozenset(
@@ -81,6 +83,7 @@ SCRUBBED_ENV_VARS = frozenset(
         "SWAYSOCK",
         "LAMBENT_SOCKET",
         "PHOSPHOR_SOCKET",
+        "PHOSPHOR_APPEARANCE_SOCKET",
         "PHOSPHOR_VULKAN_VALIDATION",
         "QT_QPA_PLATFORM",
         "QT_QPA_PLATFORMTHEME",
@@ -106,7 +109,10 @@ SCRUBBED_ENV_PREFIXES = (
 # Where a demo identity sandbox shows the suite checkout, so that no path names the host account.
 SANDBOX_SUITE = "/opt/phosphor-works"
 # Colon-separated path lists that the sandbox translates entry by entry.
-PATH_LIST_VARS = ("PATH", "QT_PLUGIN_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH", "LD_LIBRARY_PATH")
+PATH_LIST_VARS = (
+    "PATH", "QT_PLUGIN_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS", "VK_LAYER_PATH", "VK_ADD_LAYER_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES",
+)
 
 
 SAFE_DIR_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
@@ -191,23 +197,89 @@ def no_system_bus_address(session_dir: Path) -> str:
 
 
 def host_account_words(host_env: dict[str, str]) -> list[str]:
-    """The strings that name the host account: the user name and HOME. Each has 3 characters or more, so that a
-    short name does not match everything."""
-    words = {host_env.get("HOME", "").rstrip("/"), host_env.get("USER", ""), host_env.get("LOGNAME", "")}
+    """The strings that name the host account. These are the user name, and HOME as written and with its links
+    resolved (/home/<user> can be a link to /var/home/<user>). pw_dir counts as a HOME too. Each word has 3
+    characters or more, so that a short name does not match everything."""
+    words = {host_env.get("USER", ""), host_env.get("LOGNAME", "")}
+    homes = {host_env.get("HOME", "")}
     try:
-        words.add(pwd.getpwuid(os.getuid()).pw_name)
+        entry = pwd.getpwuid(os.getuid())
+        words.add(entry.pw_name)
+        homes.add(entry.pw_dir)
     except KeyError:
         pass
-    return sorted(w for w in words if len(w) >= 3)
+    for home in (h for h in homes if h.startswith("/")):
+        words |= {os.path.normpath(home), os.path.realpath(home)}
+    return sorted(w for w in words if len(w) >= 3 and w != "/")
+
+
+# The names of the suite. Its own paths and values hold them, such as /opt/phosphor-works, org.phosphor.* and
+# phosphor-nested-<session>. A host or user with one of these names cannot be told from the suite, so they do not
+# count.
+SUITE_NAMES = frozenset(
+    {"phosphor-works", "phosphorworks", *(layout[0].lower() for layout in SUITE_APP_LAYOUTS.values())}
+)
 
 
 def host_identity_words(host_env: dict[str, str]) -> list[str]:
-    """host_account_words and the host name."""
+    """The strings that name the host account or machine. These are host_account_words, and the host name with
+    and without its domain. A name of the suite (SUITE_NAMES) does not count."""
     words = set(host_account_words(host_env))
     host = socket.gethostname()
-    if len(host) >= 3:
-        words.add(host)
-    return sorted(words)
+    words |= {w for w in (host, host.split(".", 1)[0]) if len(w) >= 3}
+    return sorted(w for w in words if w.lower() not in SUITE_NAMES)
+
+
+# Folder names of a system path that tell nothing about the account, also when the account has the same name.
+COMMON_PATH_NAMES = frozenset(
+    "usr etc bin sbin lib lib32 lib64 libx32 libexec sys var nix gnu run dev proc tmp opt srv mnt media home "
+    "boot share include local store dbus systemd udev wrappers".split()
+)
+# A path inside a text. It starts at a / and stops at the first character that ends it in a variable value or URL.
+TEXT_PATH_RE = re.compile(r"/[^\s:=,;'\"()]*")
+
+
+def _names_in(text: str, names: set[str]) -> bool:
+    """Whether one of names is in text as a whole run of tokens, in any case. No letter or digit is right before
+    or after it. So ann is in ann-tools and Ann.Smith@x but not in channel, and john_doe is in john_doe-cache."""
+    return any(re.search(rf"(?<![A-Za-z0-9]){re.escape(n)}(?![A-Za-z0-9])", text, re.IGNORECASE) for n in names)
+
+
+def _below(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def path_names_account(path: str, words: list[str] | tuple[str, ...]) -> bool:
+    """Whether the absolute path names the host account or machine. words are host_identity_words.
+
+    A word that is a path (HOME) matches path itself, a path below it and a folder above it (but not /). A name
+    matches a folder name that holds it as a whole run of tokens (_names_in). A folder name in COMMON_PATH_NAMES
+    never matches, so user lib keeps /usr/lib and /nix/store/<hash>-mesa/lib."""
+    clean = os.path.normpath("/" + path.lstrip("/"))
+    for word in (w for w in words if w.startswith("/")):
+        if _below(clean, word) or (clean != "/" and _below(word, clean)):
+            return True
+    names = {w for w in words if w and not w.startswith("/")}
+    return any(part not in COMMON_PATH_NAMES and _names_in(part, names) for part in clean.split("/") if part)
+
+
+def text_names_account(text: str, words: list[str] | tuple[str, ...]) -> bool:
+    """Whether text (a variable name or value) names the host account or machine, as written or URL-decoded.
+    Each path in text (TEXT_PATH_RE) gets path_names_account. In the rest of text, a name matches as a whole run
+    of tokens, as in dev@example.org."""
+    names = {w for w in words if w and not w.startswith("/")}
+    for form in dict.fromkeys((text, urllib.parse.unquote(text))):
+        if any(path_names_account(m.group(), words) for m in TEXT_PATH_RE.finditer(form)):
+            return True
+        if _names_in(TEXT_PATH_RE.sub(" ", form), names):
+            return True
+    return False
+
+
+def suite_free(text: str, suite_root: str) -> str:
+    """text with the paths of the suite checkout removed. The sandbox shows them at SANDBOX_SUITE, so only the rest
+    of text can name the host."""
+    return to_sandbox_path(text, suite_root).replace(SANDBOX_SUITE, "") if suite_root else text
 
 
 # With a demo identity, only these host variables and the prefixes below reach the session. A denylist cannot
@@ -254,13 +326,13 @@ def build_private_env(
             continue
         if identity and key not in IDENTITY_ENV_ALLOW and not key.startswith(IDENTITY_ENV_ALLOW_PREFIXES):
             continue
-        # A path in the suite checkout shows at SANDBOX_SUITE in the sandbox, so only the rest of it counts
-        def shown(text: str) -> str:
-            return to_sandbox_path(text, suite_root).replace(SANDBOX_SUITE, "") if suite_root else text
-
+        if leaks and key not in IDENTITY_ENV_ALLOW and text_names_account(key, leaks):
+            continue  # a variable of a prefix, such as QT_<name>, can hold a name
         if leaks and key in PATH_LIST_VARS:
-            value = ":".join(e for e in value.split(":") if e and not any(w in shown(e) for w in leaks))
-        elif leaks and any(w in shown(value) or w in key for w in leaks):
+            value = ":".join(
+                e for e in value.split(":") if e and not text_names_account(suite_free(e, suite_root), leaks)
+            )
+        elif leaks and text_names_account(suite_free(value, suite_root), leaks):
             continue
         env[key] = value
 
@@ -277,6 +349,11 @@ def build_private_env(
 
     data_dirs = drop_home_dirs(host_env.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share"), host_home)
     config_dirs = drop_home_dirs(host_env.get("XDG_CONFIG_DIRS", "/etc/xdg"), host_home)
+    if leaks:
+        data_dirs, config_dirs = (
+            ":".join(e for e in dirs.split(":") if e and not text_names_account(suite_free(e, suite_root), leaks))
+            for dirs in (data_dirs, config_dirs)
+        )
     env["XDG_DATA_DIRS"] = data_dirs or "/usr/local/share:/usr/share"
     env["XDG_CONFIG_DIRS"] = config_dirs or "/etc/xdg"
     env["QT_FORCE_STDERR_LOGGING"] = "1"
@@ -323,7 +400,9 @@ def parse_identity(spec: str) -> tuple[str, str]:
 
 
 def write_identity_files(session_dir: Path, user: str, host: str, *, etc: Path = Path("/etc")) -> Path:
-    """Write the passwd, group and hostname files that bubblewrap shows in /etc.
+    """Write the files that bubblewrap shows in /etc (IDENTITY_FILES). passwd and group (and their backups
+    passwd- and group-) hold the demo user. hostname and hosts hold the demo host. subuid and subgid (and their
+    backups) are empty. machine-id is a new one, which the sandbox also shows at /var/lib/dbus/machine-id.
 
     The system accounts of the host stay (uid and gid below 1000, and nobody). The host user is replaced by the
     demo user with the same uid and gid, and its name leaves every group member list.
@@ -359,8 +438,12 @@ def write_identity_files(session_dir: Path, user: str, host: str, *, etc: Path =
     ident_dir.mkdir(parents=True, exist_ok=True)
     passwd = kept_passwd + [f"{user}:x:{uid}:{gid}:{user}:/home/{user}:/bin/bash"]
     group = kept_group + [f"{user}:x:{gid}:"]
-    (ident_dir / "passwd").write_text("\n".join(passwd) + "\n", encoding="utf-8")
-    (ident_dir / "group").write_text("\n".join(group) + "\n", encoding="utf-8")
+    for name, lines in (("passwd", passwd), ("passwd-", passwd), ("group", group), ("group-", group)):
+        (ident_dir / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (ident_dir / "hosts").write_text(f"127.0.0.1\tlocalhost\n::1\tlocalhost\n127.0.1.1\t{host}\n", encoding="utf-8")
+    for name in ("subuid", "subuid-", "subgid", "subgid-"):
+        (ident_dir / name).write_text("", encoding="utf-8")
+    (ident_dir / "machine-id").write_text(uuid.uuid4().hex + "\n", encoding="utf-8")
     (ident_dir / "hostname").write_text(host + "\n", encoding="utf-8")
     return ident_dir
 
@@ -438,28 +521,58 @@ def elf_dynamic(path: Path) -> tuple[list[str], list[str]]:
     return needed, dirs
 
 
-# Folders that the demo identity sandbox does not show at their host path. A RUNPATH entry below them must be
-# bound at its own path. A RUNPATH entry in the suite checkout is listed at its sandbox path instead.
-SANDBOX_BOUND_LIBRARY_ROOTS = ("/tmp", "/run/user")
+# The host folders that the demo identity sandbox shows at their own paths, besides /dev. /run/dbus shows only
+# with the host system bus. Nothing else of the host shows, except the folders that a session binds for its
+# programs and the folders of --sandbox-bind. So the name of a host folder cannot show the account.
+SANDBOX_SYSTEM_PATHS = (
+    "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/nix/store", "/gnu", "/sys",
+    "/run/opengl-driver", "/run/current-system", "/run/wrappers", "/run/udev",
+)
+# Host folders that the sandbox never shows, even when a session asks for them. /etc/profiles/per-user and
+# /nix/var (NixOS) hold a folder for each user.
+SANDBOX_REFUSED_ROOTS = ("/home", "/media", "/mnt", "/run/media", "/etc/profiles/per-user", "/nix/var")
+# Folders where the sandbox has mounts of its own. A bind of one of them, or of a folder that holds one, would
+# cover those mounts or show the host's other entries.
+SANDBOX_MOUNT_POINTS = ("/tmp", "/var", "/run/user", "/proc", "/dev", SANDBOX_SUITE)
+# The files of /etc that the sandbox replaces with those of write_identity_files. Each file but the first three
+# replaces a host file only when the host has it.
+IDENTITY_FILES = (
+    "passwd", "group", "hostname", "passwd-", "group-", "hosts", "subuid", "subuid-", "subgid", "subgid-",
+    "machine-id",
+)
+REFUSED_TEXT = (
+    "It is / or a runtime folder, or it holds a folder of the sandbox (/tmp, /var, /dev, /proc, /run/user, "
+    "/opt/phosphor-works or the session directory). Or it is in /home, /media, /mnt, /run/media, "
+    "/etc/profiles/per-user or /nix/var, or its path names the host account or machine."
+)
 
 
-def library_dirs(binary: Path, suite_root: Path) -> list[Path]:
+def library_dirs(
+    binary: Path,
+    suite_root: Path,
+    shows: Callable[[Path], bool] = lambda folder: True,
+    refused: Callable[[Path], bool] = lambda folder: False,
+) -> list[Path]:
     """The library folders that the sandbox lists in LD_LIBRARY_PATH for binary, in the loader's order.
 
     A build's binaries find their libraries through a RUNPATH of build-tree paths. The sandbox shows the suite
-    checkout at SANDBOX_SUITE only, and shows /tmp and /run/user only as far as it binds them. So the folders
-    of these RUNPATH entries go into LD_LIBRARY_PATH, which the loader searches before RUNPATH. The other
-    entries (system folders) work as they are, and a folder in /home outside the suite cannot show.
+    checkout at SANDBOX_SUITE only, and shows few host folders as they are (shows). So the RUNPATH folders in the
+    suite checkout or not shown go into LD_LIBRARY_PATH, which the loader searches before RUNPATH. The session
+    binds those outside the suite at their own paths. The other entries (system folders) work as they are.
 
     The list follows each library that binary needs, where the loader finds it. The loader looks first in this
     list (LD_LIBRARY_PATH), then in the RUNPATH of the object that needs it. The RUNPATH of each library found
     adds its folders after the others. A folder of the tree in no RUNPATH (a test variant of a library) stays
-    out.
+    out. A folder that refused() says the sandbox must not show stays out, and a library found there is a
+    HarnessError.
     """
     suite = Path(suite_root)
 
     def listed(folder: Path) -> bool:
-        return folder.is_relative_to(suite) or any(folder.is_relative_to(r) for r in SANDBOX_BOUND_LIBRARY_ROOTS)
+        return folder.is_relative_to(suite) or not shows(folder)
+
+    def bound_and_refused(folder: Path) -> bool:  # the suite checkout is not bound at its own path
+        return not folder.is_relative_to(suite) and not shows(folder) and refused(folder)
 
     found: list[Path] = []
     objects: dict[Path, list[Path]] = {}
@@ -470,9 +583,14 @@ def library_dirs(binary: Path, suite_root: Path) -> list[Path]:
             continue
         needed, dirs = elf_dynamic(obj)
         objects[obj] = [Path(d) for d in dirs]
-        found += [d for d in objects[obj] if listed(d) and d.is_dir() and d not in found]
+        found += [d for d in objects[obj] if listed(d) and not bound_and_refused(d) and d.is_dir() and d not in found]
         for name in needed:
             lib = next((d / name for d in [*found, *objects[obj]] if (d / name).exists()), None)
+            if lib is not None and bound_and_refused(lib.parent):
+                raise HarnessError(
+                    f"--demo-identity cannot run {binary}: it loads {name} from {lib.parent}, which the sandbox "
+                    f"cannot show. {REFUSED_TEXT} Build in the suite checkout or below /tmp."
+                )
             if lib is not None:
                 pending.append(lib.resolve())
         if not pending:  # a folder found later may now come first for a library that was looked up before
@@ -484,40 +602,116 @@ def library_dirs(binary: Path, suite_root: Path) -> list[Path]:
     return found
 
 
-def _bind_entries(parent: str, skip: tuple[str, ...], words: tuple[str, ...] = ()) -> list[str]:
-    """bwrap arguments that show each entry of the host directory parent at its own path, except skip. An entry
-    whose path holds one of words (the host account, as in /opt/<user>-cache) stays out too."""
+# The host's root folder, which the sandbox shows. Tests point it at a folder of their own.
+HOST_ROOT = "/"
+
+
+def sandbox_shows(path: str, state: dict[str, Any]) -> bool:
+    """Whether the demo identity sandbox of the session shows the host path at its own path, with the host's
+    content. These are the system folders (SANDBOX_SYSTEM_PATHS), /dev, /run/dbus with the host system bus, and
+    the folders of --sandbox-bind, but nothing in SANDBOX_REFUSED_ROOTS. The folders that the session binds for
+    its programs are not in this list."""
+    roots = [*SANDBOX_SYSTEM_PATHS, "/dev", *(state["identity"].get("binds") or [])]
+    if state.get("system_bus") == "host":
+        roots.append("/run/dbus")
+    clean = os.path.normpath(path)
+    return any(_below(clean, r) for r in roots) and not any(_below(clean, r) for r in SANDBOX_REFUSED_ROOTS)
+
+
+def bind_refused(path: str, identity: dict[str, Any], session_dir: str = "") -> bool:
+    """Whether the sandbox must not show the host path at its own path, as written or with its links resolved.
+
+    The mount table of the sandbox shows the resolved path of each bind. So does each session variable for the
+    session directory, which start checks with this function too. A path is refused when it is /, a runtime
+    folder /run/user/<uid>, or holds a folder of SANDBOX_MOUNT_POINTS or the session directory. It is also
+    refused when it is in SANDBOX_REFUSED_ROOTS or SANDBOX_SUITE, or names the host account or machine."""
+    words = identity.get("account_words") or []
+    held = (*SANDBOX_MOUNT_POINTS, *([session_dir] if session_dir else []), *SANDBOX_REFUSED_ROOTS)
+    for form in dict.fromkeys((os.path.normpath(path), os.path.realpath(path))):
+        if any(_below(h, form) for h in held) or re.fullmatch(r"/run/user/[0-9]+", form):
+            return True  # form is a held folder, a folder above one, /, or a runtime folder
+        if any(_below(form, r) for r in (*SANDBOX_REFUSED_ROOTS, SANDBOX_SUITE)) or path_names_account(form, words):
+            return True
+    return False
+
+
+def _host_link_target(path: str) -> str | None:
+    """The target of the host path (below HOST_ROOT) when it is a symbolic link, else None."""
+    host_path = os.path.join(HOST_ROOT, path.lstrip("/"))
+    return os.readlink(host_path) if os.path.islink(host_path) else None
+
+
+def _show_host_paths(paths: list[str]) -> list[str]:
+    """bwrap arguments that show each host path (below HOST_ROOT) at its own path. A link shows as the same link,
+    and a folder as a bind. A path that the host does not have stays out."""
     args: list[str] = []
-    try:
-        entries = sorted(os.listdir(parent))
-    except OSError:
-        return args
-    for entry in entries:
-        path = os.path.join(parent, entry)
-        if entry in skip or any(w in path for w in words):
-            continue
-        if os.path.islink(path):
-            args += ["--symlink", os.readlink(path), path]
-        elif os.path.exists(path):
-            args += ["--bind", path, path]
+    for path in paths:
+        host_path = os.path.join(HOST_ROOT, path.lstrip("/"))
+        if (target := _host_link_target(path)) is not None:
+            args += ["--symlink", target, path]
+        elif os.path.isdir(host_path):
+            args += ["--bind", host_path, path]
     return args
 
 
-def wrap_identity(state: dict[str, Any], cmd: list[str], binds: list[str] | None = None) -> list[str]:
+def _system_binds(host_bus: bool) -> list[str]:
+    """bwrap arguments that show the host's system folders, and the DNS folder that a session needs."""
+    shown = [*SANDBOX_SYSTEM_PATHS, *(["/run/dbus"] if host_bus else [])]
+    args: list[str] = []
+    # With systemd-resolved, /etc/resolv.conf links into /run. A file directly in /run shows alone, never /run.
+    resolv = "/" + os.path.relpath(os.path.realpath(os.path.join(HOST_ROOT, "etc/resolv.conf")), HOST_ROOT)
+    if _below(resolv, "/run") and not _below(resolv, "/run/user"):
+        if os.path.dirname(resolv) == "/run":
+            args += ["--ro-bind", os.path.join(HOST_ROOT, resolv.lstrip("/")), resolv]
+        else:
+            shown.append(os.path.dirname(resolv))
+    return _show_host_paths(shown) + args
+
+
+def _var_binds() -> list[str]:
+    """bwrap arguments for the empty /var of the sandbox, after its tmpfs. They add the host's font cache, and
+    the folder that /usr/local links to on Fedora Atomic (/var/usrlocal)."""
+    args = ["--tmpfs", "/var", "--dir", "/var/tmp", "--symlink", "../run", "/var/run", "--symlink", "../run/lock",
+            "/var/lock"]
+    if os.path.isdir(os.path.join(HOST_ROOT, "var/cache/fontconfig")):
+        args += ["--ro-bind", os.path.join(HOST_ROOT, "var/cache/fontconfig"), "/var/cache/fontconfig"]
+    local = "/" + os.path.relpath(os.path.realpath(os.path.join(HOST_ROOT, "usr/local")), HOST_ROOT)
+    if _below(local, "/var") and local != "/var":
+        args += _show_host_paths([local])
+    return args
+
+
+# The host folders of the holder of a session's namespaces (start_session_namespaces): only what sleep needs.
+HOLDER_PATHS = ["/usr", "/bin", "/lib", "/lib32", "/lib64", "/libx32", "/nix/store", "/gnu"]
+
+
+# The shell script that closes the namespace descriptors before the program of a joined sandbox runs.
+CLOSER_SCRIPT = 'exec {userns}<&- {pidns}<&-; exec "$@"'
+# The option of the harness that joins the session's namespaces and runs bwrap (join_session_namespaces).
+JOIN_OPTION = "--join-session-namespaces"
+
+
+def wrap_identity(
+    state: dict[str, Any], cmd: list[str], binds: list[str] | None = None, *, holder: bool = False
+) -> list[str]:
     """cmd inside bubblewrap when the session has a demo identity and bwrap is installed, else cmd.
 
-    The sandbox shows the host's file system with these changes. They hide the places where the host's paths
-    name the account:
-    - /home is empty but for the private HOME at /home/<user>.
-    - The suite checkout is at SANDBOX_SUITE (read-only), and every argument in it moves there. /opt holds that
-      folder and the entries of the host's /opt.
-    - A host entry of /, /run or /opt whose path names the account stays out.
-    - /tmp is the session's own tmp folder, the same in every process of the session.
-    - /run/user holds only the session directory and the sockets that the session passes through.
-    - /media, /mnt and /run/media are empty. /run/dbus is empty unless the session uses the host system bus.
-    - /etc/passwd and /etc/group show the demo user, and uname and /etc/hostname show the demo host.
-    Other host folders show as they are, and so do the devices, /proc, /sys and the network. A program outside
-    the suite checkout must not be in /home or have a path that names the host account.
+    The sandbox starts empty. It shows only these host folders, each at its own path:
+    - The system folders (_system_binds), /dev, and /run/dbus with the host system bus.
+    - The folders of --sandbox-bind, and the binds of the session. These are the folder (or the file) of a
+      program outside the suite checkout, the library folders of library_dirs, and the session's sockets.
+    The suite checkout is at SANDBOX_SUITE (read-only), and every argument in it moves there. /tmp is the
+    session's own tmp folder, the same in every process of the session. HOME is /home/<user>. /var holds an
+    empty tmp folder, a new machine-id, the host's font cache and the Fedora Atomic /var/usrlocal. _var_binds
+    adds them. In /etc, the identity files (IDENTITY_FILES) show the demo user and host, and so does uname.
+    /etc/profiles/per-user (NixOS) is empty. Nothing else of the host shows. So the sandbox has no /srv, /media,
+    /mnt or other HOME, no host folder in /opt, and no other folder of /run or /var. A host folder can show the
+    account only when the session binds it, and bind_refused refuses those.
+
+    Every process of the session shares one user and PID namespace with the session's holder process (see
+    start_session_namespaces). So /proc shows only the processes of the session, and a process ID means the
+    same in each of them. With holder, cmd starts those namespaces in a sandbox that shows only HOLDER_PATHS,
+    with no environment. A session without a holder gets namespaces of its own for each process.
     """
     if not _sandboxed(state):
         return cmd
@@ -528,46 +722,59 @@ def wrap_identity(state: dict[str, Any], cmd: list[str], binds: list[str] | None
     home = f"/home/{identity['user']}"
     program = cmd[0]
     extra = list(binds or [])
+    files: list[str] = []
     if os.path.isabs(program):
         real = os.path.realpath(program)
-        inside = real == suite_root or real.startswith(suite_root.rstrip("/") + "/")
-        if not inside and (real.startswith("/home/") or any(w in real for w in identity.get("account_words", []))):
-            raise HarnessError(
-                f"--demo-identity cannot run {program}: its path names the host account and is outside the suite"
-            )
-        if inside:
+        if Path(real).is_relative_to(suite_root):
             program = real
-        elif real.startswith(("/tmp/", "/run/user/")):
-            extra.append(os.path.dirname(real))
-    host_bus = state.get("system_bus") == "host"
+        elif not sandbox_shows(real, state):
+            folder = os.path.dirname(real)
+            # A program directly in a folder like /tmp shows alone, because the folder cannot show
+            (files if bind_refused(folder, identity, str(session_dir)) else extra).append(
+                real if bind_refused(folder, identity, str(session_dir)) else folder
+            )
+    extra = [p for p in dict.fromkeys(extra) if not Path(p).is_relative_to(session_dir)]
+    for path in (*extra, *files):
+        if bind_refused(path, identity, str(session_dir)):
+            raise HarnessError(
+                f"--demo-identity cannot show {path} in the sandbox, which a program of the session needs. "
+                f"{REFUSED_TEXT} Build in the suite checkout or below /tmp."
+            )
+    extra = [p for p in extra if os.path.exists(p)]
     tmp_dir = session_dir / "tmp"
     tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     args = [identity["bwrap"]]
-    words = tuple(w for w in identity.get("account_words", []) if w)
-    args += _bind_entries("/", ("home", "tmp", "opt", "run", "proc", "dev", "media", "mnt"), words)
-    args += _bind_entries("/run", ("user", "media") + (() if host_bus else ("dbus",)), words)
-    args += ["--dev-bind", "/dev", "/dev", "--bind", "/proc", "/proc", "--bind", str(tmp_dir), "/tmp"]
-    args += ["--tmpfs", "/home", "--tmpfs", "/media", "--tmpfs", "/mnt", "--tmpfs", "/run/media"]
-    args += [] if host_bus else ["--tmpfs", "/run/dbus"]
-    args += ["--tmpfs", "/opt"] + _bind_entries("/opt", (os.path.basename(SANDBOX_SUITE),), words)
+    closer: list[str] = []
+    if holder:
+        # Every process of the session can read the holder's command line, environment and root folder as
+        # /proc/1. So the holder has no environment, no /etc and no session path.
+        return [*args, "--unshare-user", "--unshare-pid", "--clearenv", *_show_host_paths(HOLDER_PATHS),
+                "--unshare-uts", "--hostname", identity["host"], "--chdir", "/", "--", *cmd]
+    if not state.get("namespaces"):
+        args += ["--unshare-user", "--unshare-pid"]
+    else:
+        ns = state["namespaces"]
+        args = [sys.executable, "-I", str(Path(__file__).resolve()), JOIN_OPTION, str(ns["pid"]),
+                str(ns.get("pid_start") or 0), *args, "--userns", "{userns}", "--pidns", "{pidns}"]
+        # bwrap passes the namespace descriptors on to the program, so a shell closes them first.
+        closer = ["/bin/sh", "-c", CLOSER_SCRIPT, "sh"]
+    args += _system_binds(state.get("system_bus") == "host")
+    if os.path.isdir(os.path.join(HOST_ROOT, "etc/profiles/per-user")):
+        args += ["--tmpfs", "/etc/profiles/per-user"]
+    args += ["--dev-bind", "/dev", "/dev", "--proc", "/proc", "--bind", str(tmp_dir), "/tmp"]
+    args += _var_binds()
+    args += ["--ro-bind", str(ident_dir / "machine-id"), "/var/lib/dbus/machine-id"]
     args += ["--ro-bind", suite_root, SANDBOX_SUITE]
     args += ["--bind", str(session_dir), str(session_dir)]
-    for path in dict.fromkeys(extra):
-        if os.path.exists(path) and not Path(path).is_relative_to(session_dir):
-            args += ["--bind", path, path]
+    for path in (*(identity.get("binds") or []), *extra):
+        args += ["--bind", path, path]
+    for path in files:
+        args += ["--ro-bind", path, path]
+    args += ["--bind", str(session_dir / "home"), home]
+    for name in IDENTITY_FILES:
+        if name in ("passwd", "group", "hostname") or os.path.exists(os.path.join(HOST_ROOT, "etc", name)):
+            args += ["--ro-bind", str(ident_dir / name), f"/etc/{name}"]
     args += [
-        "--bind",
-        str(session_dir / "home"),
-        home,
-        "--ro-bind",
-        str(ident_dir / "passwd"),
-        "/etc/passwd",
-        "--ro-bind",
-        str(ident_dir / "group"),
-        "/etc/group",
-        "--ro-bind",
-        str(ident_dir / "hostname"),
-        "/etc/hostname",
         "--unshare-uts",
         "--hostname",
         identity["host"],
@@ -575,25 +782,146 @@ def wrap_identity(state: dict[str, Any], cmd: list[str], binds: list[str] | None
         sandbox_cwd(os.getcwd(), state, home),
         "--",
     ]
-    return args + [to_sandbox_path(a, suite_root) for a in [program, *cmd[1:]]]
+    return args + closer + [to_sandbox_path(a, suite_root) for a in [program, *cmd[1:]]]
+
+
+def join_session_namespaces(argv: list[str]) -> int:
+    """Run bwrap in the user and PID namespaces of a session. argv is PID START BWRAP ARGS... from wrap_identity.
+
+    PID is the holder of the namespaces and START its start time. The function opens the namespace files first
+    and checks the holder after, so it never joins a PID that a new process reuses. It moves the two descriptors
+    to free numbers below 10, because a shell can close only those. Then the first {userns} and {pidns}
+    arguments (bwrap options before "--") and the first CLOSER_SCRIPT get those numbers. The program's own
+    arguments come after them and stay the same. Last, bwrap replaces this process."""
+    error = "nested-phosphor: error: the sandbox of the session stopped. Start the session again."
+    fds: list[int] = []
+    try:
+        pid, start, cmd = int(argv[0]), int(argv[1]), argv[2:]
+        fds = [os.open(f"/proc/{pid}/ns/{name}", os.O_RDONLY) for name in ("user", "pid")]
+    except (OSError, ValueError, IndexError):
+        print(error, file=sys.stderr)
+        return 1
+    if not process_matches(pid, start):
+        for fd in fds:
+            os.close(fd)
+        print(error, file=sys.stderr)
+        return 1
+
+    def is_open(fd: int) -> bool:
+        try:
+            os.fstat(fd)
+        except OSError:
+            return False
+        return True
+
+    free = [n for n in range(3, 10) if not is_open(n)][:2]
+    if len(free) < 2:
+        print("nested-phosphor: error: no free file descriptor below 10 for the sandbox.", file=sys.stderr)
+        return 1
+    for fd, number in zip(fds, free):
+        os.dup2(fd, number)  # the copy is inheritable
+        os.close(fd)
+    cmd = list(cmd)
+    for key, value in (("{userns}", str(free[0])), ("{pidns}", str(free[1])),
+                       (CLOSER_SCRIPT, CLOSER_SCRIPT.format(userns=free[0], pidns=free[1]))):
+        if key in cmd:  # the first one only: wrap_identity puts it before the program's own arguments
+            cmd[cmd.index(key)] = value
+    os.execv(cmd[0], cmd)
+    return 1  # not reached
+
+
+def _children(pid: int) -> list[str]:
+    """The process IDs of the children of pid."""
+    return Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+
+
+def _comm(pid: int) -> str:
+    """The command name of pid, or '' when it is gone. The kernel takes it from the name of the file that pid
+    runs, so a link named sleep gives sleep."""
+    try:
+        return Path(f"/proc/{pid}/comm").read_text().strip()
+    except OSError:
+        return ""
+
+
+# PID 1 of a namespace ignores SIGTERM from outside it, and the holder has nothing to save. So a stop of the
+# holder waits only this long (in seconds) before it sends SIGKILL.
+HOLDER_STOP_WAIT = 0.2
+
+
+def holder_sleep(path_env: str) -> str:
+    """The sleep program of the holder: the first sleep on PATH whose folder and target the holder shows
+    (HOLDER_PATHS). The function resolves the folder, but it keeps the name sleep. On NixOS and busybox systems,
+    sleep is a link to one program that does the work of each name that it starts by."""
+    for folder in [d for d in path_env.split(":") if d.startswith("/")] + ["/usr/bin"]:
+        candidate = os.path.join(folder, "sleep")
+        if not os.access(candidate, os.X_OK):
+            continue
+        real_folder = os.path.realpath(folder)
+        shown = [os.path.realpath(p) for p in HOLDER_PATHS]
+        if all(any(_below(target, root) for root in shown) for target in (real_folder, os.path.realpath(candidate))):
+            return os.path.join(real_folder, "sleep")
+    raise HarnessError("no sleep program in /usr, /bin, /nix/store or /gnu for the sandbox of the session")
+
+
+def stop_started(started: list[tuple[dict[str, Any], subprocess.Popen[Any]]]) -> None:
+    """Stop the processes that a failed or interrupted start started, in reverse order. The holder waits only
+    HOLDER_STOP_WAIT before SIGKILL."""
+    for rec, proc in reversed(started):
+        wait = HOLDER_STOP_WAIT if rec.get("name") == "sandbox" else 3.0
+        stop_recorded_process(rec, proc=proc, timeout=wait)
+
+
+def start_session_namespaces(
+    state: dict[str, Any], timeout: float = 5.0
+) -> tuple[dict[str, Any], subprocess.Popen[Any]]:
+    """Start the holder of the session's user and PID namespaces. It is a sleep in a bwrap of its own.
+
+    The process IDs that one session process gets from another (SO_PEERCRED, GetConnectionUnixProcessID, /proc)
+    must mean the same in both, so the session needs one PID namespace. Each later bwrap joins it
+    (join_session_namespaces). The holder's first process in the namespace is its PID 1, and this function
+    returns when PID 1 has started sleep. When PID 1 ends, the kernel ends every process of the namespace.
+    state["namespaces"] records the holder. phosphorctl and lambentctl run outside the sandbox, so the compositor
+    and the shell get no process ID for them. Neither uses it."""
+    sleep = holder_sleep(os.environ.get("PATH", ""))
+    cmd = wrap_identity(state, [sleep, "infinity"], holder=True)
+    log = Path(state["session_dir"]) / "sandbox.log"
+    with log.open("wb") as log_file:
+        proc = subprocess.Popen(cmd, env={}, stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    own = os.readlink("/proc/self/ns/pid")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and proc.poll() is None:
+        try:
+            for child in _children(proc.pid):
+                # The holder is ready when its PID 1 has started sleep
+                if os.readlink(f"/proc/{child}/ns/pid") != own and any(
+                    _comm(int(grandchild)) == "sleep" for grandchild in _children(int(child))
+                ):
+                    state["namespaces"] = {"pid": int(child), "pid_start": proc_start_time(int(child))}
+                    return record_process(proc, name="sandbox", cmd=cmd, log=log, group=True), proc
+        except OSError:
+            pass
+        time.sleep(0.02)
+    record = record_process(proc, name="sandbox", cmd=cmd, group=True)
+    stop_recorded_process(record, proc=proc, timeout=HOLDER_STOP_WAIT)
+    raise HarnessError(f"the sandbox of the session did not start:\n{_tail_file(log, 20)}")
 
 
 def sandbox_cwd(cwd: str, state: dict[str, Any], home: str) -> str:
     """The folder of the sandbox that shows cwd: the caller's folder when the sandbox shows it (at its sandbox
-    path in the suite checkout), else the private HOME. /home, /tmp and /run/user are private in the sandbox."""
+    path in the suite checkout), else the private HOME."""
     identity = state["identity"]
     suite_root = identity["suite_root"].rstrip("/")
     session_dir = str(Path(state["session_dir"]))
-    if cwd == suite_root or cwd.startswith(suite_root + "/"):
+    if _below(cwd, suite_root):
         return to_sandbox_path(cwd, suite_root)
-    if cwd == session_dir or cwd.startswith(session_dir + "/"):
+    if _below(cwd, session_dir):
         return cwd
-    hidden = ("/home", "/tmp", "/run/user", "/opt")
-    if any(cwd == h or cwd.startswith(h + "/") for h in hidden):
-        return home
-    if any(w in cwd for w in identity.get("account_words", [])) or not os.path.isdir(cwd):
-        return home
-    return cwd
+    named = path_names_account(cwd, identity.get("account_words", []))
+    if sandbox_shows(cwd, state) and os.path.isdir(cwd) and not named:
+        return cwd
+    return home
 
 
 # The variables that point a process at its session. The sandbox never drops them: without
@@ -609,31 +937,36 @@ def prepare_launch(state: dict[str, Any], cmd: list[str], env: dict[str, str]) -
     """The command and environment of a session process, in the demo identity sandbox when the session has one.
 
     In the sandbox, every path in the suite checkout moves to SANDBOX_SUITE. A path-list entry or variable that
-    still names the host account is dropped, except the variables of the session itself (SESSION_ENV_KEYS).
+    still names the host account or machine is dropped, except the variables of the session itself
+    (SESSION_ENV_KEYS). The paths of the suite checkout do not count (suite_free).
     start refuses a session directory that names the account, so those name no account. LD_LIBRARY_PATH lists
     the library directories of the program (see library_dirs), then those of the session's other binaries. So
     a suite program that a session process starts by name finds its libraries too."""
     if not _sandboxed(state):
         return cmd, env
     suite_root = state["identity"]["suite_root"]
-    leaks = state["identity"].get("account_words") or host_account_words(dict(os.environ))
+    leaks = state["identity"].get("account_words") or host_identity_words(dict(os.environ))
     moved = {k: to_sandbox_path(v, suite_root) for k, v in env.items()}
     out: dict[str, str] = {}
     for key, value in moved.items():
         if key in PATH_LIST_VARS:
-            value = ":".join(e for e in value.split(":") if e and not any(w in e for w in leaks))
+            value = ":".join(
+                e for e in value.split(":") if e and not text_names_account(suite_free(e, suite_root), leaks)
+            )
             if value:
                 out[key] = value
-        elif key in SESSION_ENV_KEYS or not any(w in value or w in key for w in leaks):
+        elif key in SESSION_ENV_KEYS or not text_names_account(suite_free(value, suite_root), leaks):
             out[key] = value
     programs = [cmd[0]] if os.path.isabs(cmd[0]) else []
     programs += [p for p in (state.get("binaries") or {}).values() if p and p not in programs]
     libs: list[str] = []
     binds: list[str] = []
     for program in programs:  # the program's own libraries first, then those of the session's other binaries
-        for d in library_dirs(Path(program), Path(suite_root)):
+        shows = lambda folder: sandbox_shows(str(folder), state)  # noqa: E731
+        refused = lambda folder: bind_refused(str(folder), state["identity"], state["session_dir"])  # noqa: E731
+        for d in library_dirs(Path(program), Path(suite_root), shows, refused):
             if not d.is_relative_to(suite_root):
-                binds.append(str(d))  # below /tmp or /run/user: shown at its own path
+                binds.append(str(d))  # outside the suite, so it shows at its own path
             if (moved_dir := to_sandbox_path(str(d), suite_root)) not in libs:
                 libs.append(moved_dir)
     if libs:
@@ -1247,8 +1580,11 @@ def start_private_dbus(
     allow_service_activation: bool = False,
     timeout: float = 5.0,
     bus_type: str = "session",
+    state: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], subprocess.Popen[Any], str]:
-    """Start a private dbus-daemon and return its process record, Popen handle, and bus address."""
+    """Start a private dbus-daemon and return its process record, Popen handle, and bus address. With the state
+    of a --demo-identity session, the daemon runs in the session's sandbox, so the process IDs that it gives
+    (GetConnectionUnixProcessID) are those that the session's processes see."""
     dbus_bin = shutil.which("dbus-daemon")
     if not dbus_bin:
         raise HarnessError("dbus-daemon not found on PATH")
@@ -1264,10 +1600,13 @@ def start_private_dbus(
         f"--config-file={conf_path}",
         f"--print-address={write_fd}",
     ]
+    env = base_env
+    if state is not None:
+        cmd, env = prepare_launch(state, cmd, base_env)
     with log_path.open("wb") as log_file:
         proc = subprocess.Popen(
             cmd,
-            env=base_env,
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
@@ -1298,7 +1637,7 @@ def start_private_dbus(
     finally:
         os.close(read_fd)
 
-    entry = record_process(proc, name=name, cmd=cmd, log=log_path)
+    entry = record_process(proc, name=name, cmd=cmd, log=log_path, group=state is not None and _sandboxed(state))
     if not address:
         stop_recorded_process(entry, proc=proc)
         log_tail = _tail_file(log_path, 20)
@@ -1721,19 +2060,27 @@ def usable_bwrap() -> str:
         return ""
     try:
         probe = subprocess.run(
-            [bwrap, "--dev-bind", "/", "/", "--unshare-uts", "true"], capture_output=True, timeout=10, check=False
+            [bwrap, "--unshare-user", "--unshare-pid", "--dev-bind", "/", "/", "--proc", "/proc", "--unshare-uts",
+             "true"],
+            capture_output=True,
+            timeout=10,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return bwrap if probe.returncode == 0 else ""
 
 
-def _identity_options(args: argparse.Namespace, ctx: RepoContext) -> tuple[dict[str, Any] | None, str]:
+def _identity_options(
+    args: argparse.Namespace, ctx: RepoContext, session_dir: Path | None = None
+) -> tuple[dict[str, Any] | None, str]:
     """The identity record and time zone of start's --demo-identity and --tz. A demo identity implies TZ=UTC."""
     tz = args.tz or ""
     if tz and not TZ_RE.match(tz):
         raise HarnessError(f"--tz must be a time zone name such as UTC or Europe/Berlin, got {tz!r}")
     if not args.demo_identity:
+        if getattr(args, "sandbox_bind", None):
+            raise HarnessError("--sandbox-bind needs --demo-identity")
         return None, tz
     user, host = parse_identity(args.demo_identity)
     bwrap = usable_bwrap()
@@ -1750,8 +2097,17 @@ def _identity_options(args: argparse.Namespace, ctx: RepoContext) -> tuple[dict[
         "host": host,
         "bwrap": bwrap,
         "suite_root": str(ctx.suite_root.resolve()),
-        "account_words": host_account_words(dict(os.environ)),
+        "account_words": host_identity_words(dict(os.environ)),
+        "binds": [],
     }
+    for folder in getattr(args, "sandbox_bind", None) or []:
+        real = os.path.realpath(os.path.expanduser(folder))
+        if not os.path.isdir(real):
+            raise HarnessError(f"--sandbox-bind {folder}: is not a folder")
+        held = str(session_dir) if session_dir else ""
+        if bind_refused(real, identity, held) or bind_refused(folder, identity, held):
+            raise HarnessError(f"--sandbox-bind {folder}: the sandbox cannot show this folder. {REFUSED_TEXT}")
+        identity["binds"].append(real)
     return identity, tz or "UTC"
 
 
@@ -1807,15 +2163,14 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
     seed = Path(args.seed_home).expanduser().resolve() if args.seed_home else None
     if seed is not None:
         check_seed(seed, session_dir)
-    identity, tz = _identity_options(args, ctx)
+    identity, tz = _identity_options(args, ctx, session_dir)
     if identity and identity["bwrap"]:
-        named = [w for w in identity["account_words"] if w in str(session_dir)]
-        if str(session_dir).startswith("/home/") or named:
+        if bind_refused(str(session_dir), identity):
             default = resolve_session_dir(args.session, None, os.environ, ctx)
-            hint = f"Leave out --dir to use {default}." if not any(w in str(default) for w in named) else ""
+            hint = f"Leave out --dir to use {default}." if not bind_refused(str(default), identity) else ""
             raise HarnessError(
                 f"--demo-identity needs a session directory outside /home whose path does not name the host "
-                f"account, got {session_dir}. {hint}".rstrip()
+                f"account or machine, got {session_dir}. {hint}".rstrip()
             )
     system_bus = args.system_bus
 
@@ -1872,6 +2227,12 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
                 f"a nested Phosphor session is already live in {session_dir}. Stop it first or pass --session NAME"
             )
 
+        # The compositor of an earlier session stopped, but its other processes can still run
+        if state_path_for(session_dir).is_file():
+            try:
+                stop_state_processes(load_state(session_dir))
+            except HarnessError:
+                pass
         _reset_session_dir(session_dir, keep_home=args.keep_home)
         for sub in ("home/config", "home/data", "home/cache", "home/state", "runtime"):
             (session_dir / sub).mkdir(parents=True, exist_ok=True)
@@ -1913,12 +2274,19 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
         }
         host_env = os.environ.copy()
 
+        # 0. Start the holder of the sandbox's namespaces, which every later process of the session joins.
+        if _sandboxed(state):
+            holder_entry, holder_proc = start_session_namespaces(state, timeout=min(args.timeout, 10.0))
+            started_records.append((holder_entry, holder_proc))
+            state["processes"]["sandbox"] = holder_entry
+
         # 1. Start the private D-Bus session bus, and the empty private system bus unless --system-bus says else.
         dbus_entry, dbus_proc, dbus_address = start_private_dbus(
             session_dir,
             build_private_env(host_env, session_dir, **env_options(state)),
             allow_service_activation=args.allow_service_activation,
             timeout=min(args.timeout, 10.0),
+            state=state,
         )
         started_records.append((dbus_entry, dbus_proc))
         state["dbus_address"] = dbus_address
@@ -1929,6 +2297,7 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
                 build_private_env(host_env, session_dir, **env_options(state)),
                 timeout=min(args.timeout, 10.0),
                 bus_type="system",
+                state=state,
             )
             started_records.append((sys_entry, sys_proc))
             state["system_dbus_address"] = sys_address
@@ -2032,9 +2401,8 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
                 sandbox = "bwrap" if identity["bwrap"] else "environment only"
                 print(f"identity:        {identity['user']}@{identity['host']} ({sandbox}), TZ={tz}")
         return 0
-    except Exception:
-        for rec, proc in reversed(started_records):
-            stop_recorded_process(rec, proc=proc)
+    except BaseException:  # also Ctrl-C, so that nothing of the session stays
+        stop_started(started_records)
         if dbus_address:
             _sweep_dbus_activated(dbus_address)
         (session_dir / "state.json").unlink(missing_ok=True)
@@ -2290,6 +2658,24 @@ def cmd_logs(args: argparse.Namespace, ctx: RepoContext) -> int:
     return 0
 
 
+def stop_state_processes(state: dict[str, Any]) -> None:
+    """Stop the recorded processes of a session in reverse start order. The order is apps, shell, compositor,
+    the processes that the bus started, the buses, and last the holder of the sandbox's namespaces. When the
+    holder ends, the kernel ends what still runs in its namespaces."""
+    procs = state.get("processes", {})
+    for app in reversed(procs.get("apps", [])):
+        stop_recorded_process(app)
+    for name in ("shell", "compositor"):
+        if isinstance(procs.get(name), dict):
+            stop_recorded_process(procs[name])
+    _sweep_dbus_activated(state.get("dbus_address", ""))
+    for name in ("dbus", "system_dbus"):
+        if isinstance(procs.get(name), dict):
+            stop_recorded_process(procs[name])
+    if isinstance(procs.get("sandbox"), dict):
+        stop_recorded_process(procs["sandbox"], timeout=HOLDER_STOP_WAIT)
+
+
 def cmd_stop(args: argparse.Namespace, ctx: RepoContext) -> int:
     session_dir = resolve_session_dir(args.session, args.dir, os.environ, ctx)
     if not session_dir.exists():
@@ -2299,20 +2685,7 @@ def cmd_stop(args: argparse.Namespace, ctx: RepoContext) -> int:
     lock_fd = _acquire_session_lock(session_dir)
     try:
         if state_path_for(session_dir).is_file():
-            state = load_state(session_dir)
-            procs = state.get("processes", {})
-            # Stop in reverse startup order: apps -> shell -> compositor -> dbus-activated -> dbus.
-            for app in reversed(procs.get("apps", [])):
-                stop_recorded_process(app)
-            if isinstance(procs.get("shell"), dict):
-                stop_recorded_process(procs["shell"])
-            if isinstance(procs.get("compositor"), dict):
-                stop_recorded_process(procs["compositor"])
-            _sweep_dbus_activated(state.get("dbus_address", ""))
-            if isinstance(procs.get("dbus"), dict):
-                stop_recorded_process(procs["dbus"])
-            if isinstance(procs.get("system_dbus"), dict):
-                stop_recorded_process(procs["system_dbus"])
+            stop_state_processes(load_state(session_dir))
 
         if args.clean:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -2344,10 +2717,15 @@ showcase media with no personal data:
   --demo-identity NAME@HOST sets USER, LOGNAME, HOSTNAME and TZ=UTC (change it with --tz).
   Of the host variables, only the locale, terminal, shell, graphics and Qt ones stay, and
   none that names the host user, HOME or machine. With bubblewrap
-  installed, every process runs in a sandbox. It sees NAME in /etc/passwd and HOST in uname.
-  HOME is /home/NAME, the only folder in /home. /tmp is a folder of the session, and /media,
-  /mnt and /run/media are empty. The session directory must not name the account (the
-  default does not). The suite checkout is at /opt/phosphor-works, and PATH, QT_PLUGIN_PATH
+  installed, every process runs in a sandbox. It sees NAME in /etc/passwd and HOST in uname
+  and /etc/hosts. HOME is /home/NAME, the only folder in /home. /tmp is a folder of the
+  session. Of the host, the sandbox shows only /usr, /etc, /dev, /sys, the other system
+  folders and the folders of programs and libraries outside the suite. Add a folder with
+  --sandbox-bind DIR. No folder that the sandbox shows may be in /home or name the account
+  or machine, and that includes the session directory (the default does not). All
+  processes of the session share one PID namespace, so /proc and ps show only them. On
+  NixOS, the name of the system in /nix/store (and /run/current-system) can hold the host
+  name. The suite checkout is at /opt/phosphor-works, and PATH, QT_PLUGIN_PATH
   and LD_LIBRARY_PATH use that path. Two things
   still hold the real checkout path: the line of that bind mount in /proc/self/mountinfo, and
   the strings in the binaries (RUNPATH, source file names). Only a build outside the account's
@@ -2438,7 +2816,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--demo-identity",
         default=None,
         metavar="NAME@HOST",
-        help="show user NAME on host HOST to every process (bubblewrap when installed) and imply --tz UTC",
+        help="show user NAME on host HOST to every process (bubblewrap when installed) and imply --tz UTC. "
+        "The sandbox shows only the system folders, the suite checkout and the folders that the session needs",
+    )
+    p_start.add_argument(
+        "--sandbox-bind",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="also show the host folder DIR in the --demo-identity sandbox, such as a Vulkan driver in /opt "
+        "(repeatable). A folder in /home, or one whose path names the account or machine, is refused",
     )
     p_start.add_argument("--tz", default=None, metavar="ZONE", help="TZ of every process of the session")
     p_start.add_argument("--keep-pipewire", action="store_true", help="expose host PIPEWIRE_RUNTIME_DIR to nested clients")
@@ -2497,6 +2884,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == [JOIN_OPTION]:
+        return join_session_namespaces(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     ctx = detect_repo_context(change_set=getattr(args, "change_set", None))

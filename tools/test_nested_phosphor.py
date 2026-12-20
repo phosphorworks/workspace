@@ -13,14 +13,17 @@ import io
 import json
 import os
 import pwd
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 TOOL_PATH = Path(__file__).resolve().parent / "nested-phosphor"
@@ -125,6 +128,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 "VSCODE_IPC_HOOK": "/tmp/vscode",
                 "LAMBENT_SOCKET": "/run/user/1000/lambent.sock",
                 "PHOSPHOR_SOCKET": "/run/user/1000/phosphor.sock",
+                "PHOSPHOR_APPEARANCE_SOCKET": "/run/user/1000/phosphor-appearance.sock",
                 "PHOSPHOR_VULKAN_VALIDATION": "1",
                 "PIPEWIRE_RUNTIME_DIR": "/run/user/1000",
                 "QT_QPA_PLATFORM": "xcb",
@@ -157,6 +161,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 "VSCODE_IPC_HOOK",
                 "LAMBENT_SOCKET",
                 "PHOSPHOR_SOCKET",
+                "PHOSPHOR_APPEARANCE_SOCKET",
                 "PHOSPHOR_VULKAN_VALIDATION",
                 "PIPEWIRE_RUNTIME_DIR",
                 "QT_QPA_PLATFORM",
@@ -448,6 +453,463 @@ class NestedPhosphorUnitTests(unittest.TestCase):
         env = np.build_private_env(host_env, Path("/run/user/1000/s"), identity={**identity, "bwrap": ""})
         self.assertNotIn("ASAN_OPTIONS", env)
 
+    def test_sandbox_shows_an_allowlist_of_host_folders(self) -> None:
+        """The sandbox shows the same host folders for every account and host. The names of the host's other
+        folders (/opt, /srv, /var, other HOME folders) cannot matter, because none of them shows."""
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Path(tmp) / "host"
+            for d in ("usr/lib", "etc", "lib64", "bin", "sys", "srv/u", "var/home/u", "var/lib/jenkins", "opt/u",
+                      "opt/my-box-sdk", "opt/runner-cache", "opt/lib-sdk", "run/dbus", "run/udev", "run/systemd/resolve",
+                      "run/media/u", "run/u-x", "home/u", "media", "mnt", "nix/store", "nix/var/nix/profiles/per-user/u",
+                      "etc/profiles/per-user/u", "var/cache/fontconfig"):
+                (host / d).mkdir(parents=True)
+            (host / "lib").symlink_to("usr/lib")
+            (host / "etc" / "resolv.conf").symlink_to("../run/systemd/resolve/stub-resolv.conf")
+            (host / "run" / "systemd" / "resolve" / "stub-resolv.conf").write_text("nameserver 127.0.0.53\n")
+            for name in ("passwd", "passwd-", "hosts", "subgid-", "machine-id"):
+                (host / "etc" / name).write_text("")
+            suite = Path(tmp) / "suite"
+            suite.mkdir()
+            session_dir = Path(tmp) / "session"
+            ident = session_dir / "identity"
+
+            def mounts(words: list[str], system_bus: str = "private", **more: Any) -> list[str]:
+                state = {"session_dir": str(session_dir), "system_bus": system_bus, "identity": {
+                    "user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap", "suite_root": str(suite),
+                    "account_words": words}, **more}
+                with mock.patch.object(np, "HOST_ROOT", str(host)), mock.patch.object(np.os, "getcwd", return_value="/srv/u"):
+                    return np.wrap_identity(state, ["/usr/bin/true"])
+
+            h = str(host)
+            expected = [
+                "/usr/bin/bwrap", "--unshare-user", "--unshare-pid",
+                "--bind", f"{h}/usr", "/usr", "--bind", f"{h}/etc", "/etc", "--bind", f"{h}/bin", "/bin",
+                "--symlink", "usr/lib", "/lib", "--bind", f"{h}/lib64", "/lib64", "--bind", f"{h}/nix/store", "/nix/store",
+                "--bind", f"{h}/sys", "/sys", "--bind", f"{h}/run/udev", "/run/udev",
+                "--bind", f"{h}/run/systemd/resolve", "/run/systemd/resolve",
+                "--tmpfs", "/etc/profiles/per-user",
+                "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--bind", str(session_dir / "tmp"), "/tmp",
+                "--tmpfs", "/var", "--dir", "/var/tmp", "--symlink", "../run", "/var/run", "--symlink", "../run/lock",
+                "/var/lock", "--ro-bind", f"{h}/var/cache/fontconfig", "/var/cache/fontconfig",
+                "--ro-bind", str(ident / "machine-id"), "/var/lib/dbus/machine-id",
+                "--ro-bind", str(suite), "/opt/phosphor-works", "--bind", str(session_dir), str(session_dir),
+                "--bind", str(session_dir / "home"), "/home/demo",
+                "--ro-bind", str(ident / "passwd"), "/etc/passwd", "--ro-bind", str(ident / "group"), "/etc/group",
+                "--ro-bind", str(ident / "hostname"), "/etc/hostname", "--ro-bind", str(ident / "passwd-"), "/etc/passwd-",
+                "--ro-bind", str(ident / "hosts"), "/etc/hosts", "--ro-bind", str(ident / "subgid-"), "/etc/subgid-",
+                "--ro-bind", str(ident / "machine-id"), "/etc/machine-id",
+                "--unshare-uts", "--hostname", "stage", "--chdir", "/home/demo", "--", "/usr/bin/true",
+            ]
+            layouts = (["u", "/home/u"], ["u", "/var/home/u"], ["jenkins", "/var/lib/jenkins"], ["u", "/opt/u"],
+                       ["lib", "/home/lib"], ["/home/phosphor"], ["my-box", "/home/my-box"],
+                       ["u", "/home/u", "my-box"], [])
+            for words in layouts:
+                self.assertEqual(mounts(words), expected, words)
+            # The host system bus adds /run/dbus, and nothing else.
+            with_bus = mounts(["u", "/home/u"], "host")
+            at = with_bus.index("/run/udev") + 1
+            self.assertEqual(with_bus[at : at + 3], ["--bind", f"{h}/run/dbus", "/run/dbus"])
+            self.assertEqual(with_bus[:at] + with_bus[at + 3 :], expected)
+            # Session processes see the holder's command line, so it shows only HOLDER_PATHS.
+            state = {"session_dir": str(session_dir), "identity": {"user": "demo", "host": "stage",
+                     "bwrap": "/usr/bin/bwrap", "suite_root": str(suite), "account_words": ["u"]}}
+            with mock.patch.object(np, "HOST_ROOT", str(host)):
+                holder = np.wrap_identity(state, ["/usr/bin/sleep", "infinity"], holder=True)
+            # It has no environment, no /etc, no /sys and no session path, and the demo host name.
+            self.assertEqual(holder, [
+                "/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--clearenv", "--bind", f"{h}/usr", "/usr",
+                "--bind", f"{h}/bin", "/bin", "--symlink", "usr/lib", "/lib", "--bind", f"{h}/lib64", "/lib64",
+                "--bind", f"{h}/nix/store", "/nix/store", "--unshare-uts", "--hostname", "stage", "--chdir", "/",
+                "--", "/usr/bin/sleep", "infinity"])
+            # A later process joins the namespaces of the session's holder, through the harness itself.
+            joined = mounts(["u"], namespaces={"pid": 4321, "pid_start": 99})
+            self.assertEqual(joined[:6], [sys.executable, "-I", str(TOOL_PATH), np.JOIN_OPTION, "4321", "99"])
+            self.assertEqual(joined[6:11], ["/usr/bin/bwrap", "--userns", "{userns}", "--pidns", "{pidns}"])
+            closer = ["/bin/sh", "-c", np.CLOSER_SCRIPT, "sh"]
+            self.assertEqual(joined[11:], expected[3:-1] + closer + ["/usr/bin/true"])
+            # resolv.conf directly in /run shows alone, and one in /run/user does not show. Nor does /run itself.
+            resolv = host / "etc" / "resolv.conf"
+            for target, shown in (("../run/resolv.conf", ["--ro-bind", f"{h}/run/resolv.conf", "/run/resolv.conf"]),
+                                  ("../run/user/1000/resolv.conf", None)):
+                (host / target[3:]).parent.mkdir(parents=True, exist_ok=True)
+                (host / target[3:]).write_text("")
+                resolv.unlink()
+                resolv.symlink_to(target)
+                cmd = mounts(["u"])
+                self.assertNotIn("/run", cmd)
+                self.assertNotIn("/run/systemd/resolve", cmd)
+                self.assertNotIn("/run/user/1000/resolv.conf", cmd)
+                self.assertNotIn("/run/user/1000", cmd)
+                if shown:
+                    at = cmd.index("/run/resolv.conf") - 2
+                    self.assertEqual(cmd[at : at + 3], shown)
+            # Fedora Atomic links /usr/local into /var, which is empty in the sandbox. So that folder shows.
+            (host / "var" / "usrlocal").mkdir()
+            (host / "usr" / "local").symlink_to("../var/usrlocal")
+            cmd = mounts(["u"])
+            at = cmd.index("/var/usrlocal") - 2
+            self.assertEqual(cmd[at : at + 3], ["--bind", f"{h}/var/usrlocal", "/var/usrlocal"])
+            self.assertGreater(at, cmd.index("/var") - 1)  # after the tmpfs over /var, which would hide it
+
+    def test_account_names_match_whole_names_only(self) -> None:
+        words = ["lib", "/home/lib"]
+        self.assertFalse(np.path_names_account("/usr/lib/qt6/plugins", words))
+        self.assertTrue(np.path_names_account("/opt/lib-sdk/plugins", words))
+        self.assertTrue(np.path_names_account("/home/lib/.local/bin", words))
+        self.assertTrue(np.path_names_account("/home", ["/home/lib"]))  # it holds HOME
+        self.assertFalse(np.path_names_account("/", ["/home/lib"]))
+        self.assertFalse(np.text_names_account("rules=lib*=true", ["/home/someone", "someone"]))
+        self.assertTrue(np.text_names_account("suppressions=/home/someone/x.supp", ["/home/someone", "someone"]))
+        self.assertTrue(np.text_names_account("file:///home/someone/x", ["/home/someone"]))
+        self.assertFalse(np.text_names_account("/home/someone2/x", ["/home/someone"]))  # another account
+        self.assertTrue(np.text_names_account("ann.smith@example.org", ["ann"]))
+        self.assertFalse(np.text_names_account("channel=7", ["ann"]))
+        # Names with _ . or - match as a whole, in paths and text, and so does a host name
+        for user in ("john_doe", "john.doe", "ann-marie"):
+            words_u = [user, f"/home/{user}"]
+            self.assertTrue(np.path_names_account(f"/opt/{user}-cache", words_u), user)
+            self.assertTrue(np.path_names_account(f"/tmp/{user}-x/session", words_u), user)
+            self.assertTrue(np.text_names_account(f"{user}@example.org", words_u), user)
+            self.assertFalse(np.path_names_account(f"/opt/x{user}", words_u), user)
+        self.assertTrue(np.text_names_account("/srv/my-box/plugins", ["my-box"]))
+        self.assertTrue(np.text_names_account("root@my-box", ["my-box"]))
+        self.assertFalse(np.text_names_account("/srv/my-boxes", ["my-box"]))
+        # A common folder name in a path never names the account, at any depth. Outside a path, it does.
+        for path in ("/run/opengl-driver/lib", "/nix/store/abc-mesa/lib", "/var/lib/x", "/opt/lib"):
+            self.assertFalse(np.path_names_account(path, ["lib"]), path)
+        for text in ("file:///usr/lib/x", "@/usr/lib", "(/usr/lib)", "a=/usr/lib,b"):
+            self.assertFalse(np.text_names_account(text, ["lib"]), text)
+        self.assertTrue(np.text_names_account("dev@example.org", ["dev"]))
+        self.assertTrue(np.text_names_account("/opt/dev-tools", ["dev"]))
+        # Names match in any case, and URL-encoded text is decoded
+        self.assertTrue(np.text_names_account("BOX", ["box"]))
+        self.assertTrue(np.text_names_account("/srv/Box/x", ["box"]))
+        self.assertTrue(np.text_names_account("file=%2Fhome%2Fsomeone%2Fx", ["/home/someone"]))
+        self.assertTrue(np.text_names_account("QT_someone_DIR", ["someone"]))
+        # The scratchpad of an agent names the account in one folder name
+        self.assertTrue(np.path_names_account("/tmp/claude-1000/-home-someone-Projects/s", ["someone", "/home/someone"]))
+        # The sandbox of a user named lib keeps /usr/lib/qt6/plugins in QT_PLUGIN_PATH
+        state = {"session_dir": "/run/user/1000/s", "identity": {
+            "user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap", "suite_root": "/nonexistent/suite",
+            "account_words": words}}
+        _cmd, out = np.prepare_launch(state, ["/usr/bin/true"], {"QT_PLUGIN_PATH": "/usr/lib/qt6/plugins:/opt/lib-x"})
+        self.assertEqual(out["QT_PLUGIN_PATH"], "/usr/lib/qt6/plugins")
+
+    def test_identity_words(self) -> None:
+        """The words hold HOME as written and resolved, the host name with and without its domain, and no name of
+        the suite."""
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp).resolve() / "var" / "home" / "ann"
+            real.mkdir(parents=True)
+            link = Path(tmp).resolve() / "home-ann"
+            link.symlink_to(real)
+            host_env = {"HOME": f"{link}/", "USER": "ann", "LOGNAME": "ann"}
+            with mock.patch.object(np.pwd, "getpwuid", side_effect=KeyError), \
+                    mock.patch.object(np.socket, "gethostname", return_value="box.example.org"):
+                words = np.host_identity_words(host_env)
+            self.assertEqual(sorted(words), sorted(["ann", str(link), str(real), "box.example.org", "box"]))
+            self.assertTrue(np.text_names_account("/srv/box/x", words))
+            with mock.patch.object(np.pwd, "getpwuid", side_effect=KeyError), \
+                    mock.patch.object(np.socket, "gethostname", return_value="phosphor"):
+                words = np.host_identity_words({"HOME": "/home/phosphor", "USER": "phosphor"})
+            self.assertEqual(words, ["/home/phosphor"])
+        # A suite path does not name a user or host called phosphor, but the rest of a value can
+        state = {"session_dir": "/run/user/1000/s", "identity": {
+            "user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap", "suite_root": "/srv/pw",
+            "account_words": ["my-box", "/home/u"]}}
+        _cmd, out = np.prepare_launch(state, ["/usr/bin/true"], {
+            "QT_PLUGIN_PATH": "/srv/pw/build/plugins:/srv/my-box/plugins", "ASAN_OPTIONS": "suppressions=/srv/pw/a.supp",
+            "QT_X": "/srv/my-box/x"})
+        self.assertEqual(out["QT_PLUGIN_PATH"], "/opt/phosphor-works/build/plugins")
+        self.assertEqual(out["ASAN_OPTIONS"], "suppressions=/opt/phosphor-works/a.supp")
+        self.assertNotIn("QT_X", out)
+        # The new path lists count entry by entry
+        _cmd, out = np.prepare_launch(state, ["/usr/bin/true"], {
+            "XDG_DATA_DIRS": "/usr/share:/srv/my-box/share", "VK_ICD_FILENAMES": "/srv/my-box/icd.json"})
+        self.assertEqual(out, {"XDG_DATA_DIRS": "/usr/share"})
+        # The names of the variables that the harness writes never count, so an account named user or a host
+        # named path, data or rules keeps them. A host variable of a prefix (QT_<name>) can name the account.
+        for word in ("user", "path", "data", "rules"):
+            host_env = {"PATH": "/usr/bin", "LANG": "C", "USER": "user", "QT_X_" + word.upper(): "1"}
+            with mock.patch.object(np, "host_identity_words", return_value=[word]):
+                env = np.build_private_env(host_env, Path("/run/user/1000/s"), identity={
+                    "user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap", "suite_root": "/srv/pw"})
+            self.assertNotIn("QT_X_" + word.upper(), env, word)
+            word_state = {"session_dir": "/run/user/1000/s", "identity": {**state["identity"], "account_words": [word]}}
+            _cmd, out = np.prepare_launch(word_state, ["/usr/bin/true"], env)
+            for key in ("USER", "PATH", "XDG_DATA_DIRS", "QT_LOGGING_RULES", "LANG"):
+                self.assertEqual(out.get(key), env[key], (word, key))
+        env = np.build_private_env(
+            {"QT_SOMEONE": "1", "QT_OK": "1", "XDG_DATA_DIRS": "/usr/share:/etc/profiles/per-user/someone/share",
+             "XDG_CONFIG_DIRS": "/etc/xdg:/srv/someone/xdg", "USER": "someone", "HOME": "/home/someone"},
+            Path("/run/user/1000/s"), identity={"user": "demo", "host": "stage", "bwrap": "", "suite_root": ""})
+        self.assertNotIn("QT_SOMEONE", env)
+        self.assertEqual(env["QT_OK"], "1")
+        self.assertEqual((env["XDG_DATA_DIRS"], env["XDG_CONFIG_DIRS"]), ("/usr/share", "/etc/xdg"))
+        # Without account words in the state, prepare_launch takes host_identity_words, with the host name
+        bare = {"session_dir": "/run/user/1000/s", "identity": {k: v for k, v in state["identity"].items() if k != "account_words"}}
+        with mock.patch.object(np.socket, "gethostname", return_value="my-box"):
+            _cmd, out = np.prepare_launch(bare, ["/usr/bin/true"], {"QT_A": "root@my-box", "QT_B": "1"})
+        self.assertEqual(out, {"QT_B": "1"})
+        # pw_dir counts as a HOME
+        entry = mock.Mock(pw_name="ann", pw_dir="/var/home/ann")
+        with mock.patch.object(np.pwd, "getpwuid", return_value=entry):
+            self.assertIn("/var/home/ann", np.host_account_words({"HOME": "/home/ann"}))
+        state["identity"]["account_words"] = ["works"]  # a word in SANDBOX_SUITE itself
+        _cmd, out = np.prepare_launch(state, ["/usr/bin/true"], {
+            "QT_PLUGIN_PATH": "/srv/pw/build/plugins", "ASAN_OPTIONS": "suppressions=/srv/pw/a.supp"})
+        self.assertEqual(out["QT_PLUGIN_PATH"], "/opt/phosphor-works/build/plugins")
+        self.assertEqual(out["ASAN_OPTIONS"], "suppressions=/opt/phosphor-works/a.supp")
+
+    def test_a_library_in_a_refused_folder_is_a_clear_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sdk = root / "someone-sdk" / "lib"
+            ok = root / "sdk" / "lib"
+            binary = write_elf(root / "suite" / "bin" / "app", ["libSdk.so"], str(sdk))
+            write_elf(sdk / "libSdk.so", [], "")
+            with self.assertRaises(np.HarnessError) as caught:
+                np.library_dirs(binary, root / "suite", lambda folder: False, lambda folder: folder == sdk)
+            self.assertIn("libSdk.so", str(caught.exception))
+            self.assertEqual(np.library_dirs(binary, root / "suite", lambda folder: False), [sdk])
+            self.assertEqual(np.library_dirs(binary, root / "suite", lambda folder: True), [])  # a system folder
+            # A refused RUNPATH folder that gives no library stays out of the list, and is no error
+            other = write_elf(root / "suite" / "bin" / "other", ["libOk.so"], f"{sdk}:{ok}")
+            write_elf(ok / "libOk.so", [], "")
+            self.assertEqual(np.library_dirs(other, root / "suite", lambda folder: False, lambda folder: folder == sdk), [ok])
+
+    def test_bind_refusals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            session = root / "s"
+            state = {"session_dir": str(session), "identity": {
+                "user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap", "suite_root": str(root / "suite"),
+                "account_words": ["someone", "/home/someone"], "binds": ["/srv/data"]}}
+            identity = state["identity"]
+            for path in ("/usr/lib", "/lib64/x", "/dev/dri", "/srv/data/x"):
+                self.assertTrue(np.sandbox_shows(path, state), path)
+            for path in ("/opt/sdk/lib", "/var/lib", "/run/dbus", "/srv", "/usrx", "/home/demo", "/proc/1", "/nix/var"):
+                self.assertFalse(np.sandbox_shows(path, state), path)
+            self.assertTrue(np.sandbox_shows("/run/dbus", {**state, "system_bus": "host"}))
+            # /, the folders of the sandbox and those above them, the refused roots, and names of the account
+            for path in ("/", "/opt", "/tmp", "/var", "/run", "/run/user", "/run/user/1000", "/home/other/lib",
+                         "/media/x", "/run/media/y", "/opt/someone-sdk/lib", "/opt/phosphor-works/lib",
+                         "/tmp/someone/x", "/proc", "/dev", str(root), "/etc", "/etc/profiles/per-user/u", "/nix",
+                         "/nix/var/nix/profiles"):
+                self.assertTrue(np.bind_refused(path, identity, str(session)), path)
+            self.assertFalse(np.sandbox_shows("/etc/profiles/per-user/u/lib", state))  # a tmpfs covers it
+            for path in ("/tmp/build/lib", "/opt/sdk/lib", "/run/user/1000/s", "/srv/x", "/var/lib/x"):
+                self.assertFalse(np.bind_refused(path, identity, str(session)), path)
+            # A link counts with its target too, because the mount table shows the target.
+            link = root / "build-link"
+            link.symlink_to("/home")
+            self.assertTrue(np.bind_refused(str(link), identity))
+            # A program outside the suite shows with its folder, or alone when the folder cannot show
+            tool = root / "tools" / "tool"
+            tool.parent.mkdir()
+            tool.write_text("")
+            cmd = np.wrap_identity(state, [str(tool)])
+            at = cmd.index(str(tool.parent))
+            self.assertEqual(cmd[at - 1 : at + 2], ["--bind", str(tool.parent), str(tool.parent)])
+            with mock.patch.object(np, "bind_refused", side_effect=lambda p, *_: p == str(tool.parent)):
+                cmd = np.wrap_identity(state, [str(tool)])
+            at = cmd.index(str(tool))
+            self.assertEqual(cmd[at - 1 : at + 2], ["--ro-bind", str(tool), str(tool)])
+            self.assertNotIn(str(tool.parent), cmd)
+            # A program directly in /tmp shows alone, never the host /tmp
+            with tempfile.NamedTemporaryFile(dir="/tmp", prefix="np-prog-") as prog:
+                cmd = np.wrap_identity(state, [prog.name])
+                at = cmd.index(prog.name)
+                self.assertEqual(cmd[at - 1 : at + 2], ["--ro-bind", prog.name, prog.name])
+                self.assertEqual([cmd[k + 1] for k, a in enumerate(cmd) if a == "--bind" and cmd[k + 2] == "/tmp"],
+                                 [str(session / "tmp")])
+            # A program in a refused folder is a clear error, even when the folder does not exist
+            for program in ("/opt/someone-sdk/bin/tool", "/opt/phosphor-works/bin/tool", "/home/x/tool"):
+                with self.assertRaises(np.HarnessError, msg=program) as caught:
+                    np.wrap_identity(state, [program])
+                self.assertIn("/run/media", str(caught.exception))
+            # A bind inside the session directory is no bind of its own, because the session directory shows.
+            sock = session / "runtime" / "x.sock"
+            sock.parent.mkdir(parents=True)
+            sock.write_text("")
+            cmd = np.wrap_identity(state, ["/usr/bin/true"], [str(sock)])
+            self.assertNotIn(str(sock), cmd)
+            # The caller's folder shows only when the sandbox shows it and its path names no account
+            named = root / "someone-data"
+            named.mkdir()
+            shown_state = {**state, "identity": {**identity, "binds": [str(root)]}}
+            self.assertEqual(np.sandbox_cwd(str(named), shown_state, "/home/demo"), "/home/demo")
+            self.assertEqual(np.sandbox_cwd(str(tool.parent), shown_state, "/home/demo"), str(tool.parent))
+            self.assertEqual(np.sandbox_cwd(str(tool.parent), state, "/home/demo"), "/home/demo")
+            # The session directory is not /tmp or the runtime folder, holds no sandbox folder and names no account.
+            for path in ("/tmp", "/run/user/1000", "/", "/opt", "/home/x/s", "/tmp/someone/s"):
+                self.assertTrue(np.bind_refused(path, identity), path)
+            for path in ("/tmp/s", "/run/user/1000/phosphor-nested-x"):
+                self.assertFalse(np.bind_refused(path, identity), path)
+
+    def test_holder_start_waits_for_its_sleep(self) -> None:
+        """start_session_namespaces returns when the holder's PID 1 has started sleep, and an early exit is an
+        error with the tail of sandbox.log."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = {"session_dir": tmp, "identity": {"user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap",
+                                                      "suite_root": tmp, "account_words": []}}
+            polls: list[int] = []
+
+            def children(pid: int) -> list[str]:
+                if pid == 100:
+                    return ["101"]
+                polls.append(pid)
+                return [] if len(polls) < 3 else ["102"] if len(polls) < 5 else ["102", "103"]
+
+            proc = mock.Mock(pid=100)
+            proc.poll.return_value = None
+            with mock.patch.object(np.subprocess, "Popen", return_value=proc), \
+                    mock.patch.object(np, "_children", side_effect=children), \
+                    mock.patch.object(np.os, "readlink", side_effect=lambda p: "other" if "101" in p else "own"), \
+                    mock.patch.object(np, "_comm", side_effect=lambda pid: {102: "bwrap", 103: "sleep"}[pid]), \
+                    mock.patch.object(np, "proc_start_time", return_value=7), mock.patch.object(np.time, "sleep"):
+                np.start_session_namespaces(state)
+            self.assertEqual(len(polls), 5)  # a child that is not sleep is not ready
+            self.assertEqual(state["namespaces"], {"pid": 101, "pid_start": 7})
+            proc.poll.return_value = 1
+            with mock.patch.object(np.subprocess, "Popen", return_value=proc), \
+                    mock.patch.object(np, "stop_recorded_process"), mock.patch.object(np, "proc_start_time"):
+                with mock.patch.object(np, "_tail_file", return_value="bwrap: No permissions"):
+                    with self.assertRaises(np.HarnessError) as caught:
+                        np.start_session_namespaces(state)
+            self.assertIn("bwrap: No permissions", str(caught.exception))
+            # The function resolves only the folder of sleep, and the holder must show it. A sleep that links to
+            # a program that does the work of each name (NixOS, busybox) keeps its name.
+            store = Path(tmp).resolve() / "store"
+            (store / "coreutils" / "bin").mkdir(parents=True)
+            (store / "coreutils" / "bin" / "coreutils").write_text("")
+            (store / "coreutils" / "bin" / "coreutils").chmod(0o755)
+            (store / "coreutils" / "bin" / "sleep").symlink_to("coreutils")
+            (Path(tmp) / "sw").symlink_to(store / "coreutils" / "bin")
+            (Path(tmp) / "home-bin").mkdir()
+            (Path(tmp) / "home-bin" / "sleep").symlink_to(store / "coreutils" / "bin" / "sleep")
+            (Path(tmp) / "other").mkdir()
+            (Path(tmp) / "other" / "sleep").symlink_to("/usr/bin/sleep")
+            with mock.patch.object(np, "HOLDER_PATHS", [str(store)]):
+                # home-bin is not in the holder, and other/sleep links out of it: the next one counts
+                found = np.holder_sleep(f"relative:{tmp}/home-bin:{tmp}/other:{tmp}/sw")
+                self.assertEqual(found, str(store / "coreutils" / "bin" / "sleep"))
+                with self.assertRaises(np.HarnessError):
+                    np.holder_sleep(f"{tmp}/home-bin")
+            self.assertEqual(os.path.basename(np.holder_sleep(f"{tmp}/home-bin:" + os.environ["PATH"])), "sleep")
+
+    def test_holder_stop_is_short(self) -> None:
+        """PID 1 of a namespace ignores SIGTERM from outside it. The failure path of the holder start and the
+        cleanup of start stop the holder with SIGKILL in well under a second."""
+        code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"
+
+        def stubborn() -> subprocess.Popen[Any]:
+            proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, start_new_session=True)
+            proc.stdout.readline()  # it ignores SIGTERM from here on
+            return proc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = {"session_dir": tmp, "identity": {"user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap",
+                                                      "suite_root": tmp, "account_words": []}}
+            proc = stubborn()
+            try:
+                with mock.patch.object(np.subprocess, "Popen", return_value=proc), \
+                        mock.patch.object(np, "_children", return_value=[]):
+                    began = time.monotonic()
+                    with self.assertRaises(np.HarnessError):
+                        np.start_session_namespaces(state, timeout=0.1)
+                    self.assertLess(time.monotonic() - began, 1.0)
+                self.assertIsNotNone(proc.poll())
+            finally:
+                proc.kill()
+                proc.wait()
+                proc.stdout.close()
+            proc = stubborn()
+            try:
+                record = np.record_process(proc, name="sandbox", cmd=["x"], group=True)
+                began = time.monotonic()
+                np.stop_started([(record, proc)])
+                self.assertLess(time.monotonic() - began, 1.0)
+                self.assertIsNotNone(proc.poll())
+                proc2 = stubborn()
+                np.stop_state_processes({"processes": {"sandbox": np.record_process(proc2, name="sandbox", cmd=["x"],
+                                                                                     group=True)}})
+                self.assertIsNotNone(proc2.wait(timeout=1))
+                proc2.stdout.close()
+            finally:
+                proc.kill()
+                proc.wait()
+                proc.stdout.close()
+
+    def test_join_refuses_a_stopped_holder(self) -> None:
+        """A PID whose start time does not match is not the holder any more, so nothing joins it."""
+        start = np.proc_start_time(os.getpid())
+        before = sorted(os.listdir("/proc/self/fd"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            np.join_session_namespaces([str(os.getpid()), str(start + 1), "/usr/bin/bwrap"])
+        self.assertEqual(sorted(os.listdir("/proc/self/fd")), before)  # the descriptors are closed again
+        with contextlib.redirect_stderr(io.StringIO()) as err, mock.patch.object(np.os, "execv") as execv:
+            self.assertEqual(np.join_session_namespaces([str(os.getpid()), str(start + 1), "/usr/bin/bwrap"]), 1)
+            self.assertEqual(np.join_session_namespaces(["999999999", "1", "/usr/bin/bwrap"]), 1)
+            execv.assert_not_called()
+            np.join_session_namespaces([str(os.getpid()), str(start), "/usr/bin/bwrap", "--userns", "{userns}",
+                                        "--pidns", "{pidns}", "--", "true"])
+        self.assertIn("Start the session again", err.getvalue())
+        args = execv.call_args[0][1]
+        self.assertEqual([args[0], args[1], args[3], args[5:]], ["/usr/bin/bwrap", "--userns", "--pidns", ["--", "true"]])
+        fds = (int(args[2]), int(args[4]))
+        self.assertTrue(all(3 <= fd < 10 for fd in fds), fds)  # a shell can close only these
+        self.assertEqual(os.readlink(f"/proc/self/fd/{fds[0]}"), os.readlink("/proc/self/ns/user"))
+        self.assertEqual(os.readlink(f"/proc/self/fd/{fds[1]}"), os.readlink("/proc/self/ns/pid"))
+        for fd in fds:
+            self.assertTrue(os.get_inheritable(fd))
+            os.close(fd)
+        # The closer gets the same numbers, in order, and a user argument with a placeholder in it stays the same
+        with mock.patch.object(np.os, "execv") as execv:
+            np.join_session_namespaces([str(os.getpid()), str(start), "/usr/bin/bwrap", "--userns", "{userns}",
+                                        "--pidns", "{pidns}", "--", "/bin/sh", "-c", np.CLOSER_SCRIPT, "sh",
+                                        "echo", 'x "${pidns}" {userns}', "{pidns}", "{userns}", np.CLOSER_SCRIPT])
+        args = execv.call_args[0][1]
+        script = args[args.index("-c") + 1]
+        numbers = [int(w.split("<")[0]) for w in script.split()[1:3]]
+        self.assertEqual(numbers, [int(args[2]), int(args[4])])
+        self.assertEqual(os.readlink(f"/proc/self/fd/{numbers[0]}"), os.readlink("/proc/self/ns/user"))
+        self.assertEqual(os.readlink(f"/proc/self/fd/{numbers[1]}"), os.readlink("/proc/self/ns/pid"))
+        self.assertEqual(args[-4:], ['x "${pidns}" {userns}', "{pidns}", "{userns}", np.CLOSER_SCRIPT])
+        for n in numbers:
+            os.close(n)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(np.join_session_namespaces(["x"]), 1)
+
+    def test_sandbox_bind_option(self) -> None:
+        ctx = np.RepoContext(workspace_dir=Path("/w/workspace"), suite_root=Path("/w"), change_set=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "vk"
+            folder.mkdir()
+            link = Path(tmp).resolve() / "vk-link"
+            link.symlink_to(folder)
+            args = argparse.Namespace(demo_identity="demo@stage", tz=None, sandbox_bind=[str(link)])
+            with mock.patch.object(np, "usable_bwrap", return_value="/usr/bin/bwrap"):
+                identity, _tz = np._identity_options(args, ctx)
+                self.assertEqual(identity["binds"], [str(folder)])  # the mount table shows the target
+                (folder / "file").write_text("")
+                for bad, why in (("/home", "cannot show"), ("/opt", "cannot show"), ("/", "cannot show"),
+                                 ("/etc", "cannot show"), (str(Path(tmp) / "missing"), "is not a folder"),
+                                 (str(folder / "file"), "is not a folder")):
+                    with self.assertRaises(np.HarnessError) as caught:
+                        np._identity_options(argparse.Namespace(demo_identity="demo@stage", tz=None, sandbox_bind=[bad]), ctx)
+                    self.assertIn(why, str(caught.exception))
+                # A folder that holds the session directory would cover its bind
+                with self.assertRaises(np.HarnessError):
+                    np._identity_options(args, ctx, link / "session")
+                np._identity_options(args, ctx, Path(tmp) / "elsewhere")
+            with self.assertRaises(np.HarnessError):
+                np._identity_options(argparse.Namespace(demo_identity=None, tz=None, sandbox_bind=[str(folder)]), ctx)
+            state = {"session_dir": str(Path(tmp) / "s"), "identity": {**identity, "account_words": ["someone"]}}
+            cmd = np.wrap_identity(state, ["/usr/bin/true"])
+            at = cmd.index(str(folder))
+            self.assertEqual(cmd[at - 1 : at + 2], ["--bind", str(folder), str(folder)])
+
     def test_library_dirs_follow_the_loader_order(self) -> None:
         """A library is looked up in LD_LIBRARY_PATH (the folders found so far) before the RUNPATH of the object
         that needs it, so only the copy that the loader takes adds its RUNPATH."""
@@ -727,8 +1189,10 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             text = " ".join(cmd) + " " + " ".join(f"{k}={v}" for k, v in out.items())
             self.assertEqual(cmd[0], "/usr/bin/bwrap")
             pairs = list(zip(cmd, cmd[1:]))
-            for private in ("/home", "/opt", "/media", "/mnt", "/run/media", "/run/dbus"):
-                self.assertIn(("--tmpfs", private), pairs)
+            targets = [cmd[k + 2] for k, a in enumerate(cmd[: cmd.index("--")]) if a in ("--bind", "--ro-bind", "--symlink")]
+            for absent in ("/home", "/opt", "/media", "/mnt", "/run/media", "/run/dbus", "/srv", "/var"):
+                self.assertNotIn(absent, targets)
+            self.assertIn(("--tmpfs", "/var"), pairs)
             # Every process of the session shares one /tmp, a folder of the session.
             self.assertEqual(cmd[cmd.index("/tmp") - 2 : cmd.index("/tmp")], ["--bind", str(session_dir / "tmp")])
             self.assertNotIn("/media", [cmd[k + 1] for k, a in enumerate(cmd) if a == "--bind"])
@@ -739,8 +1203,8 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index(str(session_dir)) - 1], "--bind")
             self.assertEqual(cmd[-3:], ["/opt/phosphor-works/workspace/build-lambent/bin/lambent", "--flag",
                                         "/opt/phosphor-works/data"])
-            ro = cmd.index("--ro-bind")
-            self.assertEqual(cmd[ro + 1 : ro + 3], [str(suite.resolve()), "/opt/phosphor-works"])
+            ro = cmd.index("/opt/phosphor-works") - 2
+            self.assertEqual(cmd[ro : ro + 3], ["--ro-bind", str(suite.resolve()), "/opt/phosphor-works"])
             self.assertIn("--unshare-uts", cmd)
             self.assertEqual(cmd[cmd.index("--hostname") + 1], "stage")
             self.assertEqual(cmd[cmd.index("/home/demo") - 1], str(session_dir / "home"))
@@ -761,14 +1225,10 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             # Outside the bwrap arguments (which bind the real checkout), nothing names the account.
             self.assertNotIn("someone", " ".join(cmd[cmd.index("--") :]) + " ".join(out.values()))
             self.assertEqual(text.count("someone"), 2)  # the source of the read-only bind, and the bus above
-            # A host folder whose name holds the account (a runner's /opt/runner-cache) stays out.
-            opt = root / "opt"
-            for entry in ("someone-cache", "tools"):
-                (opt / entry).mkdir(parents=True)
-            self.assertEqual(np._bind_entries(str(opt), (), ("someone",)), ["--bind", str(opt / "tools"), str(opt / "tools")])
             # With the host system bus, the sandbox shows the host's /run/dbus.
             host_cmd, _ = np.prepare_launch({**state, "system_bus": "host"}, [str(lambent)], {})
-            self.assertNotIn(("--tmpfs", "/run/dbus"), list(zip(host_cmd, host_cmd[1:])))
+            if os.path.isdir("/run/dbus"):
+                self.assertIn(("--bind", "/run/dbus"), list(zip(host_cmd, host_cmd[1:])))
             with self.assertRaises(np.HarnessError):
                 np.wrap_identity(state, [str(root / "home" / "someone" / "tool")])  # in /home, outside the suite
             # The sandbox starts in the caller's folder when it shows that folder, else in the private HOME.
@@ -924,6 +1384,39 @@ def write_mocks(bins: Path) -> dict[str, Path]:
 
 
 class NestedPhosphorLifecycleTests(unittest.TestCase):
+    def test_start_stops_what_a_stale_session_left(self) -> None:
+        """A session whose compositor stopped can leave its buses and its sandbox holder running. start stops them
+        (holder last) before it resets the session directory."""
+        if not shutil.which("dbus-daemon"):
+            self.skipTest("dbus-daemon not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mocks = write_mocks(root / "bins")
+            session_dir = root / "sessions" / "stale"
+            session_dir.mkdir(parents=True)
+            left = [subprocess.Popen(["sleep", "300"], start_new_session=True) for _ in range(2)]
+            try:
+                records = [np.record_process(p, name=n, cmd=["sleep"], group=True) for p, n in zip(left, ("dbus", "sandbox"))]
+                stopped: list[str] = []
+                state = {"processes": {"compositor": None, "dbus": records[0], "sandbox": records[1], "apps": []}}
+                with mock.patch.object(np, "stop_recorded_process", side_effect=lambda e, **_: stopped.append(e["name"])):
+                    np.stop_state_processes(state)
+                self.assertEqual(stopped, ["dbus", "sandbox"])
+                (session_dir / "state.json").write_text(json.dumps({"version": 2, **state}), encoding="utf-8")
+                where = ["--session", "stale", "--dir", str(session_dir)]
+                base = [sys.executable, str(TOOL_PATH)]
+                start = subprocess.run([*base, "start", *where, "--phosphor-bin", str(mocks["phosphor"])],
+                                       capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(start.returncode, 0, start.stderr)
+                subprocess.run([*base, "stop", *where], capture_output=True, timeout=30, check=False)
+                for proc in left:
+                    self.assertIsNotNone(proc.wait(timeout=5))
+            finally:
+                for proc in left:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+
     def test_full_mock_session_lifecycle(self) -> None:
         if not shutil.which("dbus-daemon"):
             self.skipTest("dbus-daemon not available")
@@ -1248,7 +1741,7 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=30, check=False,
             )
             self.assertNotEqual(named.returncode, 0)
-            self.assertIn("does not name the host account", named.stderr)
+            self.assertIn("does not name the host account or machine", named.stderr)
             self.assertIn("Leave out --dir", named.stderr)
             self.assertFalse((root / f"-home-{user}-x" / "s" / "state.json").exists())
             where = ["--session", "id1", "--dir", str(session_dir)]
@@ -1274,25 +1767,62 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                 subprocess.run([*base, "run", *where, "--", "sh", "-c", "echo shared > /tmp/np-shared"],
                                capture_output=True, text=True, timeout=30, check=True)
                 shared = subprocess.run(
-                    [*base, "run", *where, "--", "sh", "-c", "cat /tmp/np-shared; ls -A /run/dbus /media /mnt"],
+                    [*base, "run", *where, "--", "sh", "-c",
+                     "cat /tmp/np-shared; ls -A /opt /var; for p in /run/dbus /media /mnt /srv /run/media; do "
+                     "test -e $p && echo $p; done; true"],
                     capture_output=True, text=True, timeout=30, check=True,
                 )
-                self.assertEqual(shared.stdout.split(), ["shared", "/media:", "/mnt:", "/run/dbus:"])
-                account = [w for w in (os.environ.get("HOME", ""), pwd.getpwuid(os.getuid()).pw_name) if len(w) >= 3]
+                var = ["cache"] * os.path.isdir("/var/cache/fontconfig") + ["lib", "lock", "run", "tmp"]
+                self.assertEqual(shared.stdout.split(), ["shared", "/opt:", "phosphor-works", "/var:", *var])
+                # The account and the host name show in no variable, and in no mount but the suite checkout's.
+                account = np.host_identity_words(dict(os.environ))
                 inside = subprocess.run(
-                    [*base, "run", *where, "--", "sh", "-c", "env; echo ===; cat /proc/self/mountinfo"],
+                    [*base, "run", *where, "--", "sh", "-c",
+                     "env; echo ===; cat /proc/self/mountinfo; echo ===; "
+                     "for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline; echo; done; echo ===; "
+                     "for p in /proc/[0-9]*; do tr '\\0' '\\n' < $p/environ; done; "
+                     "cat /proc/1/root/etc/passwd /proc/1/root/etc/hostname 2>/dev/null; ls /proc/1/root; "
+                     "echo ===; for f in /proc/[0-9]*/fd/*; do readlink $f; done 2>/dev/null"],
                     capture_output=True, text=True, timeout=30, check=True,
                 ).stdout
-                env_text, mountinfo = inside.split("===\n", 1)
+                env_text, mountinfo, processes, holder, fds = inside.split("===\n")
+                # No session program holds a descriptor of the session's namespaces (the closer closed them)
+                self.assertFalse([f for f in fds.split() if f.startswith(("user:[", "pid:["))], fds)
+                self.assertIn("/dev/null", fds.split())
                 self.assertFalse([w for w in account if w in env_text], env_text)
                 # The bind mount of the suite checkout at /opt/phosphor-works is the one line that names it.
                 named = [ln for ln in mountinfo.splitlines() if any(w in ln for w in account)]
                 self.assertTrue(all(ln.split()[4] == "/opt/phosphor-works" for ln in named), named)
+                # No host folder shows but the allowlist, the suite checkout and the folders of the session.
+                resolv = os.path.realpath("/etc/resolv.conf")  # a file in /run shows alone, else its folder
+                dns = [resolv if os.path.dirname(resolv) == "/run" else os.path.dirname(resolv)]
+                allowed = [*np.SANDBOX_SYSTEM_PATHS, "/dev", "/proc", "/tmp", "/var", "/opt/phosphor-works",
+                           "/home/demo", "/etc", str(session_dir), *(dns * np._below(resolv, "/run"))]
+                points = [ln.split()[4] for ln in mountinfo.splitlines()]
+                self.assertIn("/", points)
+                self.assertEqual([p for p in points if p != "/" and not any(np._below(p, a) for a in allowed)], [],
+                                 mountinfo)
+                # /proc shows only the processes of the session, none with the account or the real checkout path
+                lines = [ln for ln in processes.splitlines() if ln.strip()]
+                self.assertLess(len(lines), 30, processes)
+                # The buses run in the session's PID namespace too, so the process IDs they give mean the same
+                self.assertEqual(len([ln for ln in lines if ln.startswith(shutil.which("dbus-daemon") or "-")]), 2, lines)
+                # A NixOS store path can hold the host name in the system's name, so the test skips those.
+                suite_root = str(np.detect_repo_context().suite_root.resolve())
+                plain = [re.sub(r"/nix/store/\S*", "", ln) for ln in lines]
+                self.assertFalse([ln for ln in plain if np.text_names_account(ln, account) or suite_root in ln], lines)
+                # Every process can read the environment and root folder of the others, the holder's too
+                # (PID 1). They hold no account or host name, and the holder has no /etc.
+                plain = [re.sub(r"/nix/store/\S*", "", ln) for ln in holder.splitlines()]
+                self.assertFalse([ln for ln in plain if np.text_names_account(ln, account) or suite_root in ln], holder)
+                self.assertNotIn("etc", holder.split())
+                # The session's /tmp is a folder of the session directory, and the root field of its line shows it.
+                tmp_line = next(ln.split() for ln in mountinfo.splitlines() if ln.split()[4] == "/tmp")
+                self.assertTrue(tmp_line[3].endswith("/sessions/id1/tmp"), tmp_line)
                 shell_env = json.loads((session_dir / "runtime" / "lambent.env.json").read_text(encoding="utf-8"))
                 self.assertEqual((shell_env["USER"], shell_env["HOME"]), ("demo", "/home/demo"))
                 # No variable names the host user or HOME (the session paths may hold the host name by chance).
-                host_words = [w for w in (os.environ.get("HOME", ""), pwd.getpwuid(os.getuid()).pw_name) if len(w) >= 3]
-                self.assertFalse([k for k, v in shell_env.items() if any(w in v for w in host_words)])
+                self.assertFalse([k for k, v in shell_env.items() if np.text_names_account(v, account)])
 
                 bg = subprocess.run(
                     [*base, "run", *where, "--bg", "--name", "sleeper", "--", "sleep", "300"],
@@ -1314,9 +1844,12 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                 stop = subprocess.run([*base, "stop", *where], capture_output=True, text=True, timeout=30, check=False)
                 self.assertEqual(stop.returncode, 0, stop.stderr)
             # bwrap and the programs in it stopped together.
-            for rec in (state["processes"]["compositor"], state["processes"]["shell"], app):
-                self.assertFalse(np.record_alive(rec), rec)
-                self.assertEqual(np.group_pids(rec["pid"]), [])
+            procs = state["processes"]
+            records = (procs["compositor"], procs["shell"], app, procs["dbus"], procs["system_dbus"], procs["sandbox"])
+            alive = [rec for rec in records if np.record_alive(rec) or np.group_pids(rec["pid"])]
+            for rec in alive:  # the test stops what stop left, before it fails
+                np.stop_recorded_process({**rec, "group": True}, timeout=0.2)
+            self.assertEqual([rec["name"] for rec in alive], [])
 
 
 if __name__ == "__main__":
