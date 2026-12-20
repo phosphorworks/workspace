@@ -588,8 +588,10 @@ class NestedPhosphorUnitTests(unittest.TestCase):
         self.assertTrue(np.text_names_account("QT_someone_DIR", ["someone"]))
         # The scratchpad of an agent names the account in one folder name
         self.assertTrue(np.path_names_account("/tmp/claude-1000/-home-someone-Projects/s", ["someone", "/home/someone"]))
-        # The sandbox of a user named lib keeps /usr/lib/qt6/plugins in QT_PLUGIN_PATH
-        state = {"session_dir": "/run/user/1000/s", "identity": {
+        # The sandbox of a user named lib keeps /usr/lib/qt6/plugins in QT_PLUGIN_PATH. wrap_identity makes the
+        # session's tmp folder, so the session folder is a temporary one.
+        session = self.enterContext(tempfile.TemporaryDirectory())
+        state = {"session_dir": session, "identity": {
             "user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap", "suite_root": "/nonexistent/suite",
             "account_words": words}}
         _cmd, out = np.prepare_launch(state, ["/usr/bin/true"], {"QT_PLUGIN_PATH": "/usr/lib/qt6/plugins:/opt/lib-x"})
@@ -613,8 +615,10 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                     mock.patch.object(np.socket, "gethostname", return_value="phosphor"):
                 words = np.host_identity_words({"HOME": "/home/phosphor", "USER": "phosphor"})
             self.assertEqual(words, ["/home/phosphor"])
-        # A suite path does not name a user or host called phosphor, but the rest of a value can
-        state = {"session_dir": "/run/user/1000/s", "identity": {
+        # A suite path does not name a user or host called phosphor, but the rest of a value can. wrap_identity
+        # makes the session's tmp folder, so the session folder is a temporary one.
+        session = self.enterContext(tempfile.TemporaryDirectory())
+        state = {"session_dir": session, "identity": {
             "user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap", "suite_root": "/srv/pw",
             "account_words": ["my-box", "/home/u"]}}
         _cmd, out = np.prepare_launch(state, ["/usr/bin/true"], {
@@ -635,7 +639,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 env = np.build_private_env(host_env, Path("/run/user/1000/s"), identity={
                     "user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap", "suite_root": "/srv/pw"})
             self.assertNotIn("QT_X_" + word.upper(), env, word)
-            word_state = {"session_dir": "/run/user/1000/s", "identity": {**state["identity"], "account_words": [word]}}
+            word_state = {"session_dir": session, "identity": {**state["identity"], "account_words": [word]}}
             _cmd, out = np.prepare_launch(word_state, ["/usr/bin/true"], env)
             for key in ("USER", "PATH", "XDG_DATA_DIRS", "QT_LOGGING_RULES", "LANG"):
                 self.assertEqual(out.get(key), env[key], (word, key))
@@ -647,7 +651,8 @@ class NestedPhosphorUnitTests(unittest.TestCase):
         self.assertEqual(env["QT_OK"], "1")
         self.assertEqual((env["XDG_DATA_DIRS"], env["XDG_CONFIG_DIRS"]), ("/usr/share", "/etc/xdg"))
         # Without account words in the state, prepare_launch takes host_identity_words, with the host name
-        bare = {"session_dir": "/run/user/1000/s", "identity": {k: v for k, v in state["identity"].items() if k != "account_words"}}
+        bare = {"session_dir": session,
+                "identity": {k: v for k, v in state["identity"].items() if k != "account_words"}}
         with mock.patch.object(np.socket, "gethostname", return_value="my-box"):
             _cmd, out = np.prepare_launch(bare, ["/usr/bin/true"], {"QT_A": "root@my-box", "QT_B": "1"})
         self.assertEqual(out, {"QT_B": "1"})
