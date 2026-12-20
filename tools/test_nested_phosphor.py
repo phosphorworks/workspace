@@ -761,6 +761,11 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             # Outside the bwrap arguments (which bind the real checkout), nothing names the account.
             self.assertNotIn("someone", " ".join(cmd[cmd.index("--") :]) + " ".join(out.values()))
             self.assertEqual(text.count("someone"), 2)  # the source of the read-only bind, and the bus above
+            # A host folder whose name holds the account (a runner's /opt/runner-cache) stays out.
+            opt = root / "opt"
+            for entry in ("someone-cache", "tools"):
+                (opt / entry).mkdir(parents=True)
+            self.assertEqual(np._bind_entries(str(opt), (), ("someone",)), ["--bind", str(opt / "tools"), str(opt / "tools")])
             # With the host system bus, the sandbox shows the host's /run/dbus.
             host_cmd, _ = np.prepare_launch({**state, "system_bus": "host"}, [str(lambent)], {})
             self.assertNotIn(("--tmpfs", "/run/dbus"), list(zip(host_cmd, host_cmd[1:])))
