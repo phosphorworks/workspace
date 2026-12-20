@@ -61,6 +61,11 @@ build at the cap. Several sessions can work at the same time, so build slots lim
   results or edit code after it.
 - Run a measurement (a benchmark, a profile, a timing comparison) with `run-slot --exclusive <command>`. It takes
   both slots for the whole phase, so that no build of another session runs beside it and changes the numbers.
+- `run-slot --exclusive` does not own the GPU. It prints `run-slot: warning: GPU ...` when it starts with the
+  memory of a GPU 85% full or more. It prints the same when the memory in use changes by 4 GiB or more during the
+  run. A run is at risk mostly in the minutes after another process filled the memory. After a warning, repeat a
+  measurement that uses that GPU when the memory is steady for 5 minutes. Never stop the process that holds the
+  GPU.
 - Slot 1 is the lock file `~/.cache/phosphor-works-tmp/build.lock`, so a session that still runs
   `flock ~/.cache/phosphor-works-tmp/build.lock <command>` takes slot 1 only.
 - `run-slot --status` shows the command, the directory and the holder name of each slot, and each run that waits.

@@ -54,6 +54,11 @@ class Slots(unittest.TestCase):
         self.procs = []
         self.env = dict(os.environ, HOME=self.home, PHOSPHOR_BUILD_SLOTS='2')
         self.env.pop('RUN_SLOT_HOLDER', None)
+        # No case sees the GPUs of the machine. The GPU cases fill this directory.
+        self.drm = os.path.join(self.home, 'drm')
+        os.makedirs(self.drm)
+        self.env['RUN_SLOT_DRM'] = self.drm
+        self.env['RUN_SLOT_GPU_PERIOD'] = '0.2'
         if self.fake_scope:
             fake = os.path.join(self.home, 'bin')
             os.makedirs(fake)
@@ -104,6 +109,20 @@ class Slots(unittest.TestCase):
 
     def held(self, state):
         return [slot for slot in state['slots'] if slot['state'] == 'held']
+
+    def gpu(self, card, used, total=16 * 2**30):
+        """Writes the files of one GPU, as amdgpu shows them in /sys/class/drm."""
+        device = os.path.join(self.home, 'devices', f'0000:0{card}:00.0')
+        os.makedirs(device, exist_ok=True)
+        link = os.path.join(self.drm, f'card{card}')
+        os.makedirs(link, exist_ok=True)
+        if not os.path.islink(os.path.join(link, 'device')):
+            os.symlink(device, os.path.join(link, 'device'))
+        for name, value in (('mem_info_vram_used', used), ('mem_info_vram_total', total)):
+            # A watcher never reads a file that is half written.
+            with open(os.path.join(device, name + '.new'), 'w', encoding='ascii') as f:
+                f.write(f'{value}\n')
+            os.replace(os.path.join(device, name + '.new'), os.path.join(device, name))
 
 
 class LockCases(Slots):
@@ -302,6 +321,144 @@ class LockCases(Slots):
         state = self.until(lambda s: len(self.held(s)) == 2 and not s['waiters'],
                            'the exclusive run did not take the slots')
         self.assertEqual({slot['pid'] for slot in state['slots']}, {measure.pid})
+
+    def test_an_exclusive_run_warns_about_a_gpu_whose_memory_is_full_at_the_start(self):
+        self.gpu(1, used=15 * 2**30)
+        self.gpu(2, used=13 * 2**30)
+        # A connector is no card, whatever it holds. This one has a full memory of its own.
+        self.gpu(9, used=15 * 2**30)
+        os.rename(os.path.join(self.drm, 'card9'), os.path.join(self.drm, 'card1-DP-1'))
+        result = self.tool('--exclusive', 'sleep', '0.5')
+        self.assertEqual((result.returncode, result.stdout), (0, ''), result.stderr)
+        self.assertEqual(result.stderr, 'run-slot: warning: GPU 0000:01:00.0: its memory is 93% full '
+                         f'(15.0 of 16.0 GiB). {rs.GPU_ADVICE}\n')
+
+    def test_a_run_that_is_not_exclusive_does_not_look_at_the_gpus(self):
+        self.gpu(1, used=15 * 2**30)
+        result = self.tool('sleep', '0.2')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+
+    def exclusive(self, *command):
+        run = subprocess.Popen([sys.executable, '-I', RUN_SLOT, '--exclusive', *command], env=self.env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.procs.append(run)
+        self.addCleanup(run.stderr.close)
+        return run
+
+    def test_an_exclusive_run_warns_when_the_memory_in_use_changes_much_while_it_runs(self):
+        self.gpu(1, used=15 * 2**30)
+        self.gpu(2, used=2**30)
+        self.gpu(3, used=2**30)
+        run = self.exclusive('sleep', '2')
+        # The warning of card 1 is the end of the first look. So the later looks see what follows.
+        self.assertIn('GPU 0000:01:00.0: its memory is 93% full', run.stderr.readline())
+        self.gpu(1, used=3 * 2**30)  # A model goes.
+        self.gpu(2, used=14 * 2**30)  # A model comes.
+        self.gpu(3, used=3 * 2**30)  # The load of the command itself.
+        self.assertRegex(run.stderr.readline(),
+                         r'GPU 0000:01:00\.0: its memory in use changed from 15\.0 to 3\.0 GiB '
+                         r'at \d\d:\d\d:\d\d\. ' + rs.GPU_ADVICE)
+        self.assertIn('GPU 0000:02:00.0: its memory in use changed from 1.0 to 14.0 GiB', run.stderr.readline())
+        # Memory that stays full gives no second warning.
+        self.assertEqual(run.stderr.read(), '')
+        self.assertEqual(run.wait(timeout=10), 0)
+
+    def test_a_slow_load_gives_one_warning_for_each_step(self):
+        total, base, lines = 16 * 2**30, {}, []
+        for used in (1, 3, 5, 7, 8, 9, 10):
+            lines += rs.gpu_warnings(base, {'gpu': (used * 2**30, total)})
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn('GPU gpu: its memory in use changed from 1.0 to 5.0 GiB', lines[0])
+        self.assertIn('GPU gpu: its memory in use changed from 5.0 to 9.0 GiB', lines[1])
+        self.assertEqual(base, {'gpu': 9 * 2**30})
+        # A GPU that appears later gets a value to compare with, and no warning for a full memory.
+        self.assertEqual(rs.gpu_warnings(base, {'new': (15 * 2**30, total)}), [])
+        self.assertEqual(base['new'], 15 * 2**30)
+
+    def test_a_period_that_is_no_number_stops_the_run(self):
+        self.gpu(1, used=2**30)
+        for value in ('often', 'inf', 'nan'):
+            self.env['RUN_SLOT_GPU_PERIOD'] = value
+            result = self.tool('--exclusive', 'true')
+            self.assertEqual(result.returncode, 1, value)
+            self.assertIn('RUN_SLOT_GPU_PERIOD is not a number', result.stderr)
+        self.assertEqual(self.held(self.status()), [])
+
+    def test_a_caller_that_ignores_sigchld_still_runs(self):
+        self.gpu(1, used=15 * 2**30)
+        ignore = ('import os, signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); '
+                  'os.execv(sys.argv[1], sys.argv[1:])')
+        result = subprocess.run([sys.executable, '-I', '-c', ignore, sys.executable, '-I', RUN_SLOT,
+                                 '--exclusive', 'sleep', '0.3'],
+                                env=self.env, capture_output=True, text=True, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count('warning'), 1, result.stderr)
+
+    def watchers(self):
+        """The pids of the processes that run run-slot and are not in self.procs: the GPU watchers."""
+        mine, found = {proc.pid for proc in self.procs}, []
+        for pid in filter(str.isdigit, os.listdir('/proc')):
+            try:
+                with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                    words = f.read().split(b'\0')
+                with open(f'/proc/{pid}/environ', 'rb') as f:
+                    home = f'HOME={self.home}'.encode() in f.read().split(b'\0')
+            except OSError:
+                continue
+            if home and RUN_SLOT.encode() in words and int(pid) not in mine:
+                found.append(int(pid))
+        return found
+
+    def test_the_gpu_watcher_holds_no_lock_and_is_no_child_of_the_command(self):
+        self.gpu(1, used=15 * 2**30)
+        run = self.exclusive('sleep', '60')
+        self.assertIn('93% full', run.stderr.readline())
+        self.until(lambda s: len(self.held(s)) == 2, 'the exclusive run does not hold both slots')
+        watchers = self.watchers()
+        self.assertEqual(len(watchers), 1, watchers)
+        with open(f'/proc/{watchers[0]}/stat', encoding='ascii') as f:
+            parent = int(f.read().rsplit(')', 1)[1].split()[1])
+        self.assertNotEqual(parent, run.pid)
+        for name in ('build.lock', 'build.lock.2', 'build-gate.lock'):
+            self.assertTrue(os.path.exists(os.path.join(self.dir, name)), name)
+            self.assertFalse(rs.has_open(watchers[0], os.path.join(self.dir, name)), name)
+        self.assertTrue(rs.has_open(run.pid, os.path.join(self.dir, 'build.lock')))
+        run.send_signal(signal.SIGTERM)
+        run.wait(timeout=10)
+        end = time.monotonic() + 10
+        while self.watchers() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertEqual(self.watchers(), [])
+
+    def test_a_command_that_waits_for_all_its_children_ends(self):
+        # A watcher that is a child of the command lives until the command ends. So this never ends.
+        self.gpu(1, used=2**30)
+        code = 'import os\ntry:\n    while True:\n        os.wait()\nexcept ChildProcessError:\n    pass\n'
+        result = self.tool('--exclusive', sys.executable, '-I', '-c', code)
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual(self.held(self.status()), [])
+
+    def test_a_run_goes_on_when_the_watcher_died(self):
+        self.gpu(1, used=2**30)
+        # The reader of the pipe is gone. The write gives EPIPE, and the run still reaches the exec.
+        before = set(os.listdir('/proc/self/fd'))
+        self.addCleanup(lambda: [os.close(int(fd)) for fd in set(os.listdir('/proc/self/fd')) - before
+                                 if os.path.exists(f'/proc/self/fd/{fd}')])
+        ready, go = os.pipe()
+        os.close(ready)
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(rs, 'watch_gpus', return_value=go), \
+                mock.patch.object(rs.signal, 'signal'), \
+                mock.patch.object(rs.os, 'execvp', side_effect=OSError('reached the exec')):
+            with self.assertRaises(SystemExit) as stop:
+                rs.run(['true'], True)
+        self.assertIn('reached the exec', str(stop.exception))
+
+    def test_a_fork_that_fails_gives_no_watcher(self):
+        self.gpu(1, used=2**30)
+        before = set(os.listdir('/proc/self/fd'))
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(rs.os, 'fork', side_effect=OSError('no')):
+            self.assertIsNone(rs.watch_gpus())
+        self.assertEqual(set(os.listdir('/proc/self/fd')), before)
 
     def test_arguments(self):
         self.assertEqual(self.tool().returncode, 2)
