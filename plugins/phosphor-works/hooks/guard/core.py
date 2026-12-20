@@ -16,12 +16,15 @@ backquotes outside quotes, and each one is tokenized with its quotes removed. Th
 backquotes are read too, nested ones included, and so is the script of `bash -c` (also `bash -lc`), `sh -c`,
 `zsh -c`, `dash -c` and `eval`. The words in front of a command (VAR=value, env, timeout, nice, nohup, sudo,
 systemd-run...) are skipped, and the variables that they set are kept for the rules that look at the environment.
-A nested shell inherits the variables and wrappers of the command that starts it.
+A nested shell inherits the variables and wrappers of the command that starts it. One shape of cd moves the git
+checks to its directory, `cd DIR && ...`. DIR is written out, or built from variables that the line set earlier.
+Every other cd keeps the directories before it too (see Guard.track_places).
 
 The core holds no application names: the messages and the paths that differ come from the CONFIG of the
 repository module (repos/<name>.py), which may also have a check() for rules that are too behavioral for config.
 """
 
+import glob
 import os
 import re
 import shlex
@@ -55,10 +58,14 @@ WRAPPER_VALUES = {
 # Debuggers that start the program after these words: gdb --args PROGRAM, lldb -- PROGRAM, rr record PROGRAM
 DEBUGGER_STARTS = {'gdb': '--args', 'lldb': '--', 'rr': 'record'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash'}
+# Words of compound commands: the guard does not follow which of the commands in them run
+KEYWORDS = set('if then else elif fi while until do done for select case esac function { } ! coproc'.split())
 KILL_BY_NAME = {'pkill', 'killall', 'killall5', 'skill'}
 PRIVILEGED = {'sudo', 'sudoedit', 'doas', 'su', 'pkexec', 'run0'}
 INSTALL_TARGET = re.compile(r'^install(/(strip|local|fast))?$')
 TEMPORARY = ('/tmp/', '/var/tmp/')
+# The largest git add --pathspec-from-file list that the guard reads (1 MiB). A larger list is broad.
+PATHSPEC_FILE_LIMIT = 1 << 20
 # A directory the guard cannot know before the shell runs: $(...), $VAR, a backquote command, cd -, GIT_DIR
 UNKNOWN = object()
 EDIT_TOOLS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
@@ -75,10 +82,19 @@ class Command:
     """One simple command: its environment changes (('set', NAME, VALUE), ('unset', NAME) or ('clear',)), the
     wrappers in front of it, the directories that its wrappers run it in, its command word and its arguments."""
 
-    __slots__ = ('env', 'wrappers', 'chdirs', 'word', 'args')
+    __slots__ = ('env', 'wrappers', 'chdirs', 'word', 'args', 'nested', 'before', 'after')
 
-    def __init__(self, env, wrappers, chdirs, word, args):
+    def __init__(self, env, wrappers, chdirs, word, args, nested=False, before='', after=''):
         self.env, self.wrappers, self.chdirs, self.word, self.args = env, wrappers, chdirs, word, args
+        self.nested = nested  # in parentheses, a $(...) or a pipeline
+        # The separators before and after the command, without newlines. '' is the start or end of the line.
+        # A newline alone is ';'. Others are '&&', '||', or text such as '|', '&', '(' and ';;'.
+        self.before, self.after = before, after
+
+    def like(self, **changes):
+        """A copy with CHANGES."""
+        fields = {name: getattr(self, name) for name in self.__slots__}
+        return Command(**{**fields, **changes})
 
     def sets(self, name):
         """Whether this command's own words (or the shell that runs it) set NAME."""
@@ -103,7 +119,36 @@ def strip_heredocs(command):
     return ''.join(out)
 
 
+def redirections(command):
+    """COMMAND with each redirection operator that holds a separator character written without that character.
+    &> and &>> become > and >>, >| becomes >, and >& and <& become > and <. Then `2>&1` and `&>FILE` do not
+    read as a command sent to the background. Quoted text stays as it is."""
+    out, i, quote = [], 0, ''
+    while i < len(command):
+        ch = command[i]
+        if ch == '\\' and quote != "'":
+            out.append(command[i : i + 2])
+            i += 2
+            continue
+        if ch in '\'"' and quote in ('', ch):
+            quote = '' if quote else ch
+        elif not quote:
+            for old, new in (('&>>', ' >>'), ('&>', ' >'), ('>|', '>'), ('>&', '>'), ('<&', '<')):
+                if command.startswith(old, i):
+                    out.append(new)
+                    i += len(old)
+                    break
+            else:
+                old = None
+            if old:
+                continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
 def tokens(command):
+    command = redirections(command)
     lex = shlex.shlex(command, posix=True, punctuation_chars=SEPARATORS)
     lex.whitespace = ' \t\r'
     lex.whitespace_split = True
@@ -162,20 +207,41 @@ def simple_commands(command):
     """Every simple command (a Command) in a command line, including the ones in a command substitution. A
     substitution inside single quotes or a comment is text, as in the shell."""
     command = strip_heredocs(command)
-    lines, pending = [], [command]
+    lines, pending = [], [(command, False)]
     while pending:
-        line, bodies = without_substitutions(pending.pop())
-        lines.append(line)
-        pending += bodies
-    for line in lines:
-        words = []
-        for tok in tokens(line) + [';']:
-            if tok and all(ch in SEPARATORS for ch in tok):
-                if words:
-                    yield split_wrappers(words)
-                words = []
-            else:
+        text, nested = pending.pop()
+        line, bodies = without_substitutions(text)
+        lines.append((line, nested))
+        pending += [(body, True) for body in bodies]
+    for line, nested in lines:
+        words, depth, start, pending, between = [], 0, 0, None, []
+        for tok in tokens(line) + [None]:
+            if tok is not None and not all(ch in SEPARATORS for ch in tok):
+                if not words:  # a command starts: the separators since the last one end that one
+                    raw = ''.join(between)
+                    separator = raw.replace('\n', '') or (';' if '\n' in raw and pending else '')
+                    if pending:
+                        yield finish(pending, separator)
+                    pending, between, start = (None, separator), [], depth
                 words.append(tok)
+                continue
+            if words:
+                pending, words = (split_wrappers(words), pending[1], nested or start > 0), []
+            if tok is None:
+                raw = ''.join(between)
+                if pending and pending[0]:
+                    yield finish(pending, raw.replace('\n', '') or (';' if '\n' in raw else ''))
+            else:
+                between.append(tok)
+                depth = max(0, depth + tok.count('(') - tok.count(')'))
+
+
+def finish(pending, after):
+    """The Command of a simple command, with the separators around it."""
+    cmd, before, nested = pending
+    piped = any('|' in t and '||' not in t for t in (before, after))  # a pipeline runs in subshells
+    cmd.nested, cmd.before, cmd.after = nested or piped, before, after
+    return cmd
 
 
 def split_wrappers(words):
@@ -184,8 +250,11 @@ def split_wrappers(words):
     while i < len(words):
         w = words[i]
         name = os.path.basename(w)
-        if m := re.match(r'^([A-Za-z_][A-Za-z0-9_]*)=(.*)$', w, re.S):
-            env.append(('set', m.group(1), m.group(2)))
+        if m := re.match(r'^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$', w, re.S):
+            if m.group(2):  # NAME+=value appends NAME's value and value. ('set', NAME, VALUE, 'append')
+                env.append(('set', m.group(1), '${%s}%s' % (m.group(1), m.group(3)), 'append'))
+            else:
+                env.append(('set', m.group(1), m.group(3)))
             if m.group(1) in ('GIT_DIR', 'GIT_WORK_TREE'):
                 chdirs.append('$')  # git then runs elsewhere
             i += 1
@@ -264,16 +333,43 @@ def shell_script(cmd):
 
 # Directories
 
-def resolve(base, target):
-    """Where `cd TARGET` from BASE lands, or UNKNOWN when the shell decides (expansions, cd -)."""
-    if base is UNKNOWN or '$' in target or '`' in target or target == '-':
+def expand(text, variables):
+    """TEXT with each $NAME and ${NAME} replaced by its value in VARIABLES (the variables that a plain assignment
+    set earlier in the command line), or None when any other expansion is left: the shell decides it."""
+    def value(m):
+        found = (variables or {}).get(m.group(1) or m.group(2))
+        if found is None:
+            raise LookupError
+        return found
+    try:
+        text = re.sub(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))', value, text)
+    except LookupError:
+        return None
+    return None if '$' in text or '`' in text else text
+
+
+def target_path(base, target, variables=None):
+    """The absolute path that `cd TARGET` from BASE names, or UNKNOWN when the shell decides. The shell decides an
+    expansion that is not a variable of the command line, a glob or {a,b}, cd -, cd -N and cd +N. The directory
+    need not exist."""
+    target = expand(target, variables) if base is not UNKNOWN and target != '-' else None
+    # A glob or a brace expansion (the guard cannot tell a quoted one), and -N or +N of the directory stack, are
+    # the shell's to decide
+    if target is None or any(ch in target for ch in '*?[{') or re.fullmatch(r'[-+][0-9]+', target):
         return UNKNOWN
-    path = os.path.abspath(os.path.join(base, os.path.expanduser(target)))
-    # A cd that fails leaves the shell where it was, which is kept; a directory that mkdir made earlier in the
-    # command belongs to the repository of its nearest existing parent.
-    while path != '/' and not os.path.isdir(path):
-        path = os.path.dirname(path)
-    return path
+    return os.path.abspath(os.path.join(base, os.path.expanduser(target)))
+
+
+def resolve(base, target, variables=None):
+    """Where `cd TARGET` from BASE lands: target_path, or its nearest existing parent. A directory that mkdir made
+    earlier in the command belongs to the repository of its nearest existing parent. A glob that matches one
+    directory lands there, and any other glob is UNKNOWN."""
+    path = target_path(base, target, variables)
+    if path is UNKNOWN and base is not UNKNOWN and any(ch in target for ch in '*?['):
+        pattern = expand(target, variables)
+        found = glob.glob(os.path.join(base, os.path.expanduser(pattern))) if pattern is not None else []
+        return os.path.abspath(found[0]) if len(found) == 1 and os.path.isdir(found[0]) else UNKNOWN
+    return path if path is UNKNOWN else existing_dir(path)
 
 
 def main_checkout(repo):
@@ -338,16 +434,36 @@ def git_subcommand(args):
     return (args[i], args[i + 1 :]) if i < len(args) else ('', [])
 
 
-def git_directory(args, cwd):
+def git_directory(args, cwd, variables=None):
     """The directory git runs in: CWD, then its own -C options (they stack, like cd)."""
     directory, i = cwd, 0
     while i < len(args) and args[i].startswith('-'):
         if args[i] == '-C' and i + 1 < len(args):
-            directory = resolve(directory, args[i + 1])
+            directory = resolve(directory, args[i + 1], variables)
         elif args[i].startswith(('--git-dir', '--work-tree')):
             directory = UNKNOWN
         i += 1 + (args[i] in GIT_VALUE_OPTIONS)
     return directory
+
+
+def mentions(line, name):
+    """How many words of the command LINE name the file NAME (its base name, as a whole word). The words include
+    the values of the line's assignments. The text of a here-document and the message of git commit, tag, merge,
+    stash or notes (-m, --message) do not count."""
+    pattern = re.compile(r'(?<![\w.-])%s(?![\w.-])' % re.escape(name))
+    count = 0
+    for cmd in simple_commands(line):
+        message = cmd.word == 'git' and git_subcommand(cmd.args)[0] in ('commit', 'tag', 'merge', 'stash', 'notes')
+        skip = False
+        count += sum(len(pattern.findall(str(c[2]))) for c in cmd.env if c[0] == 'set')
+        for a in [cmd.word, *cmd.args]:
+            if skip:
+                skip = False
+            elif message and a in ('-m', '--message'):
+                skip = True
+            elif not (message and (a.startswith('--message=') or re.match(r'^-[A-Za-z]*m.', a))):
+                count += len(pattern.findall(a))
+    return count
 
 
 def current_branch(directory):
@@ -370,7 +486,9 @@ MESSAGES = {
                      '(bug, enhancement, documentation or decision): gh issue create -R phosphorworks/workspace '
                      '--label "repo: NAME" --label enhancement. Add an area label and the milestone where they fit. '
                      'See "Issues" in claude/conventions.md.'),
-    'broad': 'Stage files by name (git add path...), not with -A, -u, ., *, :/ or commit -a.',
+    'broad': ('Stage files by name: git add path..., or --pathspec-from-file=FILE with one name on each line. '
+              'Do not use -A, -u, ., *, :/ or commit -a. Do not give a pathspec list that the guard cannot read, '
+              'such as standard input or a $VAR file name.'),
     'push': ('Do not force-push with --force, -f, a +refspec or --mirror. To update your own pull request branch '
              'after a rebase onto origin/main, use git push --force-with-lease origin BRANCH. Never force-push main.'),
     'push_main': ('Never push to main. Push a branch and open a pull request. Merge your pull request through '
@@ -394,6 +512,12 @@ MESSAGES = {
                       'session changes it. Work in a worktree of your own: workspace/tools/change start NAME {name} '
                       '(then tools/change path NAME), or git -C {top} worktree add ../.worktrees/NAME/{name} -b NAME '
                       'origin/main.'),
+    'pathspec_file': ('git add --pathspec-from-file reads a file that does not exist yet, or that another part of '
+                      'this command names. The guard reads the file before the command runs. So write the file in '
+                      'an earlier command, and then run git add.'),
+    'uncertain_cd': ('git may still run in a directory that this command was in before a cd. A cd moves the '
+                     'check only in this shape: cd DIR && git add a.txt && git commit. The cd starts the command '
+                     'or follows a ; or a newline. && or a pipe joins the commands after it. Or use git -C DIR.'),
     'sibling': ('{path} is in {name}, which changes only through its own branch and pull request. Tell the user '
                 'what it needs and why.'),
     'generated': '{rel} is generated. Change its source, then run: {command}',
@@ -441,11 +565,19 @@ def configure(config):
 
 
 class Scope:
-    """One shell: the directories a later git may run in, the state that a repository's check keeps across the
-    commands of the line, and the environment changes and wrappers that its commands inherit."""
+    """One shell and what the guard knows of it.
 
-    def __init__(self, places, state=None, env=(), wrappers=()):
+    - places: the directories a later git may run in. It only grows, so it holds every directory of the line.
+    - chain: the directory of a `cd DIR && ...` chain while its commands run, else None (Guard.track_places).
+    - state: what a repository's check keeps across the commands of the line.
+    - env and wrappers: the environment changes and wrappers that its commands inherit.
+    - variables: the values of plain assignments (NAME=value, export NAME=value).
+    - line: the whole command line."""
+
+    def __init__(self, places, state=None, env=(), wrappers=(), variables=None, line=''):
         self.places, self.state, self.env, self.wrappers = places, dict(state or {}), list(env), list(wrappers)
+        self.variables, self.line = dict(variables or {}), line
+        self.chain, self.after_exit, self.compound, self.readonly = None, False, False, set()
 
 
 class Guard:
@@ -525,9 +657,10 @@ class Guard:
         """The message that blocks the shell command COMMAND, or None. CWD is a directory or a list of them."""
         if scope is None:
             self.cwd = cwd if isinstance(cwd, str) else None
-            scope = Scope(list(cwd) if isinstance(cwd, list) else [cwd or os.getcwd()])
-        cmds = [Command(scope.env + c.env, scope.wrappers + c.wrappers, c.chdirs, c.word, c.args)
-                for c in simple_commands(command)]
+            scope = Scope(list(cwd) if isinstance(cwd, list) else [cwd or os.getcwd()], line=command)
+        cmds = [c.like(env=scope.env + c.env, wrappers=scope.wrappers + c.wrappers) for c in simple_commands(command)]
+        # if, while, for, case, { }, a function: the guard does not follow which of their commands run
+        scope.compound = any(c.word in KEYWORDS or KEYWORDS & set(c.wrappers) for c in cmds)
         words, kills = set(), False
         k = 0
         while k < len(cmds):
@@ -540,17 +673,19 @@ class Guard:
                     rest = [a for a in rest if not a.startswith('-')][:1] + rest[1:]
                 if rest:
                     inner = split_wrappers(rest)
-                    cmds.append(Command(cmd.env + inner.env, cmd.wrappers + [cmd.word] + inner.wrappers,
-                                        cmd.chdirs + inner.chdirs, inner.word, inner.args))
-            self.track_places(cmd, scope)
+                    cmds.append(cmd.like(env=cmd.env + inner.env, wrappers=cmd.wrappers + [cmd.word] + inner.wrappers,
+                                         chdirs=cmd.chdirs + inner.chdirs, word=inner.word, args=inner.args,
+                                         before='(', after=')'))
+            self.track_places(cmd, scope, cmds[k] if k < len(cmds) else None)
             words.add(cmd.word)
             # kill with PIDs that the shell fills in, or that xargs reads: not kill with numbers
             kills |= cmd.word == 'kill' and ('xargs' in cmd.wrappers or any('$' in a or '`' in a for a in cmd.args))
             if message := self.check_command(cmd, scope):
                 return message
+            self.end_chain(cmd, scope, cmds[k] if k < len(cmds) else None)
             script = shell_script(cmd)
             if script is not None:
-                inner = Scope(list(scope.places), scope.state, cmd.env, cmd.wrappers)
+                inner = Scope(list(scope.places), scope.state, cmd.env, cmd.wrappers, scope.variables, scope.line)
                 if message := self.bash(script, scope=inner):
                     return message
         # kill $(pgrep ...), pgrep ... | xargs kill, a loop over pidof
@@ -558,21 +693,107 @@ class Guard:
             return self.message('pgrep_kill')
         return None
 
-    def track_places(self, cmd, scope):
-        """Add every directory a later git may run in: each cd, pushd and env -C target, and UNKNOWN after a
-        GIT_DIR or GIT_WORK_TREE. A cd in a subshell or a failed cd leaves the start in place, so all of them are
-        kept, not only the last."""
+    def track_places(self, cmd, scope, following=None):
+        """Follow the directories a later git may run in. FOLLOWING is the next command of the line.
+
+        Every cd, pushd, env -C, GIT_DIR and GIT_WORK_TREE adds its directory (or UNKNOWN) to scope.places.
+        Nothing leaves it, because a cd may fail, run in a subshell or be undone by popd or cd -. One shape moves
+        the checks instead: the chain `cd DIR && CMD && CMD...`. Its cd starts the line, or follows a ; or a
+        newline. DIR is written out, or built from variables that the line set earlier. If the cd fails, the &&
+        chain stops. So while the chain runs, git runs in DIR (scope.chain).
+        - `cd DIR || exit` also moves the commands after it that ; or a newline joins. (A top-level return does
+          not stop a bash script, so it does not count.)
+        - A pipeline in the chain keeps it. Its commands run in subshells, except the last one in zsh, which
+          runs in the current shell. If that one moves, the chain ends.
+        - Another separator ends the chain. So do cd, pushd, popd, env -C, source, . and eval.
+        - A line with if, while, for, case, { } or a function has no chain.
+        The script of bash -c starts from scope.places."""
+        self.track_chain(cmd, scope, following)
+        self.track_variables(cmd, scope)
         targets = list(cmd.chdirs)
-        if cmd.word in ('cd', 'pushd'):
-            operands = [a for a in cmd.args if not a.startswith('-') or a == '-']
-            targets += operands[:1] or ['~']
+        if cmd.word in ('cd', 'pushd', 'popd'):
+            operands = [a for a in cmd.args if not a.startswith('-') or re.fullmatch(r'-[0-9]*', a)]
+            # bare pushd and popd go back to an earlier directory, which the guard does not know
+            targets += operands[:1] or (['~'] if cmd.word == 'cd' else ['-'])
+            scope.state['uncertain_cd'] = True
         if cmd.word == 'export' and any(a.startswith(('GIT_DIR=', 'GIT_WORK_TREE=')) for a in cmd.args):
             targets.append('$')
-        places = scope.places + [resolve(place, t) for t in targets for place in scope.places]
+        places = scope.places + [resolve(place, t, scope.variables) for t in targets for place in scope.places]
         places = list(dict.fromkeys(places))
         if len(places) > 16:  # many cds: the guard stops guessing
             places = places[:16] + [UNKNOWN]
         scope.places = places
+
+    @staticmethod
+    def track_chain(cmd, scope, following):
+        """Start scope.chain at a `cd DIR && ...`, or end it at a command that changes the directory, before CMD is
+        checked (see track_places)."""
+        operands = [a for a in cmd.args if not a.startswith('-') or re.fullmatch(r'-[0-9]*', a)]
+        target = (operands[:1] or ['~'])[0] if cmd.word == 'cd' else None
+        exits = following is not None and following.word == 'exit' and following.before == '||'
+        if (target is not None and cmd.before in ('', ';') and (cmd.after == '&&' or (cmd.after == '||' and exits))
+                and not (cmd.nested or cmd.chdirs or scope.compound) and not re.fullmatch(r'\$\{?OLDPWD\}?', target)):
+            moved = [target_path(place, target, scope.variables) for place in scope.places]
+            if UNKNOWN not in moved:
+                scope.chain, scope.after_exit = list(dict.fromkeys(existing_dir(p) for p in moved)), False
+                return
+        moves = cmd.word in ('cd', 'pushd', 'popd', 'source', '.', 'eval') or cmd.chdirs
+        if moves or (cmd.word == 'export' and any(a.startswith(('GIT_DIR=', 'GIT_WORK_TREE=')) for a in cmd.args)):
+            scope.chain = None
+
+    @staticmethod
+    def end_chain(cmd, scope, following):
+        """End scope.chain after CMD unless the separator after CMD keeps the chain going (see track_places)."""
+        if scope.chain is None:
+            return
+        exits = following is not None and following.word == 'exit' and following.before == '||'
+        if cmd.word == 'exit' and cmd.before == '||':
+            scope.after_exit = cmd.after in ('', ';', '&&')
+            keep = scope.after_exit
+        else:
+            # A pipeline keeps the chain. Its commands run in subshells, except the last one in zsh, which runs
+            # in this shell. track_chain ends the chain if that one moves.
+            keep = cmd.after in ('&&', '|', '|&') or (cmd.word == 'cd' and cmd.after == '||' and exits)
+            keep = keep or (scope.after_exit and cmd.after in ('', ';'))
+        if not keep:
+            scope.chain, scope.after_exit = None, False
+
+    @staticmethod
+    def track_variables(cmd, scope):
+        """Record a plain assignment (NAME=value alone, or after export, declare, local, readonly or typeset), with
+        the variables in its value expanded. A value that the guard cannot expand is unknown (None). These also
+        make the variable unknown:
+        - an assignment that may run or not (after && or ||, in a subshell, in an if), and NAME+=value;
+        - declare, typeset, local or export with an option (-n makes a reference, for example);
+        - an assignment to a read-only name (the shell stops the line there);
+        - read, unset, mapfile, getopts, printf -v, let, and ${NAME:=value} of NAME;
+        - eval, source and . (every variable)."""
+        name_re = r'[A-Za-z_][A-Za-z0-9_]*'
+        assignments = []
+        if not cmd.word:
+            assignments = [(c[1], None if len(c) > 3 else c[2]) for c in cmd.env[len(scope.env) :] if c[0] == 'set']
+        elif cmd.word in ('export', 'declare', 'local', 'readonly', 'typeset'):
+            flags = ''.join(a[1:] for a in cmd.args if a[:1] in '-+' and len(a) > 1)
+            named = [(re.match(name_re, a).group(0), a) for a in cmd.args if re.match(name_re + r'(\+?=|$)', a)]
+            for name, word in named:
+                if '=' not in word and not flags:  # export NAME keeps the value
+                    continue
+                plain = '=' in word and not word.split('=', 1)[0].endswith('+') and not flags
+                assignments.append((name, word.split('=', 1)[1] if plain else None))
+            if cmd.word == 'readonly' or 'r' in flags:
+                scope.readonly.update(name for name, _word in named)
+        elif cmd.word in ('read', 'unset', 'mapfile', 'readarray', 'getopts', 'printf'):
+            assignments = [(a, None) for a in cmd.args if re.fullmatch(name_re, a)]
+        elif cmd.word == 'let':
+            assignments = [(m.group(0), None) for a in cmd.args if (m := re.match(name_re, a))]
+        elif cmd.word in ('eval', 'source', '.'):
+            scope.variables = dict.fromkeys(scope.variables)
+        words = [cmd.word, *cmd.args, *(str(c[2]) for c in cmd.env if c[0] == 'set')]
+        assignments += [(m, None) for w in words for m in re.findall(r'\$\{(%s):?=' % name_re, w)]
+        sure = cmd.before in ('', ';') and cmd.after in ('', ';', '&&') and not (cmd.nested or scope.compound)
+        for name, value in assignments:
+            known = sure and value is not None and name not in scope.readonly
+            scope.variables[name] = expand(value, scope.variables) if known else None
 
     def check_command(self, cmd, scope):
         word, args = cmd.word, cmd.args
@@ -582,7 +803,8 @@ class Guard:
             return self.message('sudo')
         if self.is_install(cmd):
             return self.message('install')
-        if word == 'git' and (message := self.check_git(args, scope.places)):
+        places = scope.chain if scope.chain is not None else scope.places
+        if word == 'git' and (message := self.check_git(args, places, scope)):
             return message
         if word == 'gh' and self.unlabeled_workspace_issue(args, scope.places):
             return self.message('issue_labels')
@@ -651,9 +873,10 @@ class Guard:
             return any(INSTALL_TARGET.match(a) for a in args) and not self.temporary_destination(cmd)
         return False
 
-    def check_git(self, args, places):
+    def check_git(self, args, places, scope=None):
         sub, rest = git_subcommand(args)
-        directories = [git_directory(args, place) for place in places]
+        variables = scope.variables if scope else None
+        directories = [git_directory(args, place, variables) for place in places]
         if sub in GIT_WRITES:
             for d in directories:
                 if d is not UNKNOWN and (name := self.sibling(d)):
@@ -662,19 +885,33 @@ class Guard:
         if sub in MAIN_CHECKOUT_WRITES and not to_main:
             for d in directories:
                 if d is not UNKNOWN and (shared := suite_main_checkout(d)):
-                    return self.message('main_checkout', name=shared[0], top=shared[1])
+                    message = self.message('main_checkout', name=shared[0], top=shared[1])
+                    if scope and scope.chain is None and scope.state.get('uncertain_cd'):
+                        message += ' ' + self.message('uncertain_cd')
+                    return message
         if sub in ('add', 'stage'):
-            paths, broad, force = [], False, False
+            paths, broad, force, unwritten = [], False, False, False
+            nul = '--pathspec-file-nul' in rest
             for k, a in enumerate(rest):
                 if a == '--':
                     paths += rest[k + 1 :]
                     break
-                if a.startswith('-'):
+                if a == '--pathspec-from-file' or a.startswith('--pathspec-from-file='):
+                    listed = self.pathspec_file(a, rest[k + 1] if k + 1 < len(rest) else '', directories, nul,
+                                                scope.line if scope else '')
+                    broad |= listed is None
+                    unwritten |= listed is UNKNOWN
+                    paths += listed if isinstance(listed, list) else []
+                elif a.startswith('-'):
                     force |= a == '--force' or 'f' in short_flags(a)
-                    broad |= a in ('--all', '--update', '--no-ignore-removal') or a.startswith('--pathspec-from-file')
+                    broad |= a in ('--all', '--update', '--no-ignore-removal')
                     broad |= 'A' in short_flags(a) or 'u' in short_flags(a)
+                elif k and rest[k - 1] == '--pathspec-from-file':
+                    continue
                 else:
                     paths.append(a)
+            if unwritten:
+                return self.message('pathspec_file')
             if force or any(self.config['local_regex'].search(p) for p in paths):
                 return self.message('local')
             if broad or any(p in ('.', './', '..', '*', ':', ':/') or p.startswith((':/', ':(')) for p in paths):
@@ -701,6 +938,43 @@ class Guard:
                     return self.message('push')
             return self.pushes_main(rest, directories)
         return None
+
+    @staticmethod
+    def pathspec_file(option, following, directories, nul, line=''):
+        """The paths that `git add --pathspec-from-file=FILE` reads, so that they get the checks of paths on the
+        command line.
+
+        None (broad) when the guard cannot read them. FILE is - (standard input), a $VAR or not a regular file
+        (/dev/stdin, a FIFO). Or git may run in more than one directory, or in one the guard cannot tell. Or the
+        file is larger than the guard reads, or a line in it is quoted (git unquotes it).
+
+        UNKNOWN when FILE does not exist yet, or when another word of the command LINE names it. The guard
+        reads the file before the line runs, and a line that names it may write it (> FILE, tee, cp, mv,
+        sort -o). The text of a here-document and the message of -m or --message do not count."""
+        name = option.split('=', 1)[1] if '=' in option else following
+        if not name or name == '-' or '$' in name:
+            return None
+        if mentions(line, os.path.basename(name.rstrip('/')) or name) > 1:
+            return UNKNOWN
+        if not os.path.isabs(name):
+            known = list(dict.fromkeys(d for d in directories if d is not UNKNOWN))
+            if len(known) != 1 or UNKNOWN in directories:
+                return None
+            name = os.path.join(known[0], name)
+        name = os.path.abspath(name)
+        if not os.path.lexists(name):
+            return UNKNOWN
+        if not os.path.isfile(name) or os.path.getsize(name) > PATHSPEC_FILE_LIMIT:
+            return None
+        try:
+            with open(name, encoding='utf-8', errors='replace') as f:
+                text = f.read(PATHSPEC_FILE_LIMIT + 1)
+        except OSError:
+            return UNKNOWN
+        paths = [p.rstrip('\r') for p in text.split('\0' if nul else '\n') if p.strip()]
+        if len(text) > PATHSPEC_FILE_LIMIT or (not nul and any(p.lstrip().startswith('"') for p in paths)):
+            return None
+        return paths
 
     def pushes_main(self, rest, directories):
         """The refusal for `git push ARGS`, if it can update main: a refspec whose destination is main, --all, or no
