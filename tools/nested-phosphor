@@ -484,8 +484,9 @@ def library_dirs(binary: Path, suite_root: Path) -> list[Path]:
     return found
 
 
-def _bind_entries(parent: str, skip: tuple[str, ...]) -> list[str]:
-    """bwrap arguments that show each entry of the host directory parent at its own path, except skip."""
+def _bind_entries(parent: str, skip: tuple[str, ...], words: tuple[str, ...] = ()) -> list[str]:
+    """bwrap arguments that show each entry of the host directory parent at its own path, except skip. An entry
+    whose path holds one of words (the host account, as in /opt/<user>-cache) stays out too."""
     args: list[str] = []
     try:
         entries = sorted(os.listdir(parent))
@@ -493,7 +494,7 @@ def _bind_entries(parent: str, skip: tuple[str, ...]) -> list[str]:
         return args
     for entry in entries:
         path = os.path.join(parent, entry)
-        if entry in skip:
+        if entry in skip or any(w in path for w in words):
             continue
         if os.path.islink(path):
             args += ["--symlink", os.readlink(path), path]
@@ -510,6 +511,7 @@ def wrap_identity(state: dict[str, Any], cmd: list[str], binds: list[str] | None
     - /home is empty but for the private HOME at /home/<user>.
     - The suite checkout is at SANDBOX_SUITE (read-only), and every argument in it moves there. /opt holds that
       folder and the entries of the host's /opt.
+    - A host entry of /, /run or /opt whose path names the account stays out.
     - /tmp is the session's own tmp folder, the same in every process of the session.
     - /run/user holds only the session directory and the sockets that the session passes through.
     - /media, /mnt and /run/media are empty. /run/dbus is empty unless the session uses the host system bus.
@@ -541,12 +543,13 @@ def wrap_identity(state: dict[str, Any], cmd: list[str], binds: list[str] | None
     tmp_dir = session_dir / "tmp"
     tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     args = [identity["bwrap"]]
-    args += _bind_entries("/", ("home", "tmp", "opt", "run", "proc", "dev", "media", "mnt"))
-    args += _bind_entries("/run", ("user", "media") + (() if host_bus else ("dbus",)))
+    words = tuple(w for w in identity.get("account_words", []) if w)
+    args += _bind_entries("/", ("home", "tmp", "opt", "run", "proc", "dev", "media", "mnt"), words)
+    args += _bind_entries("/run", ("user", "media") + (() if host_bus else ("dbus",)), words)
     args += ["--dev-bind", "/dev", "/dev", "--bind", "/proc", "/proc", "--bind", str(tmp_dir), "/tmp"]
     args += ["--tmpfs", "/home", "--tmpfs", "/media", "--tmpfs", "/mnt", "--tmpfs", "/run/media"]
     args += [] if host_bus else ["--tmpfs", "/run/dbus"]
-    args += ["--tmpfs", "/opt"] + _bind_entries("/opt", (os.path.basename(SANDBOX_SUITE),))
+    args += ["--tmpfs", "/opt"] + _bind_entries("/opt", (os.path.basename(SANDBOX_SUITE),), words)
     args += ["--ro-bind", suite_root, SANDBOX_SUITE]
     args += ["--bind", str(session_dir), str(session_dir)]
     for path in dict.fromkeys(extra):
