@@ -768,7 +768,13 @@ class NestedPhosphorUnitTests(unittest.TestCase):
 
             proc = mock.Mock(pid=100)
             proc.poll.return_value = None
-            with mock.patch.object(np.subprocess, "Popen", return_value=proc), \
+            started: list[list[str]] = []
+
+            def popen(cmd: list[str], **_kw: Any) -> mock.Mock:
+                started.append(cmd)
+                return proc
+
+            with mock.patch.object(np.subprocess, "Popen", side_effect=popen), \
                     mock.patch.object(np, "_children", side_effect=children), \
                     mock.patch.object(np.os, "readlink", side_effect=lambda p: "other" if "101" in p else "own"), \
                     mock.patch.object(np, "_comm", side_effect=lambda pid: {102: "bwrap", 103: "sleep"}[pid]), \
@@ -776,6 +782,9 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 np.start_session_namespaces(state)
             self.assertEqual(len(polls), 5)  # a child that is not sleep is not ready
             self.assertEqual(state["namespaces"], {"pid": 101, "pid_start": 7})
+            # The holder runs the sleep that holder_sleep finds on PATH
+            self.assertEqual(started[0][started[0].index("--") + 1:],
+                             [np.holder_sleep(os.environ.get("PATH", "")), "infinity"])
             proc.poll.return_value = 1
             with mock.patch.object(np.subprocess, "Popen", return_value=proc), \
                     mock.patch.object(np, "stop_recorded_process"), mock.patch.object(np, "proc_start_time"):
@@ -783,8 +792,8 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                     with self.assertRaises(np.HarnessError) as caught:
                         np.start_session_namespaces(state)
             self.assertIn("bwrap: No permissions", str(caught.exception))
-            # The function resolves only the folder of sleep, and the holder must show it. A sleep that links to
-            # a program that does the work of each name (NixOS, busybox) keeps its name.
+            # The function resolves the folder and the target of sleep, and the holder must show both. The
+            # returned path keeps the name sleep, so a multicall program (NixOS, busybox) works.
             store = Path(tmp).resolve() / "store"
             (store / "coreutils" / "bin").mkdir(parents=True)
             (store / "coreutils" / "bin" / "coreutils").write_text("")
@@ -795,96 +804,130 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             (Path(tmp) / "home-bin" / "sleep").symlink_to(store / "coreutils" / "bin" / "sleep")
             (Path(tmp) / "other").mkdir()
             (Path(tmp) / "other" / "sleep").symlink_to("/usr/bin/sleep")
+            # A folder that the holder shows, with a sleep that links to a file that it does not show
+            (Path(tmp) / "outside").mkdir()
+            (Path(tmp) / "outside" / "sleep").write_text("")
+            (Path(tmp) / "outside" / "sleep").chmod(0o755)
+            (store / "leak" / "bin").mkdir(parents=True)
+            (store / "leak" / "bin" / "sleep").symlink_to(Path(tmp) / "outside" / "sleep")
+            # A folder named sleep is not a program
+            (store / "dir" / "bin" / "sleep").mkdir(parents=True)
             with mock.patch.object(np, "HOLDER_PATHS", [str(store)]):
-                # home-bin is not in the holder, and other/sleep links out of it: the next one counts
-                found = np.holder_sleep(f"relative:{tmp}/home-bin:{tmp}/other:{tmp}/sw")
+                # home-bin and other are not in the holder, leak/bin/sleep links out of it, and dir/bin/sleep is a
+                # folder. So sw counts.
+                folders = ["relative", f"{tmp}/home-bin", f"{store}/leak/bin", f"{store}/dir/bin", f"{tmp}/other", f"{tmp}/sw"]
+                found = np.holder_sleep(":".join(folders))
                 self.assertEqual(found, str(store / "coreutils" / "bin" / "sleep"))
-                with self.assertRaises(np.HarnessError):
-                    np.holder_sleep(f"{tmp}/home-bin")
-            self.assertEqual(os.path.basename(np.holder_sleep(f"{tmp}/home-bin:" + os.environ["PATH"])), "sleep")
+                for path in (f"{tmp}/home-bin", f"{store}/leak/bin", f"{store}/dir/bin"):
+                    with self.assertRaises(np.HarnessError):
+                        np.holder_sleep(path)
+            # On this host, a sleep link outside the holder does not count, and the result is below HOLDER_PATHS
+            found = np.holder_sleep(f"{tmp}/home-bin:" + os.environ.get("PATH", ""))
+            roots = [os.path.realpath(p) for p in np.HOLDER_PATHS]
+            self.assertTrue(any(np._below(os.path.dirname(found), root) for root in roots), found)
+            self.assertTrue(any(np._below(os.path.realpath(found), root) for root in roots), found)
 
     def test_holder_stop_is_short(self) -> None:
-        """PID 1 of a namespace ignores SIGTERM from outside it. The failure path of the holder start and the
-        cleanup of start stop the holder with SIGKILL in well under a second."""
+        """PID 1 of a namespace ignores SIGTERM from outside it. The failure path of the holder start, the
+        cleanup of start and stop each stop the holder with SIGKILL after HOLDER_STOP_WAIT. Each stop ends in
+        less than 2 s, and the default wait of 3 s does not."""
         code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"
 
-        def stubborn() -> subprocess.Popen[Any]:
+        def stops_in_time(stop: Any) -> None:
             proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, start_new_session=True)
-            proc.stdout.readline()  # it ignores SIGTERM from here on
-            return proc
-
-        with tempfile.TemporaryDirectory() as tmp:
-            state = {"session_dir": tmp, "identity": {"user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap",
-                                                      "suite_root": tmp, "account_words": []}}
-            proc = stubborn()
             try:
+                proc.stdout.readline()  # it ignores SIGTERM from here on
+                began = time.monotonic()
+                stop(proc)
+                self.assertLess(time.monotonic() - began, 2.0)
+                self.assertIsNotNone(proc.poll())
+            finally:
+                proc.kill()
+                proc.wait()
+                proc.stdout.close()
+
+        def failed_start(proc: subprocess.Popen[Any]) -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                state = {"session_dir": tmp, "identity": {"user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap",
+                                                          "suite_root": tmp, "account_words": []}}
                 with mock.patch.object(np.subprocess, "Popen", return_value=proc), \
                         mock.patch.object(np, "_children", return_value=[]):
-                    began = time.monotonic()
                     with self.assertRaises(np.HarnessError):
                         np.start_session_namespaces(state, timeout=0.1)
-                    self.assertLess(time.monotonic() - began, 1.0)
-                self.assertIsNotNone(proc.poll())
-            finally:
-                proc.kill()
-                proc.wait()
-                proc.stdout.close()
-            proc = stubborn()
-            try:
-                record = np.record_process(proc, name="sandbox", cmd=["x"], group=True)
-                began = time.monotonic()
-                np.stop_started([(record, proc)])
-                self.assertLess(time.monotonic() - began, 1.0)
-                self.assertIsNotNone(proc.poll())
-                proc2 = stubborn()
-                np.stop_state_processes({"processes": {"sandbox": np.record_process(proc2, name="sandbox", cmd=["x"],
-                                                                                     group=True)}})
-                self.assertIsNotNone(proc2.wait(timeout=1))
-                proc2.stdout.close()
-            finally:
-                proc.kill()
-                proc.wait()
-                proc.stdout.close()
+
+        def record(proc: subprocess.Popen[Any]) -> dict[str, Any]:
+            return np.record_process(proc, name="sandbox", cmd=["x"], group=True)
+
+        stops_in_time(failed_start)
+        stops_in_time(lambda proc: np.stop_started([(record(proc), proc)]))
+        stops_in_time(lambda proc: np.stop_state_processes({"processes": {"sandbox": record(proc)}}))
 
     def test_join_refuses_a_stopped_holder(self) -> None:
-        """A PID whose start time does not match is not the holder any more, so nothing joins it."""
+        """A PID whose start time does not match is not the holder any more, so nothing joins it. A join that
+        fails closes every descriptor that it opened."""
         start = np.proc_start_time(os.getpid())
-        before = sorted(os.listdir("/proc/self/fd"))
-        with contextlib.redirect_stderr(io.StringIO()):
-            np.join_session_namespaces([str(os.getpid()), str(start + 1), "/usr/bin/bwrap"])
-        self.assertEqual(sorted(os.listdir("/proc/self/fd")), before)  # the descriptors are closed again
-        with contextlib.redirect_stderr(io.StringIO()) as err, mock.patch.object(np.os, "execv") as execv:
-            self.assertEqual(np.join_session_namespaces([str(os.getpid()), str(start + 1), "/usr/bin/bwrap"]), 1)
-            self.assertEqual(np.join_session_namespaces(["999999999", "1", "/usr/bin/bwrap"]), 1)
-            execv.assert_not_called()
-            np.join_session_namespaces([str(os.getpid()), str(start), "/usr/bin/bwrap", "--userns", "{userns}",
-                                        "--pidns", "{pidns}", "--", "true"])
+        seen: list[tuple[list[str], dict[int, tuple[str, bool]]]] = []
+
+        def fake_execv(path: str, args: list[str]) -> None:
+            # Record what bwrap would get: the arguments, and the target of each descriptor below 10
+            held = {}
+            for fd in range(3, 10):
+                try:
+                    held[fd] = (os.readlink(f"/proc/self/fd/{fd}"), os.get_inheritable(fd))
+                except OSError:
+                    pass
+            seen.append((list(args), held))
+
+        def join(argv: list[str]) -> int:
+            before = sorted(os.listdir("/proc/self/fd"))
+            with mock.patch.object(np.os, "execv", side_effect=fake_execv):
+                result = np.join_session_namespaces(argv)
+            self.assertEqual(sorted(os.listdir("/proc/self/fd")), before, argv)  # nothing stays open
+            return result
+
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(join([str(os.getpid()), str(start + 1), "/usr/bin/bwrap"]), 1)
+            self.assertEqual(join(["999999999", "1", "/usr/bin/bwrap"]), 1)
+            self.assertEqual(join(["x"]), 1)
+            # The holder ends between the two opens
+            real_open = os.open
+            calls: list[str] = []
+
+            def second_open_fails(path: str, flags: int) -> int:
+                calls.append(path)
+                if len(calls) == 2:
+                    raise FileNotFoundError(path)
+                return real_open(path, flags)
+
+            with mock.patch.object(np.os, "open", side_effect=second_open_fails):
+                self.assertEqual(join([str(os.getpid()), str(start), "/usr/bin/bwrap"]), 1)
+            self.assertEqual(len(calls), 2)
+            # No free descriptor below 10
+            with mock.patch.object(np.os, "fstat"):
+                self.assertEqual(join([str(os.getpid()), str(start), "/usr/bin/bwrap"]), 1)
+            self.assertEqual(seen, [])
         self.assertIn("Start the session again", err.getvalue())
-        args = execv.call_args[0][1]
+        self.assertIn("no free file descriptor below 10", err.getvalue())
+
+        user, pid = os.readlink("/proc/self/ns/user"), os.readlink("/proc/self/ns/pid")
+        join([str(os.getpid()), str(start), "/usr/bin/bwrap", "--userns", "{userns}", "--pidns", "{pidns}", "--",
+              "true"])
+        args, held = seen.pop()
         self.assertEqual([args[0], args[1], args[3], args[5:]], ["/usr/bin/bwrap", "--userns", "--pidns", ["--", "true"]])
         fds = (int(args[2]), int(args[4]))
         self.assertTrue(all(3 <= fd < 10 for fd in fds), fds)  # a shell can close only these
-        self.assertEqual(os.readlink(f"/proc/self/fd/{fds[0]}"), os.readlink("/proc/self/ns/user"))
-        self.assertEqual(os.readlink(f"/proc/self/fd/{fds[1]}"), os.readlink("/proc/self/ns/pid"))
-        for fd in fds:
-            self.assertTrue(os.get_inheritable(fd))
-            os.close(fd)
-        # The closer gets the same numbers, in order, and a user argument with a placeholder in it stays the same
-        with mock.patch.object(np.os, "execv") as execv:
-            np.join_session_namespaces([str(os.getpid()), str(start), "/usr/bin/bwrap", "--userns", "{userns}",
-                                        "--pidns", "{pidns}", "--", "/bin/sh", "-c", np.CLOSER_SCRIPT, "sh",
-                                        "echo", 'x "${pidns}" {userns}', "{pidns}", "{userns}", np.CLOSER_SCRIPT])
-        args = execv.call_args[0][1]
+        self.assertEqual([held.get(fd) for fd in fds], [(user, True), (pid, True)])
+        # The closer gets the same numbers, in order. A user argument that holds a placeholder, or that is
+        # exactly a placeholder or the closer, stays the same.
+        join([str(os.getpid()), str(start), "/usr/bin/bwrap", "--userns", "{userns}", "--pidns", "{pidns}", "--",
+              "/bin/sh", "-c", np.CLOSER_SCRIPT, "sh",
+              "echo", 'x "${pidns}" {userns}', "{pidns}", "{userns}", np.CLOSER_SCRIPT])
+        args, held = seen.pop()
         script = args[args.index("-c") + 1]
         numbers = [int(w.split("<")[0]) for w in script.split()[1:3]]
         self.assertEqual(numbers, [int(args[2]), int(args[4])])
-        self.assertEqual(os.readlink(f"/proc/self/fd/{numbers[0]}"), os.readlink("/proc/self/ns/user"))
-        self.assertEqual(os.readlink(f"/proc/self/fd/{numbers[1]}"), os.readlink("/proc/self/ns/pid"))
+        self.assertEqual([held.get(n) for n in numbers], [(user, True), (pid, True)])
         self.assertEqual(args[-4:], ['x "${pidns}" {userns}', "{pidns}", "{userns}", np.CLOSER_SCRIPT])
-        for n in numbers:
-            os.close(n)
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(np.join_session_namespaces(["x"]), 1)
 
     def test_sandbox_bind_option(self) -> None:
         ctx = np.RepoContext(workspace_dir=Path("/w/workspace"), suite_root=Path("/w"), change_set=None)
