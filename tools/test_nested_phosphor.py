@@ -98,6 +98,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 "VSCODE_IPC_HOOK": "/tmp/vscode",
                 "LAMBENT_SOCKET": "/run/user/1000/lambent.sock",
                 "PHOSPHOR_SOCKET": "/run/user/1000/phosphor.sock",
+                "PHOSPHOR_VULKAN_VALIDATION": "1",
                 "PIPEWIRE_RUNTIME_DIR": "/run/user/1000",
                 "QT_QPA_PLATFORM": "xcb",
                 "QT_QPA_PLATFORMTHEME": "kde",
@@ -126,6 +127,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 "VSCODE_IPC_HOOK",
                 "LAMBENT_SOCKET",
                 "PHOSPHOR_SOCKET",
+                "PHOSPHOR_VULKAN_VALIDATION",
                 "PIPEWIRE_RUNTIME_DIR",
                 "QT_QPA_PLATFORM",
                 "QT_QPA_PLATFORMTHEME",
@@ -141,6 +143,35 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             env_kept = np.build_private_env(host_env, session_dir, keep_system_bus=True, keep_pipewire=True)
             self.assertEqual(env_kept["DBUS_SYSTEM_BUS_ADDRESS"], "unix:path=/run/dbus/system_bus_socket")
             self.assertEqual(env_kept["PIPEWIRE_RUNTIME_DIR"], "/run/user/1000")
+
+    def test_compositor_command_keeps_validation_apart_from_test_mode(self) -> None:
+        default = np.build_compositor_command("/b/phosphor", "headless", ["1280x720"])
+        self.assertEqual(
+            default,
+            [
+                "/b/phosphor",
+                "--backend=headless",
+                "--print-socket",
+                "--print-ipc-socket",
+                "--test-mode",
+                "--no-xwayland",
+                "--output",
+                "1280x720",
+            ],
+        )
+        self.assertNotIn("--vulkan-validation", default)
+
+        validated = np.build_compositor_command("/b/phosphor", "headless", [], vulkan_validation=True)
+        self.assertIn("--test-mode", validated)
+        self.assertIn("--vulkan-validation", validated)
+
+        bare = np.build_compositor_command(
+            "/b/phosphor", "wayland", [], test_mode=False, xwayland=True, vulkan_validation=True, extra_args=["--x"]
+        )
+        self.assertNotIn("--test-mode", bare)
+        self.assertNotIn("--no-xwayland", bare)
+        self.assertIn("--vulkan-validation", bare)
+        self.assertEqual(bare[-1], "--x")
 
     def test_write_env_file_does_not_leak_host_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -372,6 +403,7 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
             env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent/host/bus"
             env["QT_QPA_PLATFORM"] = "xcb"
             env["DUMMY_SECRET_TOKEN"] = "do-not-write-to-env-sh"
+            env["PHOSPHOR_VULKAN_VALIDATION"] = "1"
 
             start = subprocess.run(
                 [
@@ -429,6 +461,8 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                 self.assertNotEqual(comp_env["DBUS_SESSION_BUS_ADDRESS"], env["DBUS_SESSION_BUS_ADDRESS"])
                 self.assertIn("--backend=headless", comp_args)
                 self.assertIn("--test-mode", comp_args)
+                self.assertNotIn("--vulkan-validation", comp_args)
+                self.assertNotIn("PHOSPHOR_VULKAN_VALIDATION", comp_env)
                 self.assertIn("--no-xwayland", comp_args)
                 self.assertIn("1280x720+1280,0", comp_args)
 

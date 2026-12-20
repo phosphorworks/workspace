@@ -16,6 +16,9 @@
 Every process runs in a private HOME, XDG_RUNTIME_DIR, XDG_*_HOME, and private D-Bus session bus
 with host display, session bus, terminal, editor, and agent variables scrubbed. No command touches
 the user's running desktop, and stop terminates only recorded PIDs whose /proc start time matches.
+
+Phosphor runs with --test-mode (capture and dump) unless start gets --no-test-mode. It loads the
+Vulkan validation layers only when start gets --vulkan-validation.
 """
 
 from __future__ import annotations
@@ -66,6 +69,7 @@ SCRUBBED_ENV_VARS = frozenset(
         "SWAYSOCK",
         "LAMBENT_SOCKET",
         "PHOSPHOR_SOCKET",
+        "PHOSPHOR_VULKAN_VALIDATION",
         "QT_QPA_PLATFORM",
         "QT_QPA_PLATFORMTHEME",
         "QT_WAYLAND_RECONNECT",
@@ -198,6 +202,34 @@ def build_private_env(
         env["PIPEWIRE_RUNTIME_DIR"] = host_pipewire
 
     return env
+
+
+def build_compositor_command(
+    phosphor_bin: Path | str,
+    backend: str,
+    outputs: list[str],
+    *,
+    test_mode: bool = True,
+    xwayland: bool = False,
+    vulkan_validation: bool = False,
+    extra_args: list[str] | None = None,
+) -> list[str]:
+    """The Phosphor command line of a session.
+
+    Test mode gives the capture and dump IPC only. The Vulkan validation layers cost a
+    large part of the compositor's CPU time, so they load only when vulkan_validation is set.
+    """
+    cmd = [str(phosphor_bin), f"--backend={backend}", "--print-socket", "--print-ipc-socket"]
+    if test_mode:
+        cmd.append("--test-mode")
+    if vulkan_validation:
+        cmd.append("--vulkan-validation")
+    if not xwayland:
+        cmd.append("--no-xwayland")
+    for spec in outputs:
+        cmd.extend(["--output", spec])
+    cmd.extend(extra_args or [])
+    return cmd
 
 
 def resolve_host_wayland_socket(host_env: dict[str, str]) -> str:
@@ -1061,20 +1093,15 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
         lambent_socket = runtime_dir / "lambent.sock"
         backend = "wayland" if args.visible else "headless"
 
-        comp_cmd = [
-            str(phosphor_bin),
-            f"--backend={backend}",
-            "--print-socket",
-            "--print-ipc-socket",
-        ]
-        if not args.no_test_mode:
-            comp_cmd.append("--test-mode")
-        if not args.xwayland:
-            comp_cmd.append("--no-xwayland")
-        for spec in outputs:
-            comp_cmd.extend(["--output", spec])
-        for extra in args.compositor_arg or []:
-            comp_cmd.append(extra)
+        comp_cmd = build_compositor_command(
+            phosphor_bin,
+            backend,
+            outputs,
+            test_mode=not args.no_test_mode,
+            xwayland=args.xwayland,
+            vulkan_validation=args.vulkan_validation,
+            extra_args=args.compositor_arg or [],
+        )
 
         comp_env = dict(base_env)
         comp_env["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
@@ -1482,6 +1509,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--visible", action="store_true", help="open visible host Wayland windows (--backend=wayland)")
     p_start.add_argument("--xwayland", action="store_true", help="enable XWayland inside Phosphor (disabled by default)")
     p_start.add_argument("--no-test-mode", action="store_true", help="omit --test-mode (disables capture/dump)")
+    p_start.add_argument(
+        "--vulkan-validation",
+        action="store_true",
+        help="load the Vulkan validation layers in Phosphor (off by default: they distort CPU measurements)",
+    )
     p_start.add_argument("--shell", "--lambent", dest="shell", action="store_true", help="launch Lambent shell")
     p_start.add_argument("--seed-shell", action="store_true", help="seed editable lambent/shell QML into nested config")
     p_start.add_argument("--app", action="append", help="suite app name or command to start inside the session (repeatable)")
