@@ -775,6 +775,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 return proc
 
             with mock.patch.object(np.subprocess, "Popen", side_effect=popen), \
+                    mock.patch.object(np, "holder_sleep", return_value="/sentinel/bin/sleep") as found, \
                     mock.patch.object(np, "_children", side_effect=children), \
                     mock.patch.object(np.os, "readlink", side_effect=lambda p: "other" if "101" in p else "own"), \
                     mock.patch.object(np, "_comm", side_effect=lambda pid: {102: "bwrap", 103: "sleep"}[pid]), \
@@ -783,8 +784,8 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             self.assertEqual(len(polls), 5)  # a child that is not sleep is not ready
             self.assertEqual(state["namespaces"], {"pid": 101, "pid_start": 7})
             # The holder runs the sleep that holder_sleep finds on PATH
-            self.assertEqual(started[0][started[0].index("--") + 1:],
-                             [np.holder_sleep(os.environ.get("PATH", "")), "infinity"])
+            found.assert_called_once_with(os.environ.get("PATH", ""))
+            self.assertEqual(started[0][started[0].index("--") + 1:], ["/sentinel/bin/sleep", "infinity"])
             proc.poll.return_value = 1
             with mock.patch.object(np.subprocess, "Popen", return_value=proc), \
                     mock.patch.object(np, "stop_recorded_process"), mock.patch.object(np, "proc_start_time"):
@@ -812,13 +813,28 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             (store / "leak" / "bin" / "sleep").symlink_to(Path(tmp) / "outside" / "sleep")
             # A folder named sleep is not a program
             (store / "dir" / "bin" / "sleep").mkdir(parents=True)
+            # A chain of links that ends in the store but goes through a folder that the holder does not show
+            (Path(tmp) / "hop").symlink_to(store / "coreutils" / "bin" / "coreutils")
+            (store / "chain" / "bin").mkdir(parents=True)
+            (store / "chain" / "bin" / "sleep").symlink_to(Path(tmp) / "hop")
+            # A link whose path goes through a link to the store that the holder does not show
+            (Path(tmp) / "via").symlink_to(store)
+            (store / "via" / "bin").mkdir(parents=True)
+            (store / "via" / "bin" / "sleep").symlink_to(Path(tmp) / "via" / "coreutils" / "bin" / "coreutils")
+            # A chain inside the store, with a relative link and an absolute link
+            (store / "good" / "bin").mkdir(parents=True)
+            (store / "good" / "bin" / "sleep").symlink_to("../link")
+            (store / "good" / "link").symlink_to(store / "coreutils" / "bin" / "sleep")
             with mock.patch.object(np, "HOLDER_PATHS", [str(store)]):
-                # home-bin and other are not in the holder, leak/bin/sleep links out of it, and dir/bin/sleep is a
-                # folder. So sw counts.
-                folders = ["relative", f"{tmp}/home-bin", f"{store}/leak/bin", f"{store}/dir/bin", f"{tmp}/other", f"{tmp}/sw"]
+                # home-bin and other are not in the holder, the sleep of leak, chain and via links out of it, and
+                # dir/bin/sleep is a folder. So sw counts.
+                folders = ["relative", f"{tmp}/home-bin", f"{store}/leak/bin", f"{store}/dir/bin", f"{store}/chain/bin",
+                           f"{store}/via/bin", f"{tmp}/other", f"{tmp}/sw"]
                 found = np.holder_sleep(":".join(folders))
                 self.assertEqual(found, str(store / "coreutils" / "bin" / "sleep"))
-                for path in (f"{tmp}/home-bin", f"{store}/leak/bin", f"{store}/dir/bin"):
+                self.assertEqual(np.holder_sleep(f"{store}/good/bin"), str(store / "good" / "bin" / "sleep"))
+                for path in (f"{tmp}/home-bin", f"{store}/leak/bin", f"{store}/dir/bin", f"{store}/chain/bin",
+                             f"{store}/via/bin"):
                     with self.assertRaises(np.HarnessError):
                         np.holder_sleep(path)
             # On this host, a sleep link outside the holder does not count, and the result is below HOLDER_PATHS
@@ -828,9 +844,9 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             self.assertTrue(any(np._below(os.path.realpath(found), root) for root in roots), found)
 
     def test_holder_stop_is_short(self) -> None:
-        """PID 1 of a namespace ignores SIGTERM from outside it. The failure path of the holder start, the
-        cleanup of start and stop each stop the holder with SIGKILL after HOLDER_STOP_WAIT. Each stop ends in
-        less than 2 s, and the default wait of 3 s does not."""
+        """PID 1 of a namespace ignores SIGTERM from outside it. start_session_namespaces after a failed start,
+        stop_started and stop_state_processes each send SIGKILL to the holder after HOLDER_STOP_WAIT. Each stop
+        ends in less than 2 s, and the default wait of 3 s does not."""
         code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"
 
         def stops_in_time(stop: Any) -> None:
@@ -928,6 +944,13 @@ class NestedPhosphorUnitTests(unittest.TestCase):
         self.assertEqual(numbers, [int(args[2]), int(args[4])])
         self.assertEqual([held.get(n) for n in numbers], [(user, True), (pid, True)])
         self.assertEqual(args[-4:], ['x "${pidns}" {userns}', "{pidns}", "{userns}", np.CLOSER_SCRIPT])
+        # A bwrap that is gone is an error, and the copies are closed again
+        before = sorted(os.listdir("/proc/self/fd"))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(np.join_session_namespaces([str(os.getpid()), str(start), "/nonexistent/bwrap", "--userns",
+                                                         "{userns}", "--pidns", "{pidns}", "--", "true"]), 1)
+        self.assertIn("cannot run /nonexistent/bwrap", err.getvalue())
+        self.assertEqual(sorted(os.listdir("/proc/self/fd")), before)
 
     def test_sandbox_bind_option(self) -> None:
         ctx = np.RepoContext(workspace_dir=Path("/w/workspace"), suite_root=Path("/w"), change_set=None)
