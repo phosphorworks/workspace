@@ -794,18 +794,7 @@ def join_session_namespaces(argv: list[str]) -> int:
     arguments (bwrap options before "--") and the first CLOSER_SCRIPT get those numbers. The program's own
     arguments come after them and stay the same. Last, bwrap replaces this process."""
     error = "nested-phosphor: error: the sandbox of the session stopped. Start the session again."
-    fds: list[int] = []
-    try:
-        pid, start, cmd = int(argv[0]), int(argv[1]), argv[2:]
-        fds = [os.open(f"/proc/{pid}/ns/{name}", os.O_RDONLY) for name in ("user", "pid")]
-    except (OSError, ValueError, IndexError):
-        print(error, file=sys.stderr)
-        return 1
-    if not process_matches(pid, start):
-        for fd in fds:
-            os.close(fd)
-        print(error, file=sys.stderr)
-        return 1
+    held: list[int] = []  # The descriptors that this function holds. A failed join closes them.
 
     def is_open(fd: int) -> bool:
         try:
@@ -814,20 +803,35 @@ def join_session_namespaces(argv: list[str]) -> int:
             return False
         return True
 
-    free = [n for n in range(3, 10) if not is_open(n)][:2]
-    if len(free) < 2:
-        print("nested-phosphor: error: no free file descriptor below 10 for the sandbox.", file=sys.stderr)
-        return 1
-    for fd, number in zip(fds, free):
-        os.dup2(fd, number)  # the copy is inheritable
-        os.close(fd)
-    cmd = list(cmd)
-    for key, value in (("{userns}", str(free[0])), ("{pidns}", str(free[1])),
-                       (CLOSER_SCRIPT, CLOSER_SCRIPT.format(userns=free[0], pidns=free[1]))):
-        if key in cmd:  # the first one only: wrap_identity puts it before the program's own arguments
-            cmd[cmd.index(key)] = value
-    os.execv(cmd[0], cmd)
-    return 1  # not reached
+    try:
+        try:
+            pid, start, cmd = int(argv[0]), int(argv[1]), list(argv[2:])
+            for name in ("user", "pid"):
+                held.append(os.open(f"/proc/{pid}/ns/{name}", os.O_RDONLY))
+        except (OSError, ValueError, IndexError):
+            print(error, file=sys.stderr)
+            return 1
+        if not process_matches(pid, start):
+            print(error, file=sys.stderr)
+            return 1
+        free = [n for n in range(3, 10) if not is_open(n)][:2]
+        if len(free) < 2:
+            print("nested-phosphor: error: no free file descriptor below 10 for the sandbox.", file=sys.stderr)
+            return 1
+        for index, number in enumerate(free):
+            os.dup2(held[index], number)  # the copy is inheritable
+            os.close(held[index])
+            held[index] = number
+        for key, value in (("{userns}", str(free[0])), ("{pidns}", str(free[1])),
+                           (CLOSER_SCRIPT, CLOSER_SCRIPT.format(userns=free[0], pidns=free[1]))):
+            if key in cmd:  # Only the first one. wrap_identity puts it before the program's own arguments.
+                cmd[cmd.index(key)] = value
+        os.execv(cmd[0], cmd)
+        return 1  # not reached
+    finally:
+        # A successful execv never comes here. bwrap gets the two copies.
+        for fd in held:
+            os.close(fd)
 
 
 def _children(pid: int) -> list[str]:
@@ -836,8 +840,8 @@ def _children(pid: int) -> list[str]:
 
 
 def _comm(pid: int) -> str:
-    """The command name of pid, or '' when it is gone. The kernel takes it from the name of the file that pid
-    runs, so a link named sleep gives sleep."""
+    """The command name of pid, or '' when it is gone. The kernel takes it from the last part of the path that
+    started pid, so a link named sleep gives sleep."""
     try:
         return Path(f"/proc/{pid}/comm").read_text().strip()
     except OSError:
@@ -850,23 +854,23 @@ HOLDER_STOP_WAIT = 0.2
 
 
 def holder_sleep(path_env: str) -> str:
-    """The sleep program of the holder: the first sleep on PATH whose folder and target the holder shows
-    (HOLDER_PATHS). The function resolves the folder, but it keeps the name sleep. On NixOS and busybox systems,
-    sleep is a link to one program that does the work of each name that it starts by."""
+    """Return the first sleep on PATH whose folder and target the holder shows (HOLDER_PATHS). The returned path
+    has the resolved folder and keeps the name sleep. On NixOS and busybox systems, sleep is a link to one
+    program that acts on the name that starts it."""
+    shown = [os.path.realpath(p) for p in HOLDER_PATHS]
     for folder in [d for d in path_env.split(":") if d.startswith("/")] + ["/usr/bin"]:
         candidate = os.path.join(folder, "sleep")
-        if not os.access(candidate, os.X_OK):
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
             continue
         real_folder = os.path.realpath(folder)
-        shown = [os.path.realpath(p) for p in HOLDER_PATHS]
         if all(any(_below(target, root) for root in shown) for target in (real_folder, os.path.realpath(candidate))):
             return os.path.join(real_folder, "sleep")
     raise HarnessError("no sleep program in /usr, /bin, /nix/store or /gnu for the sandbox of the session")
 
 
 def stop_started(started: list[tuple[dict[str, Any], subprocess.Popen[Any]]]) -> None:
-    """Stop the processes that a failed or interrupted start started, in reverse order. The holder waits only
-    HOLDER_STOP_WAIT before SIGKILL."""
+    """Stop the processes that a failed or interrupted start started, in reverse order. The stop of the holder
+    waits only HOLDER_STOP_WAIT before it sends SIGKILL."""
     for rec, proc in reversed(started):
         wait = HOLDER_STOP_WAIT if rec.get("name") == "sandbox" else 3.0
         stop_recorded_process(rec, proc=proc, timeout=wait)
