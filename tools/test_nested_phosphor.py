@@ -887,6 +887,25 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 self.assertEqual(np.holder_sleep(f"{store}/sl/bin"), str(store / "sl" / "bin" / "sleep"))
                 with self.assertRaises(np.HarnessError):
                     np.holder_sleep(f"{store}/hl/bin")
+            # The kernel follows at most 40 links, and an entry link counts. c0/sleep uses 2 links (itself and
+            # storelink), and each later c<k>/sleep links to c<k-1>/sleep.
+            (store / "c0").mkdir()
+            (store / "c0" / "sleep").symlink_to(f"{tmp}/storelink/coreutils/bin/coreutils")
+            for k in range(1, 40):
+                (store / f"c{k}").mkdir()
+                (store / f"c{k}" / "sleep").symlink_to(store / f"c{k - 1}" / "sleep")
+            entries = [str(store), f"{tmp}/storelink"]
+            self.assertEqual(np._holder_path(str(store / "c38"), "sleep", entries, [40]),
+                             str(store / "coreutils" / "bin" / "coreutils"))  # 40 links
+            self.assertIsNone(np._holder_path(str(store / "c39"), "sleep", entries, [40]))  # 41 links
+            # bwrap makes the folders above the entries that the host has only. With no gone/store on the host,
+            # gone is not in the holder, and a link through gone/.. fails there.
+            (Path(tmp) / "gone").mkdir()
+            (store / "gn" / "bin").mkdir(parents=True)
+            (store / "gn" / "bin" / "sleep").symlink_to(f"{tmp}/gone/../store/coreutils/bin/coreutils")
+            with mock.patch.object(np, "HOLDER_PATHS", [str(store), f"{tmp}/gone/store"]):
+                with self.assertRaises(np.HarnessError):
+                    np.holder_sleep(f"{store}/gn/bin")
             # bwrap makes the folders above an entry, so a host link there (/nix -> /opt/nixroot) does not count
             program(Path(tmp) / "nixroot" / "store" / "x" / "bin" / "sleep")
             (Path(tmp) / "nixlink").symlink_to(Path(tmp) / "nixroot")
@@ -904,9 +923,12 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             self.assertIsNone(np._holder_path(str(store), "loop-a/sleep", [str(store)], [40]))
             # On this host, a sleep link outside the holder does not count, and the result is below HOLDER_PATHS
             found = np.holder_sleep(f"{tmp}/home-bin:" + os.environ.get("PATH", ""))
-            roots = [os.path.realpath(p) for p in np.HOLDER_PATHS]
+            # The walk keeps the entries as written (a host link above them, such as /nix, stays), and the program
+            # resolves below the target of one
+            roots = [os.path.normpath(p) for p in np.HOLDER_PATHS]
             self.assertTrue(any(np._below(os.path.dirname(found), root) for root in roots), found)
-            self.assertTrue(any(np._below(os.path.realpath(found), root) for root in roots), found)
+            real_roots = [os.path.realpath(p) for p in np.HOLDER_PATHS]
+            self.assertTrue(any(np._below(os.path.realpath(found), root) for root in real_roots), found)
 
     def test_holder_stop_is_short(self) -> None:
         """PID 1 of a namespace ignores SIGTERM from outside it. start_session_namespaces after a failed start,
