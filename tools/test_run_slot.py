@@ -11,6 +11,7 @@ user. The scope cases need a user systemd (`systemd-run --user --scope`) and ski
 Every case uses a temporary HOME, so it never sees the slots of the machine.
 """
 
+import faulthandler
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -124,10 +125,16 @@ sys.exit(code)
 """
 
 
+# Seconds that one case may take. A case that hangs prints the stack of each thread and ends the suite.
+CASE_LIMIT = 120
+
+
 class Slots(unittest.TestCase):
     fake_scope = True
 
     def setUp(self):
+        faulthandler.dump_traceback_later(CASE_LIMIT, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
         self.home = tempfile.mkdtemp(prefix='run-slot-test-')
         self.dir = os.path.join(self.home, '.cache', 'phosphor-works-tmp')
         self.procs = []
@@ -966,8 +973,12 @@ class LockCases(Slots):
             lines.extend(text.split())
             theirs.close()  # finish_guard() waits for this EOF.
 
-        reader = threading.Thread(target=read)
+        reader = threading.Thread(target=read, daemon=True)
+        # The thread blocks the signals that run-slot waits for. Else the kernel can give it the
+        # SIGCHLD of the command, which it ignores, and run() waits forever.
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD, *rs.FORWARDED})
         reader.start()
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         before = set(os.listdir('/proc/self/fd'))
         self.addCleanup(lambda: [os.close(int(fd)) for fd in set(os.listdir('/proc/self/fd')) - before
                                  if os.path.exists(f'/proc/self/fd/{fd}')])
@@ -985,7 +996,9 @@ class LockCases(Slots):
 
         def spawned(*args, **kwargs):
             steps.append('posix_spawnp')
-            return spawn(*args, **kwargs)
+            child = spawn(*args, **kwargs)
+            time.sleep(0.2)  # The command ends before run() waits for it, as on a slow machine.
+            return child
 
         with mock.patch.dict(os.environ, self.env), mock.patch.object(rs, 'guard_scope', return_value=mine), \
                 mock.patch.object(rs, 'tell_guard', side_effect=told), \
