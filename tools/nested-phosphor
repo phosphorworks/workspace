@@ -891,8 +891,7 @@ def _holder_path(base: str, target: str, written: list[str], links: list[int]) -
             current = resolved
         else:
             current = step
-    if (target.endswith("/") or target.rsplit("/", 1)[-1] in (".", "..")) and below(current) and not os.path.isdir(
-            current):
+    if (target.endswith("/") or target.rsplit("/", 1)[-1] == ".") and below(current) and not os.path.isdir(current):
         return None
     return current
 
@@ -903,12 +902,15 @@ def holder_sleep(path_env: str) -> str:
     way to its program as the kernel does, and refuses a step outside them (_holder_path). The returned path has
     the resolved folder and keeps the name sleep. On NixOS and busybox systems, sleep is a link to one program
     that acts on the name that starts it."""
-    written = [os.path.normpath(p) for p in HOLDER_PATHS]
+    # Only the entries that the host has are shown (_show_host_paths). bwrap makes the folders above those only.
+    written = [os.path.normpath(p) for p in HOLDER_PATHS if _show_host_paths([p])]
     for folder in [d for d in path_env.split(":") if d.startswith("/")] + ["/usr/bin"]:
         candidate = os.path.join(folder, "sleep")
         if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
             continue
-        # A folder outside the holder counts by its host target, such as /run/current-system/sw/bin on NixOS
+        # A folder outside the holder counts by its host target, such as /run/current-system/sw/bin on NixOS. The
+        # walk keeps a host link in a folder that bwrap makes, such as /nix, only when PATH names /nix/store
+        # directly. Nix refuses a store behind a link, so the fallback does not map a target back below /nix.
         real_folder = _holder_path("/", folder, written, [40]) or os.path.realpath(folder)
         program = _holder_path(real_folder, "sleep", written, [40])
         if program and os.path.isfile(program) and any(_below(program, root) for root in written):
