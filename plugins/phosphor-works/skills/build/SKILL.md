@@ -141,6 +141,13 @@ test runs without the isolation.
   `~/.local/share`.
 - Without the `HOME`, a test that calls `QStandardPaths::setTestModeEnabled(true)` writes into the user's real
   `~/.qttest`, because the test mode ignores `XDG_*_HOME`.
+- Each test gets an `XDG_DATA_DIRS` of its own sandbox. It holds only the system MIME database and the Vulkan
+  drivers and explicit layers. Without it, a test loads data that a package installed on this machine (such as
+  `/usr/share/phosphor-works/algorithms`), and it passes here but fails in CI. A test that reads data names its
+  folders with `phosphor_add_test_data_dirs()`, or with `DATA_DIRS` of `phosphor_gtest_discover_tests()`. The
+  configure stops when a test sets `XDG_DATA_DIRS` in its `ENVIRONMENT` or `ENVIRONMENT_MODIFICATION`.
+- A test whose command is not a target, or a project whose tests start their own buses (Phosphor), uses
+  `phosphor_apply_command_test_isolation()`. Such a project calls `phosphor_check_test_isolation(NO_LAUNCHER)`.
 - Add a new test ABOVE the sweep, so the sweep picks it up. A test registered below that line gets no launcher and
   no XDG sandbox.
 - A library test tree that walks up to the module with a relative path (`../../../cmake/`) falls back to a stand-in
