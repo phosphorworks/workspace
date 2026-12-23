@@ -5,7 +5,7 @@
       "source": "sync/clang-format",
       "repos": ["PlasmaZones", "Afterglow", "Lambent", "Facet", "Phosphor", "phosphor-libs", "phosphor-engine-libs",
                 "phosphor-shell-libs", "phosphor-components", "phosphor-bots",
-                "Lumen"]
+                "Lumen", "Stria"]
     },
     {
       "path": ".editorconfig",
@@ -43,7 +43,8 @@
     "phosphor-shell-libs": {},
     "phosphor-components": {},
     "phosphor-bots": {},
-    "Lumen": {}
+    "Lumen": {},
+    "Stria": {}
   },
   "lefthook": "all",
   "claude": "all",
@@ -62,7 +63,8 @@
     "Lambent": "app",
     "Phosphor": "app",
     "afterglow-packages": "other",
-    "afterglow-agent-fleet": "other"
+    "afterglow-agent-fleet": "other",
+    "Stria": "app"
   },
   "contributing": {
     "common": [["The configuration files, such as `.editorconfig` and `lefthook.yml`", "CC0-1.0"]],
@@ -157,7 +159,11 @@
                   ["The library templates in `templates/library/`", "LGPL-2.1-or-later"]],
         "texts": "`LICENSES/`"
       },
-      "Lumen": "app"
+      "Lumen": "app",
+      "Stria": {
+        "parts": [["The compiler, its tests, its tools and its documentation", "GPL-3.0-or-later"]],
+        "texts": "`LICENSES/`"
+      }
     }
   },
   "ref": "v11",

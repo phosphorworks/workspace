@@ -83,3 +83,7 @@ repositories:
     type: git
     url: git@github.com:phosphorworks/afterglow-agent-fleet.git
     version: main
+  Stria:
+    type: git
+    url: git@github.com:phosphorworks/Stria.git
+    version: main
