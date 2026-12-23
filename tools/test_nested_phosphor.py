@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import pty
 import pwd
 import re
 import shutil
@@ -72,7 +73,142 @@ def write_elf(path: Path, needed: list[str], runpath: str) -> Path:
     return path
 
 
+# Prints null when a session shows /dev/null, and each path that leads to a real light. It opens none of them.
+LIGHTS_PROBE = (
+    "test -c /dev/null && echo null; ls -d /dev/i2c-* /dev/drm_dp_aux* /dev/hidraw* /dev/usb /dev/bus /dev/uinput /dev/uhid /dev/input "
+    "/sys/class/backlight/* /sys/class/leds/* 2>/dev/null; "
+    "awk '$5 == \"/sys\" && $6 !~ /(^|,)ro(,|$)/' /proc/self/mountinfo; true"
+)
+
+
+def make_lights(root: Path) -> list[Path]:
+    """Plain files below root that stand for the lights of a host, and the files that can change one."""
+    lights = [root / "dev" / n for n in ("i2c-7", "drm_dp_aux0", "hidraw3", "usb/hiddev0", "bus/ddcci/7")]
+    lights += [root / "dev" / n for n in ("uinput", "uhid", "input/event0", "bus/usb/001/002")]
+    lights += [root / "sys/class" / n / "brightness" for n in ("backlight/panel", "leds/x:kbd_backlight-1")]
+    for path in [*lights, root / "dev/dri/renderD128", root / "dev/null", root / "dev/ttyS0"]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("50")
+    (root / "dev/log").symlink_to("/run/log")
+    return lights
+
+
+def require_namespaces(case: unittest.TestCase, folder: str) -> None:
+    """Skip the test when the kernel refuses a mount in a new user namespace. The probe is another program, so a
+    defect of the tool cannot skip the test."""
+    probe = ["unshare", "--user", "--map-root-user", "--mount", "mount", "-t", "tmpfs", "none", folder]
+    if not shutil.which("unshare") or subprocess.run(probe, capture_output=True, check=False).returncode:
+        case.skipTest("the kernel refuses namespaces here")
+
+
 class NestedPhosphorUnitTests(unittest.TestCase):
+    def test_a_session_without_a_sandbox_shows_no_real_light(self) -> None:
+        """A process of a session finds no device that leads to a light, and cannot write /sys. The host here is a
+        folder of plain files, so the test opens no real device."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "host"
+            lights = make_lights(root)
+            (root / "sys/power").mkdir()
+            require_namespaces(self, tmp)
+
+            def launch(state: dict[str, Any], *cmd: str) -> list[str]:
+                with mock.patch.object(np, "HOST_ROOT", str(root)):
+                    return np.prepare_launch(state, list(cmd), {})[0]
+
+            script = (
+                f"cd {root}; ls dev; ls sys/class/backlight sys/class/leds; "
+                f"for f in {' '.join(str(p) for p in lights)}; do test -e $f && echo shown $f; done; "
+                "touch sys/power/x 2>/dev/null && echo wrote sys; id -u; grep CapEff /proc/self/status; "
+                "readlink /proc/self/ns/user"
+            )
+            quiet: dict[str, Any] = {"stdin": subprocess.DEVNULL, "capture_output": True, "text": True,
+                                     "timeout": 30, "check": False}
+            for bus in ("private", "host"):
+                out = subprocess.run(launch({"system_bus": bus}, "/bin/sh", "-c", script), **quiet)
+                words = out.stdout.split()
+                self.assertEqual(words[:8], ["core", "dri", "fd", "log", "null", "ptmx", "pts", "stderr"], out)
+                self.assertNotIn("shown", words, out.stdout)
+                self.assertNotIn("wrote", words, out.stdout)
+                self.assertEqual(words[-4:-1], [str(os.getuid()), "CapEff:", "0" * 16])
+            self.assertEqual({p.read_text() for p in lights}, {"50"})
+
+            # A current folder in the host's /dev or /sys does not keep it open
+            for folder, name in (("dev", "i2c-7"), ("dev/usb", "hiddev0"), ("sys/class/backlight", "panel"),
+                                 ("sys/class/backlight/panel", "brightness")):
+                out = subprocess.run(launch({}, "/bin/sh", "-c", f"ls -d {name} 2>/dev/null || echo hidden"),
+                                     cwd=root / folder, **quiet)
+                self.assertEqual(out.stdout, "hidden\n", folder)
+
+            # A device that the host removes during the start does not stop the program
+            shown, link_target = np.shown_devices, np._link_target
+            with mock.patch.object(np, "shown_devices", lambda dev: [*shown(dev), "gone"]), \
+                    mock.patch.object(np, "_terminal_name", return_value=""), \
+                    mock.patch.object(np, "HOST_ROOT", str(root)):
+                self.assertEqual(np._light_namespaces_error(str(root), 0, 0), "")
+                self.assertNotIn("/dev/gone", np._device_binds())
+            # The same when the device vanishes between the look at the link and the mount
+            with mock.patch.object(np, "shown_devices", lambda dev: [*shown(dev), "gone"]), \
+                    mock.patch.object(np, "_terminal_name", return_value=""), \
+                    mock.patch.object(np, "_link_target", lambda path: link_target(path) or ""):
+                self.assertEqual(np._light_namespaces_error(str(root), 0, 0), "")
+
+            # A later process joins the user namespace of the session bus, so it can look into the bus.
+            with subprocess.Popen(launch({}, "/bin/sh", "-c", "echo ready; exec sleep 30"),
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL) as bus_proc:
+                try:
+                    bus_proc.stdout.readline()
+                    state = {"processes": {"dbus": np.record_process(bus_proc, name="dbus", cmd=[])}}
+                    look = f"cd {root}; ls dev; readlink /proc/{bus_proc.pid}/exe || echo refused"
+                    out = subprocess.run(launch(state, "/bin/sh", "-c", look), **quiet)
+                    self.assertIn("renderD128", os.listdir(root / "dev/dri"))
+                    self.assertNotIn("refused", out.stdout)
+                    self.assertIn("/", out.stdout)  # the path of the program of the bus
+                    self.assertNotIn("i2c-7", out.stdout)
+                finally:
+                    bus_proc.kill()
+
+    def test_a_program_in_a_terminal_keeps_it(self) -> None:
+        """The host's /dev/pts is not in the new /dev, so the terminal of the caller is at /dev/console."""
+        with tempfile.TemporaryDirectory() as tmp:
+            require_namespaces(self, tmp)
+        cmd = np.prepare_launch({}, ["/bin/sh", "-c", "tty; echo typed > /dev/tty"], {})[0]
+        pid, terminal = pty.fork()
+        if pid == 0:
+            os.execv(cmd[0], cmd)
+        text = b""
+        try:
+            while chunk := os.read(terminal, 1000):
+                text += chunk
+        except OSError:
+            pass  # the program ended
+        os.close(terminal)
+        os.waitpid(pid, 0)
+        self.assertEqual(text.split(), [b"/dev/console", b"typed"])
+
+    def test_a_program_does_not_start_when_a_light_cannot_be_hidden(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lights = make_lights(root)
+            args = [str(root), "private", "0", "0", "/usr/bin/true"]
+            with mock.patch.object(np, "_light_namespaces_error", return_value="refused"), \
+                    mock.patch.object(np, "_exec_program") as run:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(np.hide_lights(args), 1)
+                run.assert_not_called()
+                for path in lights:
+                    self.assertIn(str(path), err.getvalue())
+                # A device that is open for reading only takes the DDC calls too
+                with mock.patch.object(np.os, "access", lambda _path, mode: mode == os.R_OK):
+                    self.assertEqual(np.reachable_lights(str(root), False), sorted(str(p) for p in lights[:5]))
+                # logind on the host's system bus writes a brightness that the user cannot write
+                with mock.patch.object(np.os, "access", return_value=False):
+                    self.assertEqual(np.reachable_lights(str(root), False), [])
+                    self.assertEqual(np.reachable_lights(str(root), True), [str(p) for p in lights[-2:]])
+                    np.hide_lights(args)
+                run.assert_called_once_with(["/usr/bin/true"])
+
     def test_detect_repo_context_main_and_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -468,6 +604,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             (host / "run" / "systemd" / "resolve" / "stub-resolv.conf").write_text("nameserver 127.0.0.53\n")
             for name in ("passwd", "passwd-", "hosts", "subgid-", "machine-id"):
                 (host / "etc" / name).write_text("")
+            make_lights(host)
             suite = Path(tmp) / "suite"
             suite.mkdir()
             session_dir = Path(tmp) / "session"
@@ -485,10 +622,14 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 "/usr/bin/bwrap", "--unshare-user", "--unshare-pid",
                 "--bind", f"{h}/usr", "/usr", "--bind", f"{h}/etc", "/etc", "--bind", f"{h}/bin", "/bin",
                 "--symlink", "usr/lib", "/lib", "--bind", f"{h}/lib64", "/lib64", "--bind", f"{h}/nix/store", "/nix/store",
-                "--bind", f"{h}/sys", "/sys", "--bind", f"{h}/run/udev", "/run/udev",
+                "--ro-bind", f"{h}/sys", "/sys", "--bind", f"{h}/run/udev", "/run/udev",
                 "--bind", f"{h}/run/systemd/resolve", "/run/systemd/resolve",
                 "--tmpfs", "/etc/profiles/per-user",
-                "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--bind", str(session_dir / "tmp"), "/tmp",
+                # No i2c, DisplayPort AUX, hidraw, usb or bus node, and no light in /sys/class.
+                "--dev", "/dev", "--dev-bind-try", f"{h}/dev/dri", "/dev/dri", "--symlink", "/run/log", "/dev/log",
+                "--dev-bind-try", f"{h}/dev/null", "/dev/null",
+                "--tmpfs", "/sys/class/backlight", "--tmpfs", "/sys/class/leds",
+                "--proc", "/proc", "--bind", str(session_dir / "tmp"), "/tmp",
                 "--tmpfs", "/var", "--dir", "/var/tmp", "--symlink", "../run", "/var/run", "--symlink", "../run/lock",
                 "/var/lock", "--ro-bind", f"{h}/var/cache/fontconfig", "/var/cache/fontconfig",
                 "--ro-bind", str(ident / "machine-id"), "/var/lib/dbus/machine-id",
@@ -691,19 +832,20 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 "user": "demo", "host": "stage", "bwrap": "/usr/bin/bwrap", "suite_root": str(root / "suite"),
                 "account_words": ["someone", "/home/someone"], "binds": ["/srv/data"]}}
             identity = state["identity"]
-            for path in ("/usr/lib", "/lib64/x", "/dev/dri", "/srv/data/x"):
+            for path in ("/usr/lib", "/lib64/x", "/srv/data/x"):
                 self.assertTrue(np.sandbox_shows(path, state), path)
-            for path in ("/opt/sdk/lib", "/var/lib", "/run/dbus", "/srv", "/usrx", "/home/demo", "/proc/1", "/nix/var"):
+            for path in ("/opt/sdk/lib", "/var/lib", "/run/dbus", "/srv", "/usrx", "/home/demo", "/proc/1", "/nix/var",
+                         "/dev/bus", "/sys/class/leds"):
                 self.assertFalse(np.sandbox_shows(path, state), path)
             self.assertTrue(np.sandbox_shows("/run/dbus", {**state, "system_bus": "host"}))
             # /, the folders of the sandbox and those above them, the refused roots, and names of the account
             for path in ("/", "/opt", "/tmp", "/var", "/run", "/run/user", "/run/user/1000", "/home/other/lib",
                          "/media/x", "/run/media/y", "/opt/someone-sdk/lib", "/opt/phosphor-works/lib",
-                         "/tmp/someone/x", "/proc", "/dev", str(root), "/etc", "/etc/profiles/per-user/u", "/nix",
-                         "/nix/var/nix/profiles"):
+                         "/tmp/someone/x", "/proc", "/dev", "/dev/bus", "/sys", "/sys/class/leds", str(root),
+                         "/etc", "/etc/profiles/per-user/u", "/nix", "/nix/var/nix/profiles"):
                 self.assertTrue(np.bind_refused(path, identity, str(session)), path)
             self.assertFalse(np.sandbox_shows("/etc/profiles/per-user/u/lib", state))  # a tmpfs covers it
-            for path in ("/tmp/build/lib", "/opt/sdk/lib", "/run/user/1000/s", "/srv/x", "/var/lib/x"):
+            for path in ("/tmp/build/lib", "/opt/sdk/lib", "/run/user/1000/s", "/srv/x", "/var/lib/x", "/dev/shm/x"):
                 self.assertFalse(np.bind_refused(path, identity, str(session)), path)
             # A link counts with its target too, because the mount table shows the target.
             link = root / "build-link"
@@ -1357,7 +1499,8 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("/tmp") - 2 : cmd.index("/tmp")], ["--bind", str(session_dir / "tmp")])
             self.assertNotIn("/media", [cmd[k + 1] for k, a in enumerate(cmd) if a == "--bind"])
             self.assertNotIn("/run/user", cmd[: cmd.index("--")])  # host mounts below it stay out
-            self.assertIn(("--dev-bind", "/dev"), pairs)
+            self.assertIn(("--dev", "/dev"), pairs)
+            self.assertNotIn(("--dev-bind", "/dev"), pairs)
             # The session directory is writable even inside the read-only suite checkout: its bind comes later.
             self.assertGreater(cmd.index(str(session_dir)), cmd.index(str(suite.resolve())))
             self.assertEqual(cmd[cmd.index(str(session_dir)) - 1], "--bind")
@@ -1753,6 +1896,12 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                 self.assertIn("list", ctl_out["argv"])
 
                 # Verify run executes inside private environment.
+                # A program that does not exist is an error of run, not only of the log
+                missing = subprocess.run(
+                    [sys.executable, str(TOOL_PATH), "run", "--session", "test1", "--dir", str(session_dir), "--bg",
+                     "--", "no-such-program"], env=env, capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual((missing.returncode, missing.stdout), (1, ""), missing.stderr)
+                self.assertIn("no such program", missing.stderr)
                 run_res = subprocess.run(
                     [
                         sys.executable,
@@ -1923,6 +2072,10 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                 lines = run.stdout.splitlines()
                 self.assertEqual(lines[:4], ["demo", "stage", "stage", "/home/demo demo demo UTC"])
                 self.assertEqual(lines[4:], ["demo"])  # /home holds the private HOME only
+                # No device that leads to a real light shows, and /sys is read-only. ls and test open no device.
+                lights = subprocess.run([*base, "run", *where, "--", "sh", "-c", LIGHTS_PROBE],
+                                        capture_output=True, text=True, timeout=30, check=True)
+                self.assertEqual(lights.stdout, "null\n")
                 # The processes of the session share one /tmp, and /run/dbus hides the host system bus.
                 subprocess.run([*base, "run", *where, "--", "sh", "-c", "echo shared > /tmp/np-shared"],
                                capture_output=True, text=True, timeout=30, check=True)
