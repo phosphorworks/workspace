@@ -17,7 +17,8 @@ checks), then sleeps --interval seconds. The result of a PR is final as soon as 
 is true, and the tool does not wait for the other checks of that PR:
 
   failed       a check failed, was canceled, timed out, or needs action. The tool prints
-               each failing check, its link and the end of its failed log.
+               each failing check, its link and the end of its failed log. A canceled check does
+               not count when another run replaced its run (see "Replaced runs").
   conflict     the PR cannot merge into its base (it conflicts).
   closed       the PR was closed without a merge.
   merged       the PR is merged (by --merge, or by someone else).
@@ -40,15 +41,28 @@ instead.
 
 On each round where the checks of a PR changed, the tool prints them with their states.
 
+Runs: each GitHub Actions run of the commit has an entry of its own beside its checks, "NAME (run ID)".
+The entry is pending until the run ends, then it has the conclusion of the run. Thus the PR waits while
+a run has not started all its checks. The counts of checks in the log and in the state file include the
+entries.
+
+Replaced runs: two runs of one workflow can start for the same commit, and the concurrency group then
+cancels one of them. This is usually the older one, but not always. GitHub keeps its canceled checks
+beside the checks of the other run. A run is replaced when the commit has another run of the same
+workflow and the same event that is not canceled or skipped. The tool leaves out the canceled checks
+of a replaced run, and its entry when the run was canceled. Every other check of a replaced run still
+counts.
+
 Before a merge, the tool reads the head commit again through the REST API: its check runs (all
 pages), its commit statuses, and the GitHub Actions runs of that commit. It merges only when
 all of these are true:
 
   - the REST head commit of the PR is the head commit that GraphQL gave, and the GraphQL
     checks belong to that commit;
-  - every check run has a conclusion of success, skipped or neutral, and every commit status
-    passed. A conclusion is the result, whatever the status of the check run says;
-  - the commit has no fewer checks than the most that the tool saw for it;
+  - every check run (without the canceled ones of a replaced run) has a conclusion of success,
+    skipped or neutral, and every commit status passed. A conclusion is the result, whatever the
+    status of the check run says;
+  - the commit has no fewer checks than the most that the tool saw for it (canceled ones included);
   - every workflow run of the commit is completed.
 
 When one of these is false, the PR waits for the next round, and the tool prints why. A check
@@ -110,11 +124,15 @@ query($owner: String!, $repo: String!, $number: Int!) {
     defaultBranchRef { name }
     pullRequest(number: $number) {
       state isDraft mergeable url headRefOid baseRefName author { login }
-      commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { totalCount nodes {
-        __typename
-        ... on CheckRun { name status conclusion detailsUrl }
-        ... on StatusContext { context state targetUrl }
-      } } } } } }
+      commits(last: 1) { nodes { commit { oid
+        checkSuites(first: 100) { nodes { databaseId conclusion
+          workflowRun { databaseId event url workflow { databaseId name } } } }
+        statusCheckRollup { contexts(first: 100) { totalCount nodes {
+          __typename
+          ... on CheckRun { name status conclusion detailsUrl checkSuite { databaseId } }
+          ... on StatusContext { context state targetUrl }
+        } } }
+      } } }
     }
   }
 }'''
@@ -148,6 +166,24 @@ def checks(contexts):
             out.append((c['context'], 'PENDING' if state in ('PENDING', 'EXPECTED') else state,
                         c.get('targetUrl') or ''))
     return out
+
+
+def without_replaced(found, suites, runs):
+    """found without the canceled checks of replaced runs, and with the entries of runs (see "Runs" and
+    "Replaced runs" in the module text). suites holds the check suite of each check in found. runs holds
+    the workflow runs of the commit: id, suite, workflow (its id), event, name, conclusion, link."""
+    def state(run):
+        return (run['conclusion'] or 'PENDING').upper()
+
+    # A skipped run tested nothing, so it replaces no run.
+    live = [run for run in runs if state(run) not in ('CANCELLED', 'SKIPPED')]
+    replaced = {run['suite'] for run in runs
+                if any(other['id'] != run['id'] and other['workflow'] == run['workflow']
+                       and other['event'] == run['event'] for other in live)}
+    kept = [check for check, suite in zip(found, suites, strict=True)
+            if check[1] != 'CANCELLED' or suite not in replaced]
+    return kept + [(f"{run['name']} (run {run['id']})", state(run), run['link']) for run in runs
+                   if state(run) != 'CANCELLED' or run['suite'] not in replaced]
 
 
 def classify(pr, found, merge):
@@ -214,7 +250,14 @@ def fetch(owner, repo, number):
     # The commit whose checks these are, and how many checks it has (more than 100 do not fit one page).
     pr['checked'] = commit.get('oid')
     pr['check_count'] = rollup['contexts']['totalCount'] if rollup else 0
-    return pr, checks(rollup['contexts']['nodes'] if rollup else [])
+    contexts = rollup['contexts']['nodes'] if rollup else []
+    # The check suites also show a run that has no check yet. Those of other apps have no workflow run.
+    runs = [{'id': s['workflowRun']['databaseId'], 'suite': s['databaseId'], 'event': s['workflowRun']['event'],
+             'workflow': s['workflowRun']['workflow']['databaseId'], 'name': s['workflowRun']['workflow']['name'],
+             'conclusion': s['conclusion'], 'link': s['workflowRun']['url']}
+            for s in (commit.get('checkSuites') or {}).get('nodes', []) if s['workflowRun']]
+    suites = [(c.get('checkSuite') or {}).get('databaseId') for c in contexts]
+    return pr, without_replaced(checks(contexts), suites, runs)
 
 
 def rest_lines(*args):
@@ -226,41 +269,45 @@ def rest_lines(*args):
 
 
 def head_checks(owner, repo, number, head, checked, most_seen):
-    """('ok' | 'wait' | 'failed', why, checks): the head commit, read again through the REST API just
+    """('ok' | 'wait' | 'failed', why, checks, count): the head commit, read again through the REST API just
     before a merge. head is the GraphQL head commit, checked the commit of the GraphQL checks, and
-    most_seen the most checks seen for head. The checks are [(name, state, link)], as checks() gives them."""
+    most_seen the most checks seen for head. The checks are [(name, state, link)], as without_replaced()
+    gives them. count is the number of checks on GitHub, with the canceled ones and without the entries of runs."""
     if checked != head:
-        return 'wait', f'the GraphQL checks are of {str(checked)[:7]}, not of the head {head[:7]}', []
+        return 'wait', f'the GraphQL checks are of {str(checked)[:7]}, not of the head {head[:7]}', [], 0
     base = f'repos/{owner}/{repo}'
     pull = rest_lines(f'{base}/pulls/{number}', '--jq', '{sha: .head.sha}')
     runs = rest_lines('--paginate', f'{base}/commits/{head}/check-runs?per_page=100',
-                      '--jq', '.check_runs[] | {name, conclusion, details_url}')
+                      '--jq', '.check_runs[] | {name, conclusion, details_url, suite: .check_suite.id}')
     statuses = rest_lines('--paginate', f'{base}/commits/{head}/status?per_page=100',
                           '--jq', '.statuses[] | {context, state, target_url}')
     workflows = rest_lines('--paginate', f'{base}/actions/runs?head_sha={head}&per_page=100',
-                           '--jq', '.workflow_runs[] | {name, status, html_url}')
+                           '--jq', '.workflow_runs[] | {id, name, status, conclusion, event, workflow: .workflow_id, '
+                                   'suite: .check_suite_id, link: .html_url}')
     if None in (pull, runs, statuses, workflows):
-        return 'wait', 'GitHub did not answer the REST check', []
+        return 'wait', 'GitHub did not answer the REST check', [], 0
     # A check run has a conclusion only when it ended, so the conclusion is the result, as in checks().
     # Do not read the status. GitHub can leave it at in_progress after the job ended with a conclusion
     # and a completed_at (phosphor-libs#82), and a wait on it then never ends.
     found = [(r['name'], (r.get('conclusion') or 'PENDING').upper(), r.get('details_url') or '') for r in runs]
     found += [(s['context'], 'PENDING' if s['state'] == 'pending' else s['state'].upper(), s.get('target_url') or '')
               for s in statuses]
+    count = len(found)
+    found = without_replaced(found, [r['suite'] for r in runs] + [None] * len(statuses), workflows)
     if not pull or pull[0]['sha'] != head:
         rest_head = pull[0].get('sha', '?') if pull else '?'
-        return 'wait', f'the head moved: GraphQL gave {head[:7]}, REST gives {rest_head[:7]}', found
+        return 'wait', f'the head moved: GraphQL gave {head[:7]}, REST gives {rest_head[:7]}', found, count
     if any(state in FAILED for _, state, _ in found):
-        return 'failed', 'a check failed in the REST answer', found
+        return 'failed', 'a check failed in the REST answer', found, count
     pending = [name for name, state, _ in found if state not in PASSED]
     if pending:
-        return 'wait', 'checks still run in the REST answer: ' + ', '.join(pending), found
-    if len(found) < most_seen:
-        return 'wait', f'REST gives {len(found)} checks, but {most_seen} were seen for {head[:7]}', found
+        return 'wait', 'checks still run in the REST answer: ' + ', '.join(pending), found, count
+    if count < most_seen:
+        return 'wait', f'REST gives {count} checks, but {most_seen} were seen for {head[:7]}', found, count
     running = [w['name'] for w in workflows if w['status'] != 'completed']
     if running:
-        return 'wait', 'workflow runs are not completed: ' + ', '.join(running), found
-    return 'ok', '', found
+        return 'wait', 'workflow runs are not completed: ' + ', '.join(running), found, count
+    return 'ok', '', found, count
 
 
 def show(found):
@@ -619,7 +666,7 @@ def wait(args, prs, names, state_file):
             if found:
                 seen_check[p] = True
             seen = (p, head)
-            most_seen[seen] = max(most_seen.get(seen, 0), len(found), pr.get('check_count') or 0)
+            most_seen[seen] = max(most_seen.get(seen, 0), pr.get('check_count') or 0)
             if shown.get(p) != (head, found):
                 shown[p] = (head, found)
                 print(f'{now} {names[p]}: {len(found)} checks of {head[:7]}', flush=True)
@@ -648,8 +695,8 @@ def wait(args, prs, names, state_file):
                       f'and GitHub has not set its base to main', flush=True)
                 continue
             if args.merge and state in ('passed', 'no-checks'):
-                verdict, why, rest = head_checks(*p, head, pr.get('checked'), most_seen[seen])
-                most_seen[seen] = max(most_seen[seen], len(rest))
+                verdict, why, rest, count = head_checks(*p, head, pr.get('checked'), most_seen[seen])
+                most_seen[seen] = max(most_seen[seen], count)
                 if verdict == 'wait':
                     print(f'{now} {names[p]}: not merged yet: {why}', flush=True)
                     if rest:

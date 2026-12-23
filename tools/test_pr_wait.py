@@ -152,11 +152,14 @@ HEAD = '2c09cab07468230a5fa7844c2df3e8fa1428dcce'
 
 class FakeGitHub:
     """Answers the gh calls of pr-wait for one PR, o/r#1, whose head is HEAD. graphql holds the GraphQL
-    checks, rest_runs the REST check runs. Each check is (name, status, conclusion), in GraphQL case."""
+    checks, rest_runs the REST check runs. Each check is (name, status, conclusion), in GraphQL case, with
+    the id of its workflow run as an optional fourth value. runs holds the workflow runs of HEAD, each
+    (id, workflow, event, conclusion). The check suite of a run has the id of the run + 1000."""
 
     def __init__(self, graphql, rest_runs=None, rest_head=HEAD, checked=HEAD, workflows=('completed',),
                  statuses=(), total=None, stack=False, async_states=({'status': 'merged'},), put=None,
-                 put_rc=0, poll_rc=(), below=(), base='main'):
+                 put_rc=0, poll_rc=(), below=(), base='main', runs=None):
+        self.runs = runs
         self.base = base
         self.stack, self.async_states, self.polls = stack, async_states, 0
         self.put = put if put is not None else {'status': 'pending', 'details': {'message': 'Merge request enqueued.', 'uuid': 'u1'}}
@@ -170,8 +173,14 @@ class FakeGitHub:
         def ok(*values):
             return subprocess.CompletedProcess(args, 0, '\n'.join(json.dumps(v) for v in values), '')
         if args[:2] == ('api', 'graphql'):
-            nodes = [run(n, status=st, conclusion=c) for n, st, c in self.graphql]
-            commit = {'oid': self.checked, 'statusCheckRollup': {'contexts': {
+            nodes = [dict(run(n, status=st, conclusion=c), checkSuite={'databaseId': i[0] + 1000 if i else 1})
+                     for n, st, c, *i in self.graphql]
+            suites = [{'databaseId': i + 1000, 'conclusion': c, 'workflowRun': {
+                'databaseId': i, 'event': e, 'url': '', 'workflow': {'databaseId': w, 'name': w}}}
+                for i, w, e, c in self.runs or ()]
+            # The suite of an app that is not GitHub Actions has no workflow run.
+            suites.append({'databaseId': 1, 'conclusion': None, 'workflowRun': None})
+            commit = {'oid': self.checked, 'checkSuites': {'nodes': suites}, 'statusCheckRollup': {'contexts': {
                 'totalCount': len(nodes) if self.total is None else self.total, 'nodes': nodes}}}
             return ok({'data': {'viewer': {'login': 'me'}, 'repository': {'defaultBranchRef': {'name': 'main'}, 'pullRequest': {
                 'state': 'OPEN', 'isDraft': False, 'mergeable': 'MERGEABLE', 'url': '', 'headRefOid': HEAD,
@@ -204,12 +213,18 @@ class FakeGitHub:
         if path == 'repos/o/r/pulls/1':
             return ok({'sha': self.rest_head})
         if path.startswith(f'repos/o/r/commits/{HEAD}/check-runs'):
-            return ok(*({'name': n, 'status': st.lower(), 'conclusion': c and c.lower(), 'details_url': ''}
-                        for n, st, c in self.rest_runs))
+            return ok(*({'name': n, 'status': st.lower(), 'conclusion': c and c.lower(), 'details_url': '',
+                         'suite': i[0] + 1000 if i else 1} for n, st, c, *i in self.rest_runs))
         if path.startswith(f'repos/o/r/commits/{HEAD}/status'):
             return ok(*({'context': n, 'state': st, 'target_url': ''} for n, st in self.statuses))
         if path.startswith(f'repos/o/r/actions/runs?head_sha={HEAD}'):
-            return ok(*({'name': 'CI', 'status': st, 'html_url': ''} for st in self.workflows))
+            if self.runs is not None:
+                return ok(*({'id': i, 'name': w, 'workflow': w, 'event': e, 'suite': i + 1000, 'link': '',
+                             'status': 'completed' if c else 'queued', 'conclusion': c and c.lower()}
+                            for i, w, e, c in self.runs))
+            return ok(*({'id': i, 'name': 'CI', 'workflow': i, 'event': 'pull_request', 'suite': 1,
+                         'link': '', 'status': st, 'conclusion': 'success' if st == 'completed' else None}
+                        for i, st in enumerate(self.workflows)))
         raise AssertionError(f'unexpected gh call: {args}')
 
 
@@ -272,7 +287,20 @@ class BeforeMerge(unittest.TestCase):
         self.assert_waits(FakeGitHub(GREEN, statuses=[('ci/x', 'pending')]), 'checks still run')
 
     def test_workflow_run_not_completed(self):
-        self.assert_waits(FakeGitHub(GREEN, workflows=('completed', 'in_progress')), 'workflow runs are not completed')
+        self.assert_waits(FakeGitHub(GREEN, workflows=('completed', 'in_progress')),
+                          'checks still run in the REST answer: CI (run 1)')
+
+    def test_a_workflow_run_with_a_conclusion_that_is_not_completed(self):
+        fake = FakeGitHub(GREEN)
+        inner = fake.__call__
+
+        def stale(*args):
+            r = inner(*args)
+            if any('/actions/runs?' in a for a in args):
+                r.stdout = r.stdout.replace('"status": "completed"', '"status": "in_progress"')
+            return r
+        stale.merges = fake.merges
+        self.assert_waits(stale, 'workflow runs are not completed')
 
     def test_merges_the_checked_head(self):
         fake = FakeGitHub(GREEN)
@@ -282,6 +310,161 @@ class BeforeMerge(unittest.TestCase):
         self.assertEqual(fake.merges[0][-2:], ('--match-head-commit', HEAD))
         # The log shows what the merge was made on.
         self.assertIn('merging 2c09cab on these checks:\n    CI / Changes: SUCCESS', out)
+
+
+class ReplacedRun(unittest.TestCase):
+    """Two runs of one workflow for one commit: the concurrency group cancels one of them, and GitHub keeps
+    its canceled check runs beside those of the other run. Phosphor#120 "failed" while its other run was queued."""
+
+    OLD = [('CI / Pins', 'COMPLETED', 'CANCELLED', 1), ('CI / Nix (${{ matrix.system }})', 'COMPLETED', 'CANCELLED', 1)]
+    LINT = [('Lint / Lint', 'COMPLETED', 'SUCCESS', 9)]
+    CANCELED = (1, 'CI', 'pull_request', 'CANCELLED')
+
+    def wait(self, checks, runs, merge, rest=None):
+        fake = FakeGitHub(checks, runs=runs, rest_runs=rest)
+        out = io.StringIO()
+        argv = ['pr-wait', *(['--merge'] if merge else []), '--interval', '0', '--timeout', '0', 'o/r#1']
+        with mock.patch.object(pw, 'gh', fake), mock.patch.object(pw, 'stale_copy', return_value=None), \
+                mock.patch.object(pw.time, 'sleep'), mock.patch.object(pw, 'failed_log', return_value=''), \
+                mock.patch.object(sys, 'argv', argv), \
+                contextlib.redirect_stdout(out):
+            code = pw.main()
+        return code, len(fake.merges), out.getvalue()
+
+    def assert_result(self, checks, runs, result):
+        """The same result with --merge, without it, and when only the REST answer has the canceled checks."""
+        code, _, out = self.wait(checks, runs, merge=False)
+        self.assertEqual(code, pw.EXIT[result], out)
+        merges = int(result == 'passed')
+        code, merged, out = self.wait(checks, runs, merge=True)
+        self.assertEqual((code, merged), (pw.EXIT[result], merges), out)
+        with mock.patch.object(pw, 'fetch', return_value=(
+                dict(pr(), mine=True, headRefOid=HEAD, checked=HEAD), [('Lint / Lint', 'SUCCESS', '')])):
+            code, merged, out = self.wait(checks, runs, merge=True)
+        self.assertEqual((code, merged), (pw.EXIT[result], merges), out)
+
+    def test_newer_run_pending(self):
+        new = [('CI / Pins', 'COMPLETED', 'SUCCESS', 2), ('CI / Nix (x86_64-linux)', 'QUEUED', None, 2)]
+        self.assert_result(self.OLD + new, [self.CANCELED, (2, 'CI', 'pull_request', None)], 'timeout')
+
+    def test_newer_run_green(self):
+        new = [('CI / Pins', 'COMPLETED', 'SUCCESS', 2), ('CI / Nix (x86_64-linux)', 'COMPLETED', 'SUCCESS', 2)]
+        self.assert_result(self.OLD + new, [self.CANCELED, (2, 'CI', 'pull_request', 'SUCCESS')], 'passed')
+
+    def test_one_of_three_runs_is_not_canceled(self):
+        new = [('CI / Pins', 'COMPLETED', 'CANCELLED', 2), ('CI / Pins', 'COMPLETED', 'SUCCESS', 3)]
+        self.assert_result(self.OLD + new, [(3, 'CI', 'pull_request', 'SUCCESS'), self.CANCELED,
+                                            (2, 'CI', 'pull_request', 'CANCELLED')], 'passed')
+
+    def test_canceled_with_no_other_run(self):
+        self.assert_result(self.OLD + self.LINT, [self.CANCELED, (9, 'Lint', 'pull_request', 'SUCCESS')], 'failed')
+
+    def test_the_run_with_the_higher_id_is_canceled(self):
+        # Phosphor#121 at da6a8444: both runs started in the same second, and GitHub canceled the higher ID.
+        low, high = 51399140877, 51399141344
+        checks = [('CI / Pins', 'COMPLETED', 'CANCELLED', high), ('CI / Changes', 'COMPLETED', 'SUCCESS', low)]
+        for conclusion, result in (('SUCCESS', 'passed'), (None, 'timeout'), ('FAILURE', 'failed')):
+            runs = [(low, 'CI', 'pull_request', conclusion), (high, 'CI', 'pull_request', 'CANCELLED')]
+            self.assert_result(checks, runs, result)
+            # The same when the canceled run has no check.
+            self.assert_result(checks[1:], runs, result)
+
+    def test_a_run_does_not_replace_itself(self):
+        for conclusion in (None, 'SUCCESS'):
+            self.assert_result(self.OLD + self.LINT, [(1, 'CI', 'pull_request', conclusion),
+                                                      (9, 'Lint', 'pull_request', 'SUCCESS')], 'failed')
+
+    def test_each_run_is_canceled(self):
+        runs = [self.CANCELED, (2, 'CI', 'pull_request', 'CANCELLED')]
+        self.assert_result(self.OLD + self.LINT + [('CI / Pins', 'COMPLETED', 'CANCELLED', 2)],
+                           runs + [(9, 'Lint', 'pull_request', 'SUCCESS')], 'failed')
+
+    def test_a_skipped_run_replaces_no_run(self):
+        # A skipped run tested nothing.
+        self.assert_result(self.OLD + [('CI / Pins', 'COMPLETED', 'SKIPPED', 2)],
+                           [self.CANCELED, (2, 'CI', 'pull_request', 'SKIPPED')], 'failed')
+
+    def test_a_run_that_github_cancels_now(self):
+        # A check is canceled already, and the run has no conclusion yet.
+        self.assert_result(self.OLD, [(1, 'CI', 'pull_request', None), (2, 'CI', 'pull_request', None)], 'timeout')
+
+    def test_a_failure_in_the_newer_run(self):
+        new = [('CI / Pins', 'COMPLETED', 'FAILURE', 2), ('CI / Lint', 'QUEUED', None, 2)]
+        self.assert_result(self.OLD + new, [self.CANCELED, (2, 'CI', 'pull_request', None)], 'failed')
+
+    def test_a_failure_in_the_canceled_run(self):
+        for conclusion in ('FAILURE', 'TIMED_OUT'):
+            checks = self.OLD + [('CI / Lint', 'COMPLETED', conclusion, 1), ('CI / Pins', 'COMPLETED', 'SUCCESS', 2)]
+            self.assert_result(checks, [self.CANCELED, (2, 'CI', 'pull_request', 'SUCCESS')], 'failed')
+
+    def test_another_run_of_another_workflow_or_event(self):
+        for workflow, event in (('Lint', 'pull_request'), ('CI', 'push')):
+            self.assert_result(self.OLD + self.LINT, [self.CANCELED, (9, workflow, event, 'SUCCESS')], 'failed')
+
+    def test_newer_run_with_no_or_few_checks_yet(self):
+        # The green checks are not all of them: the newer run has more to start.
+        runs = [self.CANCELED, (2, 'CI', 'pull_request', None), (9, 'Lint', 'pull_request', 'SUCCESS')]
+        self.assert_result(self.OLD, runs, 'timeout')
+        self.assert_result(self.OLD + self.LINT, runs, 'timeout')
+        self.assert_result(self.OLD + self.LINT + [('CI / Pins', 'COMPLETED', 'SUCCESS', 2)], runs, 'timeout')
+
+    def test_newer_run_that_ended_with_no_checks(self):
+        runs = [self.CANCELED, (2, 'CI', 'pull_request', 'STARTUP_FAILURE'), (9, 'Lint', 'pull_request', 'SUCCESS')]
+        self.assert_result(self.OLD + self.LINT, runs, 'failed')
+
+    def test_a_canceled_run_with_no_checks(self):
+        # The concurrency group can cancel the older run before it has a check. Only the runs then show it.
+        lint = (9, 'Lint', 'pull_request', 'SUCCESS')
+        first = [('CI / Pins', 'COMPLETED', 'SUCCESS', 2)]
+        self.assert_result(self.LINT, [self.CANCELED, lint], 'failed')
+        for conclusion, result in ((None, 'timeout'), ('STARTUP_FAILURE', 'failed'), ('CANCELLED', 'failed')):
+            runs = [self.CANCELED, (2, 'CI', 'pull_request', conclusion), lint]
+            self.assert_result(self.LINT, runs, result)
+        runs = [self.CANCELED, (2, 'CI', 'pull_request', None), lint]
+        self.assert_result(self.LINT + first, runs, 'timeout')
+        # The entry of the newer run is not a check of the commit: the count of checks still agrees.
+        runs = [self.CANCELED, (2, 'CI', 'pull_request', 'SUCCESS'), lint]
+        self.assert_result(self.LINT + first, runs, 'passed')
+
+    def test_a_replaced_run_with_no_checks_that_was_not_canceled(self):
+        new = [('CI / Pins', 'COMPLETED', 'SUCCESS', 2)]
+        for conclusion, result in ((None, 'timeout'), ('STARTUP_FAILURE', 'failed')):
+            runs = [(1, 'CI', 'pull_request', conclusion), (2, 'CI', 'pull_request', 'SUCCESS')]
+            self.assert_result(new, runs, result)
+
+    def test_the_conclusion_of_a_run_counts_when_its_checks_passed(self):
+        # A run can end, or still have jobs to start, when each check that it has so far passed.
+        one = [('CI / Changes', 'COMPLETED', 'SUCCESS', 1)]
+        for conclusion, result in (('CANCELLED', 'failed'), ('FAILURE', 'failed'), (None, 'timeout'),
+                                   ('SUCCESS', 'passed')):
+            self.assert_result(one, [(1, 'CI', 'pull_request', conclusion)], result)
+        two = one + [('CI / Changes', 'COMPLETED', 'SUCCESS', 2)]
+        for conclusion, result in (('TIMED_OUT', 'failed'), (None, 'timeout'), ('CANCELLED', 'passed')):
+            self.assert_result(two, [(1, 'CI', 'pull_request', conclusion), (2, 'CI', 'pull_request', 'SUCCESS')],
+                               result)
+
+    def test_the_entry_of_a_run_is_not_in_the_check_count(self):
+        # Round 1 waits for a late commit status of the REST answer. Round 2 merges.
+        fake = FakeGitHub(self.LINT + [('CI / Pins', 'COMPLETED', 'SUCCESS', 2)], statuses=[('ci/x', 'pending')],
+                          runs=[self.CANCELED, (2, 'CI', 'pull_request', 'SUCCESS'),
+                                (9, 'Lint', 'pull_request', 'SUCCESS')])
+
+        def sleep(seconds):
+            fake.statuses = [('ci/x', 'success')]
+        out = io.StringIO()
+        with mock.patch.object(pw, 'gh', fake), mock.patch.object(pw, 'stale_copy', return_value=None), \
+                mock.patch.object(pw.time, 'sleep', sleep), contextlib.redirect_stdout(out), \
+                mock.patch.object(sys, 'argv', ['pr-wait', '--merge', '--interval', '0', '--timeout', '5', 'o/r#1']):
+            code = pw.main()
+        self.assertEqual((code, len(fake.merges)), (0, 1), out.getvalue())
+
+    def test_rest_gives_fewer_checks_than_seen(self):
+        # GraphQL saw four checks, two of them canceled. A REST answer that lacks one of them is not complete.
+        new = [('CI / Pins', 'COMPLETED', 'SUCCESS', 2), ('CI / Lint', 'COMPLETED', 'SUCCESS', 2)]
+        runs = [self.CANCELED, (2, 'CI', 'pull_request', 'SUCCESS')]
+        code, merged, out = self.wait(self.OLD + new, runs, merge=True, rest=self.OLD + new[:1])
+        self.assertEqual((code, merged), (pw.EXIT['timeout'], 0), out)
+        self.assertIn('REST gives 3 checks, but 4 were seen', out)
 
 
 class Stack(unittest.TestCase):
