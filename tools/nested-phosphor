@@ -16,7 +16,8 @@
 Every process runs in a private HOME, XDG_RUNTIME_DIR, XDG_*_HOME, private D-Bus session bus and
 empty private system bus, with host display, session bus, terminal, editor, and agent variables
 scrubbed. No command touches the user's running desktop, and stop terminates only recorded PIDs
-whose /proc start time matches.
+whose /proc start time matches. The programs of a session do not reach the light of a real monitor or keyboard:
+their /dev has no I2C, DisplayPort AUX or HID node, and their /sys is read-only and lists no backlight or LED.
 
 Phosphor runs with --test-mode (capture and dump) unless start gets --no-test-mode. It loads the
 Vulkan validation layers only when start gets --vulkan-validation.
@@ -34,6 +35,7 @@ comes from the build of its app. start, shell and run print each binary that the
 from __future__ import annotations
 
 import argparse
+import ctypes
 import fcntl
 import json
 import os
@@ -608,10 +610,10 @@ HOST_ROOT = "/"
 
 def sandbox_shows(path: str, state: dict[str, Any]) -> bool:
     """Whether the demo identity sandbox of the session shows the host path at its own path, with the host's
-    content. These are the system folders (SANDBOX_SYSTEM_PATHS), /dev, /run/dbus with the host system bus, and
+    content. These are the system folders (SANDBOX_SYSTEM_PATHS) but /sys, /run/dbus with the host system bus, and
     the folders of --sandbox-bind, but nothing in SANDBOX_REFUSED_ROOTS. The folders that the session binds for
     its programs are not in this list."""
-    roots = [*SANDBOX_SYSTEM_PATHS, "/dev", *(state["identity"].get("binds") or [])]
+    roots = [*(p for p in SANDBOX_SYSTEM_PATHS if p != "/sys"), *(state["identity"].get("binds") or [])]
     if state.get("system_bus") == "host":
         roots.append("/run/dbus")
     clean = os.path.normpath(path)
@@ -624,12 +626,15 @@ def bind_refused(path: str, identity: dict[str, Any], session_dir: str = "") -> 
     The mount table of the sandbox shows the resolved path of each bind. So does each session variable for the
     session directory, which start checks with this function too. A path is refused when it is /, a runtime
     folder /run/user/<uid>, or holds a folder of SANDBOX_MOUNT_POINTS or the session directory. It is also
-    refused when it is in SANDBOX_REFUSED_ROOTS or SANDBOX_SUITE, or names the host account or machine."""
+    refused when it is in SANDBOX_REFUSED_ROOTS or SANDBOX_SUITE, or names the host account or machine. /sys and
+    /dev are refused with all that is in them but /dev/shm, because a bind shows the lights again."""
     words = identity.get("account_words") or []
     held = (*SANDBOX_MOUNT_POINTS, *([session_dir] if session_dir else []), *SANDBOX_REFUSED_ROOTS)
     for form in dict.fromkeys((os.path.normpath(path), os.path.realpath(path))):
         if any(_below(h, form) for h in held) or re.fullmatch(r"/run/user/[0-9]+", form):
             return True  # form is a held folder, a folder above one, /, or a runtime folder
+        if any(_below(form, r) for r in ("/sys", "/dev")) and not _below(form, "/dev/shm"):
+            return True
         if any(_below(form, r) for r in (*SANDBOX_REFUSED_ROOTS, SANDBOX_SUITE)) or path_names_account(form, words):
             return True
     return False
@@ -650,7 +655,8 @@ def _show_host_paths(paths: list[str]) -> list[str]:
         if (target := _host_link_target(path)) is not None:
             args += ["--symlink", target, path]
         elif os.path.isdir(host_path):
-            args += ["--bind", host_path, path]
+            # /sys holds the brightness of each light, and a udev rule can let the user write it
+            args += ["--ro-bind" if path == "/sys" else "--bind", host_path, path]
     return args
 
 
@@ -685,6 +691,259 @@ def _var_binds() -> list[str]:
 HOLDER_PATHS = ["/usr", "/bin", "/lib", "/lib32", "/lib64", "/libx32", "/nix/store", "/gnu"]
 
 
+# The entries of /dev that no session shows, because they lead to the light of a real monitor or keyboard. ddcutil
+# (the brightness service of the shell) sends DDC/CI to a monitor through i2c-N, and to a USB monitor through usb
+# (hiddev) and hidraw. The ddcci driver has its nodes in bus. drm_dp_aux reaches the light of a DisplayPort panel.
+LIGHT_DEVICES = re.compile(r"i2c-\d+|drm_dp_aux\d+|hidraw\d+|usb|bus")
+# A program can press the brightness keys of the host with these: it writes to a real keyboard (input) or makes one.
+INPUT_DEVICES = frozenset({"input", "uinput", "uhid"})
+# The kernel consoles and serial ports. No session uses them, and each one costs a mount.
+UNUSED_DEVICES = re.compile(r"tty\w+|vcs\w*")
+# The folders of /sys/class whose devices have a brightness. The shell lists them, and then asks logind to write.
+LIGHT_CLASSES = ("backlight", "leds")
+# The entries that the new /dev has of its own (bwrap --dev, and _mount_private_dev). The host's ptmx does not work
+# outside the host's /dev, so a session process has a devpts of its own.
+OWN_DEVICES = frozenset({"console", "core", "fd", "ptmx", "pts", "stderr", "stdin", "stdout"})
+
+
+def shown_devices(dev: str) -> list[str]:
+    """The entries of the host folder dev (/dev) that a session shows. These are all but LIGHT_DEVICES,
+    INPUT_DEVICES, UNUSED_DEVICES, OWN_DEVICES and the disks. A session gets a new /dev with these entries, and not the host's /dev
+    with some of them covered. So a node that the host adds later, such as the I2C bus of a new monitor, does not
+    show."""
+    names: list[str] = []
+    for name in sorted(os.listdir(dev)):
+        if LIGHT_DEVICES.fullmatch(name) or UNUSED_DEVICES.fullmatch(name) or name in INPUT_DEVICES | OWN_DEVICES:
+            continue
+        try:
+            disk = stat.S_ISBLK(os.lstat(os.path.join(dev, name)).st_mode)
+        except FileNotFoundError:
+            continue  # the host removed it
+        if not disk:
+            names.append(name)
+    return names
+
+
+def _link_target(path: str) -> str | None:
+    """The target of the link path, '' when path is no link, or None when the host removed it."""
+    try:
+        return os.readlink(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ""
+
+
+def _device_binds() -> list[str]:
+    """bwrap arguments for the /dev of the sandbox (shown_devices), and for the empty folders of LIGHT_CLASSES.
+    They come after the bind of /sys."""
+    dev = os.path.join(HOST_ROOT, "dev")
+    args = ["--dev", "/dev"]
+    for name in shown_devices(dev) if os.path.isdir(dev) else []:
+        host_path = os.path.join(dev, name)
+        if link := _link_target(host_path):
+            args += ["--symlink", link, f"/dev/{name}"]
+        elif link is not None:
+            args += ["--dev-bind-try", host_path, f"/dev/{name}"]
+    for name in LIGHT_CLASSES:
+        if os.path.isdir(os.path.join(HOST_ROOT, "sys/class", name)):
+            args += ["--tmpfs", f"/sys/class/{name}"]
+    return args
+
+
+# Flags of unshare(2) and mount(2).
+CLONE_NEWNS, CLONE_NEWUSER = 0x00020000, 0x10000000
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REMOUNT = 1, 2, 4, 8, 32
+MS_NOATIME, MS_NODIRATIME, MS_BIND, MS_REC, MS_RELATIME = 1024, 2048, 4096, 16384, 1 << 21
+ST_RELATIME = 4096  # The flag of statvfs. The other flags have the value of their MS_ flag.
+
+
+def _libc_call(name: str, *args: Any) -> None:
+    if getattr(ctypes.CDLL(None, use_errno=True), name)(*args) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, f"{name}: {os.strerror(code)}")
+
+
+def _mount(source: str, target: str, kind: str, flags: int, options: str = "") -> None:
+    _libc_call("mount", source.encode(), target.encode(), kind.encode() or None, ctypes.c_ulong(flags),
+               options.encode() or None)
+
+
+def _terminal_name() -> str:
+    """The path of the caller's terminal, or '' when stdin, stdout and stderr are not one."""
+    for fd in (0, 1, 2):
+        try:
+            return os.ttyname(fd)
+        except OSError:
+            continue
+    return ""
+
+
+def _mount_private_dev(dev: str) -> None:
+    """Cover the folder dev with a new one that has shown_devices and OWN_DEVICES."""
+    terminal = _terminal_name()
+    host = os.open(dev, os.O_PATH | os.O_DIRECTORY)
+    try:
+        source = f"/proc/self/fd/{host}"  # the host's folder, also when the new one covers it
+        names = shown_devices(source)
+        _mount("tmpfs", dev, "tmpfs", MS_NOSUID | MS_NOEXEC, "mode=0755")
+        for name in names:
+            old, new = f"{source}/{name}", os.path.join(dev, name)
+            if link := _link_target(old):
+                os.symlink(link, new)
+            if link or link is None:
+                continue
+            folder = os.path.isdir(old)
+            if folder:
+                os.mkdir(new)
+            else:
+                Path(new).touch()
+            try:
+                _mount(old, new, "", MS_BIND | MS_REC)
+            except FileNotFoundError:  # the host removed the device after the listing
+                if folder:
+                    os.rmdir(new)
+                else:
+                    os.unlink(new)
+        os.mkdir(os.path.join(dev, "pts"))
+        _mount("devpts", os.path.join(dev, "pts"), "devpts", MS_NOSUID | MS_NOEXEC,
+               "newinstance,ptmxmode=0666,mode=0620")
+        for name, target in (("ptmx", "pts/ptmx"), ("core", "/proc/kcore"), ("fd", "/proc/self/fd"),
+                             ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"),
+                             ("stderr", "/proc/self/fd/2")):
+            os.symlink(target, os.path.join(dev, name))
+        if terminal.startswith("/dev/pts/"):
+            # The caller's terminal is not in the new devpts. ttyname() finds it here, as with bwrap --dev.
+            Path(dev, "console").touch()
+            _mount(source + terminal.removeprefix("/dev"), os.path.join(dev, "console"), "", MS_BIND)
+    finally:
+        os.close(host)
+
+
+def _mount_private_sys(sys_dir: str) -> None:
+    """Make the folder sys_dir (/sys) read-only, with empty folders of LIGHT_CLASSES."""
+    _mount(sys_dir, sys_dir, "", MS_BIND | MS_REC)
+    # The kernel refuses a remount that drops a flag of the host's mount
+    old = os.statvfs(sys_dir).f_flag
+    keep = old & (MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME)
+    _mount("", sys_dir, "", MS_REMOUNT | MS_BIND | MS_RDONLY | keep | (MS_RELATIME if old & ST_RELATIME else 0))
+    for name in LIGHT_CLASSES:
+        if os.path.isdir(folder := os.path.join(sys_dir, "class", name)):
+            _mount("tmpfs", folder, "tmpfs", MS_RDONLY)
+
+
+def reachable_lights(root: str, host_bus: bool) -> list[str]:
+    """The host paths (below root) that let this user change a real light. It opens none of them. An I2C or
+    HID device counts when this user can open it at all, because its ioctl calls do not need write access. A light in
+    LIGHT_CLASSES counts when this user can write its brightness, or when logind on the host's system bus can."""
+    dev, found = os.path.join(root, "dev"), []
+    nodes = [Path(dev, n) for n in os.listdir(dev) if LIGHT_DEVICES.fullmatch(n)] if os.path.isdir(dev) else []
+    nodes += [*Path(dev, "usb").glob("hiddev*"), *Path(dev, "bus/ddcci").glob("*")]
+    found += [str(p) for p in sorted(nodes) if not p.is_dir() and (os.access(p, os.R_OK) or os.access(p, os.W_OK))]
+    # These need write access. Each user can read the USB devices.
+    nodes = [Path(dev, "uinput"), Path(dev, "uhid"), *Path(dev, "input").glob("event*"), *Path(dev, "bus/usb").glob("*/*")]
+    found += [str(p) for p in sorted(nodes) if os.access(p, os.W_OK)]
+    for path in sorted(p for c in LIGHT_CLASSES for p in Path(root, "sys/class", c).glob("*/brightness")):
+        light = path.parent.parent.name == "backlight" or "kbd" in path.parent.name
+        if light and (host_bus or os.access(path, os.W_OK)):
+            found.append(str(path))
+    return found
+
+
+# The option of the harness that hides the lights and runs a program (hide_lights).
+HIDE_OPTION = "--hide-lights"
+
+
+def _exec_program(cmd: list[str]) -> None:
+    """Replace this process by cmd. Python ignores SIGPIPE and SIGXFSZ, and the program would inherit that."""
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    os.execvp(cmd[0], cmd)
+
+
+def _enter_light_namespaces(root: str, pid: int, start: int) -> None:
+    """Enter namespaces that show no real light. The user namespace is that of process pid when it still runs and
+    has one of its own, else a new one. The mount namespace is new."""
+    joined = -1
+    try:
+        joined = os.open(f"/proc/{pid}/ns/user", os.O_RDONLY)
+        own = os.stat("/proc/self/ns/user")
+        if not process_matches(pid, start) or os.path.samestat(os.fstat(joined), own):
+            os.close(joined)
+            joined = -1
+    except OSError:
+        pass  # the process ended
+    if joined >= 0:
+        try:
+            _libc_call("setns", joined, CLONE_NEWUSER)
+            _libc_call("unshare", CLONE_NEWNS)
+        finally:
+            os.close(joined)
+    else:
+        uid, gid = os.getuid(), os.getgid()
+        _libc_call("unshare", CLONE_NEWUSER | CLONE_NEWNS)
+        for name, value in (("setgroups", "deny"), ("uid_map", f"{uid} {uid} 1"), ("gid_map", f"{gid} {gid} 1")):
+            Path("/proc/self", name).write_text(value, encoding="ascii")
+    _mount_private_dev(os.path.join(root, "dev"))
+    _mount_private_sys(os.path.join(root, "sys"))
+    try:
+        os.chdir(os.getcwd())  # a current folder in /dev or /sys is still the host's, so find it again by its path
+    except OSError:
+        os.chdir("/")
+
+
+def _light_namespaces_error(root: str, pid: int, start: int) -> str:
+    """Why a process cannot enter the namespaces, or ''. A child tries it, because a process that fails halfway
+    keeps a user namespace without its user ID."""
+    read_fd, write_fd = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            _enter_light_namespaces(root, pid, start)
+        except BaseException as exc:  # noqa: BLE001 the child must end here in every case
+            os.write(write_fd, (str(exc) or type(exc).__name__).encode()[:4096])
+        os._exit(0)
+    os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as reader:
+        text = reader.read().decode(errors="replace")
+    _pid, status = os.waitpid(child, 0)
+    return text or ("" if status == 0 else f"the test process ended with status {status}")
+
+
+def hide_lights(argv: list[str]) -> int:
+    """Run a program of a session without a sandbox in namespaces that show no real light. argv is ROOT BUS PID
+    START PROGRAM... from prepare_launch. ROOT is HOST_ROOT, and BUS is host or private.
+
+    PID and START are the session bus, or 0 before it runs. All processes of the session share its user namespace,
+    because the kernel lets no process look into one of another user namespace (/proc/PID/exe, gdb). The user ID
+    stays the same, and the program gets no capability, so it cannot undo the mounts. It replaces this process,
+    so it keeps the process ID that the session records. When the kernel refuses the namespaces, the program runs
+    only if this user can reach no light (reachable_lights)."""
+    if len(argv) < 5:
+        print(f"nested-phosphor: error: {HIDE_OPTION} needs ROOT BUS PID START PROGRAM...", file=sys.stderr)
+        return 1
+    root, bus, pid, start, cmd = argv[0], argv[1], int(argv[2]), int(argv[3]), argv[4:]
+    reason = _light_namespaces_error(root, pid, start)
+    if not reason:
+        try:
+            _enter_light_namespaces(root, pid, start)
+        except OSError as exc:
+            print(f"nested-phosphor: error: cannot hide the lights of the real devices: {exc}", file=sys.stderr)
+            return 1
+    elif lights := reachable_lights(root, bus == "host"):
+        print(
+            f"nested-phosphor: error: cannot hide the lights of the real devices from {cmd[0]}: {reason}. This user "
+            f"can use {', '.join(lights)}. Allow unprivileged user namespaces, or remove that access.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        _exec_program(cmd)
+    except OSError as exc:
+        print(f"nested-phosphor: error: cannot run {cmd[0]}: {exc.strerror}", file=sys.stderr)
+    return 127
+
+
 # The shell script that closes the namespace descriptors before the program of a joined sandbox runs.
 CLOSER_SCRIPT = 'exec {userns}<&- {pidns}<&-; exec "$@"'
 # The option of the harness that joins the session's namespaces and runs bwrap (join_session_namespaces).
@@ -697,7 +956,9 @@ def wrap_identity(
     """cmd inside bubblewrap when the session has a demo identity and bwrap is installed, else cmd.
 
     The sandbox starts empty. It shows only these host folders, each at its own path:
-    - The system folders (_system_binds), /dev, and /run/dbus with the host system bus.
+    - The system folders (_system_binds), and /run/dbus with the host system bus. /sys is read-only and lists no
+      light (LIGHT_CLASSES).
+    - The entries of /dev that lead to no light (shown_devices).
     - The folders of --sandbox-bind, and the binds of the session. These are the folder (or the file) of a
       program outside the suite checkout, the library folders of library_dirs, and the session's sockets.
     The suite checkout is at SANDBOX_SUITE (read-only), and every argument in it moves there. /tmp is the
@@ -761,7 +1022,7 @@ def wrap_identity(
     args += _system_binds(state.get("system_bus") == "host")
     if os.path.isdir(os.path.join(HOST_ROOT, "etc/profiles/per-user")):
         args += ["--tmpfs", "/etc/profiles/per-user"]
-    args += ["--dev-bind", "/dev", "/dev", "--proc", "/proc", "--bind", str(tmp_dir), "/tmp"]
+    args += [*_device_binds(), "--proc", "/proc", "--bind", str(tmp_dir), "/tmp"]
     args += _var_binds()
     args += ["--ro-bind", str(ident_dir / "machine-id"), "/var/lib/dbus/machine-id"]
     args += ["--ro-bind", suite_root, SANDBOX_SUITE]
@@ -831,7 +1092,7 @@ def join_session_namespaces(argv: list[str]) -> int:
             if key in cmd:  # Only the first one. wrap_identity puts it before the program's own arguments.
                 cmd[cmd.index(key)] = value
         try:
-            os.execv(cmd[0], cmd)
+            _exec_program(cmd)
         except OSError as exc:
             print(f"nested-phosphor: error: cannot run {cmd[0]}: {exc.strerror}", file=sys.stderr)
         return 1
@@ -988,7 +1249,8 @@ SESSION_ENV_KEYS = frozenset(
 
 
 def prepare_launch(state: dict[str, Any], cmd: list[str], env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
-    """The command and environment of a session process, in the demo identity sandbox when the session has one.
+    """The command and environment of a session process, in the demo identity sandbox when the session has one,
+    else through hide_lights.
 
     In the sandbox, every path in the suite checkout moves to SANDBOX_SUITE. A path-list entry or variable that
     still names the host account or machine is dropped, except the variables of the session itself
@@ -997,7 +1259,10 @@ def prepare_launch(state: dict[str, Any], cmd: list[str], env: dict[str, str]) -
     the library directories of the program (see library_dirs), then those of the session's other binaries. So
     a suite program that a session process starts by name finds its libraries too."""
     if not _sandboxed(state):
-        return cmd, env
+        bus = "host" if state.get("system_bus") == "host" else "private"
+        first = (state.get("processes") or {}).get("dbus") or {}
+        joined = [str(first.get("pid") or 0), str(first.get("pid_start") or 0)]
+        return [sys.executable, "-I", str(Path(__file__).resolve()), HIDE_OPTION, HOST_ROOT, bus, *joined, *cmd], env
     suite_root = state["identity"]["suite_root"]
     leaks = state["identity"].get("account_words") or host_identity_words(dict(os.environ))
     moved = {k: to_sandbox_path(v, suite_root) for k, v in env.items()}
@@ -1837,6 +2102,8 @@ def write_env_file(session_dir: Path, state: dict[str, Any], host_env: dict[str,
         )
     lines = [
         "# Generated by workspace/tools/nested-phosphor. Source in bash or zsh to target this session.",
+        "# A program that you start from that shell runs on the host and can reach the real monitor. For a shell or",
+        "# another program, use: nested-phosphor run -- PROGRAM",
         f"unset {' '.join(unset_vars)}",
     ]
     for key in sorted(curated):
@@ -2023,7 +2290,7 @@ def _launch_lambent(
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    entry = record_process(proc, name="shell", cmd=cmd, log=shell_log, group=cmd[0] != str(lambent_bin))
+    entry = record_process(proc, name="shell", cmd=cmd, log=shell_log, group=_sandboxed(state))
     if not wait_for_unix_socket(lambent_sock, proc, timeout):
         stop_recorded_process(entry, proc=proc)
         tail = _tail_file(shell_log, 40)
@@ -2092,7 +2359,10 @@ def _launch_app_bg(
         suffix += 1
 
     log_path = session_dir / f"app-{unique_name}.log"
-    wrapped, client_env = prepare_launch(state, cmd, build_client_env(state, _app_plugin_paths(cmd)))
+    app_env = build_client_env(state, _app_plugin_paths(cmd))
+    if not _sandboxed(state) and not shutil.which(cmd[0], path=app_env.get("PATH")):
+        raise HarnessError(f"cannot run {cmd[0]}: no such program")  # hide_lights can only write that to the log
+    wrapped, client_env = prepare_launch(state, cmd, app_env)
     with log_path.open("wb") as log_file:
         proc = subprocess.Popen(
             wrapped,
@@ -2102,7 +2372,7 @@ def _launch_app_bg(
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    entry = record_process(proc, name=unique_name, cmd=wrapped, log=log_path, group=wrapped is not cmd)
+    entry = record_process(proc, name=unique_name, cmd=wrapped, log=log_path, group=_sandboxed(state))
     apps.append(entry)
     return entry, proc
 
@@ -2390,7 +2660,7 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
                 start_new_session=True,
             )
         comp_entry = record_process(
-            comp_proc, name="compositor", cmd=comp_cmd, log=stderr_log, group=comp_cmd[0] != str(phosphor_bin)
+            comp_proc, name="compositor", cmd=comp_cmd, log=stderr_log, group=_sandboxed(state)
         )
         started_records.append((comp_entry, comp_proc))
         state["processes"]["compositor"] = comp_entry
@@ -2768,13 +3038,24 @@ showcase media with no personal data:
     tools/nested-phosphor capture --session demo /tmp/shot.png
     tools/nested-phosphor stop --session demo --clean
 
+  A program that start or run starts does not change the brightness of a real monitor or
+  keyboard. It sees no I2C, DisplayPort AUX, HID, USB, input or uinput device in /dev, no
+  disk, and a read-only /sys that lists no backlight and no LED. So a game has no gamepad.
+  When the kernel refuses the namespaces for that, a program starts only if your account can
+  change no such light.
+  Two routes stay open. A program that you start from a shell with env.sh runs on the host,
+  so use run instead. With --system-bus host, a program can ask logind or UPower of the host
+  for a new brightness. The shell does not, because it finds no backlight.
+  In a session, the files of root have the owner 65534 (nobody). So the shell and the
+  compositor refuse plugins that are installed in /usr, and setuid programs do not work.
+
   --demo-identity NAME@HOST sets USER, LOGNAME, HOSTNAME and TZ=UTC (change it with --tz).
   Of the host variables, only the locale, terminal, shell, graphics and Qt ones stay, and
   none that names the host user, HOME or machine. With bubblewrap
   installed, every process runs in a sandbox. It sees NAME in /etc/passwd and HOST in uname
   and /etc/hosts. HOME is /home/NAME, the only folder in /home. /tmp is a folder of the
-  session. Of the host, the sandbox shows only /usr, /etc, /dev, /sys, the other system
-  folders and the folders of programs and libraries outside the suite. Add a folder with
+  session. Of the host, the sandbox shows only /usr, /etc, /dev and /sys (without the
+  lights), the other system folders and the folders of programs and libraries outside the suite. Add a folder with
   --sandbox-bind DIR. No folder that the sandbox shows may be in /home or name the account
   or machine, and that includes the session directory (the default does not). All
   processes of the session share one PID namespace, so /proc and ps show only them. On
@@ -2941,6 +3222,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == [JOIN_OPTION]:
         return join_session_namespaces(argv[1:])
+    if argv[:1] == [HIDE_OPTION]:
+        return hide_lights(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     ctx = detect_repo_context(change_set=getattr(args, "change_set", None))
