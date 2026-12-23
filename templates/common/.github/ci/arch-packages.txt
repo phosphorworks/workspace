@@ -26,3 +26,7 @@ kglobalaccel
 kirigami
 # The offscreen tests' runtime.
 mesa
+# phosphor-packages unpacks the archives of packages with libarchive.
+libarchive
+# phosphor-audio captures desktop monitor audio through libpipewire.
+libpipewire
