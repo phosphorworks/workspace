@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: 2026 Phosphor Works Team
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests of the download steps of .github/workflows/cpp-ci.yml: "Download CPM.cmake", "Configure" and the RETRY
-script. Each test runs the text of the step from the workflow with bash, against a server on 127.0.0.1 that gives one
-planned answer to each request. Programs in front of PATH send the URL of CPM.cmake to that server and shorten the
-waits. It needs PyYAML, curl and cmake.
+script, and of the downloads in the template of a pin file. Each test runs the text of the step from the workflow with
+bash, against a server on 127.0.0.1 that gives one planned answer to each request. Programs in front of PATH send the
+URL of CPM.cmake to that server and shorten the waits. The template runs with cmake -P, with the addresses, the hashes
+and the waits replaced in its text. It needs PyYAML, curl and cmake.
 
   python3 -I tools/test_cpp_ci.py
 """
@@ -13,6 +14,7 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -23,20 +25,22 @@ from pathlib import Path
 
 import yaml
 
-WORKFLOW = yaml.safe_load((Path(__file__).resolve().parent.parent / '.github/workflows/cpp-ci.yml').read_text())
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = yaml.safe_load((ROOT / '.github/workflows/cpp-ci.yml').read_text())
+PIN_TEMPLATE = ROOT / 'templates/common/cmake/@PROJECT@Dependencies.cmake.in'
 STEPS = {step['name']: step for step in WORKFLOW['jobs']['build']['steps']}
 
 CPM = b'message(STATUS "CPM.cmake is loaded")\n'
 CPM_PATH = '/cpm-cmake/CPM.cmake/releases/download/v1.2.3/CPM.cmake'
 
 
-def archive():
-    """A .tar.gz with one directory that holds one file."""
+def archive(name='thing-1/thing.txt', content=b'thing'):
+    """A .tar.gz that holds one file."""
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode='w:gz') as tar:
-        info = tarfile.TarInfo('thing-1/thing.txt')
-        info.size = 5
-        tar.addfile(info, io.BytesIO(b'thing'))
+        info = tarfile.TarInfo(name)
+        info.size = len(content)
+        tar.addfile(info, io.BytesIO(content))
     return out.getvalue()
 
 
@@ -252,6 +256,84 @@ endif()
         _, result = self.configure('archive', project='message(FATAL_ERROR "wrong")')
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('network fault', result.stdout)
+
+
+class PinFile(Steps):
+    """The two downloads of a pin file, run as CMake scripts: CPM.cmake for a configure, and the archives for the
+    script mode (PHOSPHOR_DEPS_FETCH)."""
+    pin_file = PIN_TEMPLATE
+
+    def text(self, forge):
+        """The pin file with the server as the source of each download, and with short waits."""
+        text = self.pin_file.read_text()
+        for name, value in (('@abbr@', 'x'), ('@prefix@', 'x'), ('@PREFIX@', 'X')):
+            text = text.replace(name, value)
+        for old, new in (('https://github.com/cpm-cmake', f'{forge}/cpm-cmake'), ('TIMEOUT 60', 'TIMEOUT 2'),
+                         ('-E sleep 5', '-E sleep 0')):
+            self.assertIn(old, text)
+            text = text.replace(old, new)
+        return text
+
+    def download_cpm(self, *plan):
+        server, forge = self.serve(*(CPM if answer == 'good' else answer for answer in plan))
+        text = self.text(forge)
+        found = re.search(r'^( *)if\(NOT \w+_have STREQUAL (\w+)_SHA256\)\n.*?^\1endif\(\)\n *include\("\$\{(\w+)\}"\)\n',
+                          text, re.M | re.S)
+        function = re.search(r'^function\(\w+_download(?:_file)? url .*?^endfunction\(\)\n', text, re.M | re.S)
+        self.files = self.repo / 'cache'
+        (self.repo / 'part.cmake').write_text(
+            f'{function[0]}set({found[3]} "{self.files}/CPM.cmake")\nset({found[2]}_VERSION "1.2.3")\n'
+            f'set({found[2]}_SHA256 "{hashlib.sha256(CPM).hexdigest()}")\n{found[0]}')
+        return server, self.bash('cmake -P part.cmake')
+
+    def fetch_archives(self, *plan):
+        # One archive for each pin: a phosphor-libs tree whose own fetch script downloads nothing.
+        data = archive('phosphor-libs-1/cmake/PhosphorDependencies.cmake', b'message(STATUS "The nested script runs")')
+        server, forge = self.serve(*(data if answer == 'good' else answer for answer in plan))
+        text = re.sub(r'(_URL ")[^"]*', rf'\g<1>{forge}/a.tar.gz', self.text(forge))
+        text = re.sub(r'(_DEP_\S+_SHA256 ")[^"]*', rf'\g<1>{hashlib.sha256(data).hexdigest()}', text)
+        self.files = self.repo / 'archives'
+        (self.repo / 'cmake/PinDependencies.cmake').write_text(text)
+        return server, self.bash(f'cmake -DPHOSPHOR_DEPS_FETCH={self.files} -DPHOSPHOR_DEPS_FETCH_TESTS=ON '
+                                 '-P cmake/PinDependencies.cmake')
+
+    def downloads(self):
+        """Each download with the text that shows its success."""
+        yield self.download_cpm, 'CPM.cmake is loaded'
+        if 'PHOSPHOR_DEPS_FETCH' in self.pin_file.read_text():
+            yield self.fetch_archives, '.tar.gz: ok'
+
+    def left(self):
+        return [path.name for path in self.files.glob('*') if path.suffix != '.lock']
+
+    def test_a_network_fault_is_tried_again(self):
+        for download, success in self.downloads():
+            for fault in ('stall', 'cut', 503):
+                with self.subTest(download=download.__name__, fault=fault):
+                    _, result = download(fault, 'good')
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(success, result.stdout)
+                    self.assertEqual(result.stdout.count('Trying again'), 1, result.stdout)
+                    self.assertEqual([name for name in self.left() if name.endswith('.part')], [])
+                    shutil.rmtree(self.files)
+
+    def check_fails(self, answer, requests, message):
+        for download, _ in self.downloads():
+            with self.subTest(download=download.__name__):
+                server, result = download(answer)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(len(server.requests), requests, result.stdout)
+                self.assertIn(message, result.stdout)
+                self.assertEqual(self.left(), [])
+
+    def test_a_server_that_stays_down_fails_after_three_tries(self):
+        self.check_fails(503, 3, 'Could not download')
+
+    def test_a_404_fails_at_once(self):
+        self.check_fails(404, 1, 'Could not download')
+
+    def test_a_wrong_hash_fails_at_once(self):
+        self.check_fails(b'other', 1, 'does not match its pin')
 
 
 class Retry(Steps):
