@@ -185,10 +185,10 @@ def presets(extra):
         'version': 6,
         'cmakeMinimumRequired': {'major': 3, 'minor': 25, 'patch': 0},
         'configurePresets': configs,
-        # 6 compile jobs, the most that every build of every repository can
-        # run inside the 12 GB memory cap of the conventions (a relwithdebinfo
-        # build, a whole Afterglow build with its tests). A Debug build can
-        # pass -j8. Without a count, Ninja runs a job for each CPU. The CI
+        # 6 compile jobs fit into the memory cap of run-slot for every build,
+        # except the asan build of Afterglow with its tests, which needs -j4.
+        # The skill phosphor-works:build has the higher counts that a build
+        # can pass. Without a count, Ninja runs a job for each CPU. The CI
         # builds pass -j "$(nproc)". The test presets keep 3 jobs, because
         # the CI runs ctest with them on runners of 4 CPUs.
         'buildPresets': [{'name': 'base', 'hidden': True, 'jobs': 6}]

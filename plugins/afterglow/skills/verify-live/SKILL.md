@@ -23,7 +23,7 @@ closes windows or kills processes there damages their work.
 1. Build the test binary:
 
    ```sh
-   ../workspace/tools/run-slot cmake --build build -j10 --target afterglow_native_tests
+   ../workspace/tools/run-slot cmake --build build -j8 --target afterglow_native_tests
    ```
 
 2. Run it in a headless nested KWin. The runner starts itself on a private D-Bus, in a private home, runtime

@@ -58,7 +58,7 @@ threads:
 gdb -q -batch -p PID -ex 'thread apply all bt'
 ```
 
-Run a program that can fill the memory in `systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0`, as
+Run a program that can fill the memory in `systemd-run --user --scope -p MemoryMax=15G -p MemorySwapMax=0`, as
 `phosphor-works:build` says.
 
 ## A crash in some runs only

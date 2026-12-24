@@ -56,15 +56,17 @@ build at the cap. Several sessions can work at the same time, so build slots lim
 - Run every build, test run and measurement through `workspace/tools/run-slot`:
   `../workspace/tools/run-slot <command>` from a main checkout, and `../../../workspace/tools/run-slot <command>`
   from a worktree (`../.worktrees/<set>/<repo>`).
-- `run-slot` takes one of 2 slots and waits while both are in use. The runs that wait get the free slots in the
+- `run-slot` takes one of 3 slots and waits while all are in use. The runs that wait get the free slots in the
   order in which they started to wait. If you end a run that waits and start it again, it goes to the end of the
-  queue. `run-slot` runs the command in a systemd scope with `MemoryMax=20G` and no swap. It releases the slot when
+  queue. `run-slot` runs the command in a systemd scope with `MemoryMax=15G` and no swap. It releases the slot when
   the command ends, so run only the step in it, and read the results or edit code after it.
+- A third run beside two others starts only when 15 GiB of memory are available and the newest run is 60 seconds
+  old. So a slot can be free while a run waits. `run-slot --status` then gives the reason.
 - When the command ends, `run-slot` stops each process that the command left in its scope. Start a session that must
   continue to run, such as a nested compositor or a server, outside `run-slot`. Use its own tool (such as
   `workspace/tools/nested-phosphor start` or `tools/nested-kwin/run-nested.sh` of PlasmaZones) or an Afterglow pane.
 - Run a measurement (a benchmark, a profile, a timing comparison) with `run-slot --exclusive <command>`. It takes
-  both slots for the whole phase, so that no build of another session runs beside it and changes the numbers. When it
+  every slot for the whole phase, so that no build of another session runs beside it and changes the numbers. When it
   has the first place for 30 minutes and another run waits, it goes to the end of the queue.
 - `run-slot --exclusive` does not own the GPU. It prints `run-slot: warning: GPU ...` when it starts with the
   memory of a GPU 85% full or more. It prints the same when the memory in use changes by 4 GiB or more during the
@@ -81,10 +83,12 @@ build at the cap. Several sessions can work at the same time, so build slots lim
   own session, or when the user asks. It refuses an `--exclusive` run. Never stop a build with `pkill` or `killall`.
 - Memory limits the job count, not the CPUs. Some test files need about 2.5 GB each to compile.
   - Use `-j12` for a Debug build.
-  - Use `-j10` for a `relwithdebinfo` or `release` build, an `asan` build, or a whole Afterglow build with its tests.
-  - Use `-j6` for Afterglow's `asan` build (see `afterglow:build`), because its instrumented compiles need more memory.
-  - The build presets run 6 jobs, because the CI builds with them. Pass `-j12` for a Debug build, `-j6` for Afterglow's
-    `asan` build, and `-j10` for any other build. Never pass `$(nproc)`, because 32 jobs fill the 20 GB cap.
+  - Use `-j8` for a `relwithdebinfo` or `release` build, an `asan` build, or a whole Afterglow build with its tests.
+  - Use `-j4` for Afterglow's `asan` build (see `afterglow:build`), because its instrumented compiles need more memory.
+    The `asan` preset runs 6 jobs, which need more than the 15 GB cap, so always pass `-j4`.
+    Do the same for the `asan` and `afterglow-asan` presets of the superbuild, which compile Afterglow too.
+  - The build presets run 6 jobs, because the CI builds with them. Pass `-j12` for a Debug build, `-j4` for Afterglow's
+    `asan` build, and `-j8` for any other build. Never pass `$(nproc)`, because 32 jobs fill the 15 GB cap.
   - The test presets run 3 jobs, because the CI runs `ctest` with them on runners of 4 CPUs. Pass `-j12` to `ctest`
     on this machine.
 - Count the jobs that a build starts beside the main one (an `ExternalProject` or a codec build) in the job count.
