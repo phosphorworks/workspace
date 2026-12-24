@@ -14,7 +14,7 @@ Each file in this directory holds Stria-specific checks and past-bug shapes for 
 
 | Domain | File |
 | --- | --- |
-| C++20 compiler core: SoA pools, `StringPool` lifetimes, ownership checker and C11 emitter | `cpp-qt.md` |
+| C++23 compiler core: SoA pools, `StringPool` lifetimes, ownership checker and C11 emitter | `cpp-qt.md` |
 | Build, tests, REUSE licensing, examples and documentation | `build.md` |
 
 Read only the file for the domain of the review. Record new recurring bug shapes via `phosphor-works:record-lesson`.

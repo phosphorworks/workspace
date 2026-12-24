@@ -137,7 +137,7 @@ steps, and links. Never put plans, audits, status reports or TODOs in repository
 
 ## C++ and QML
 
-- C++20, `#pragma once`, `explicit` on single-argument constructors, `override` on virtuals.
+- C++23, `#pragma once`, `explicit` on single-argument constructors, `override` on virtuals.
 - Members are `m_camelCase`. Classes are `PascalCase`, functions `camelCase`.
 - `Q_EMIT`, `Q_SIGNALS:` and `Q_SLOTS:`. Emit a signal only when the value changed.
 - QObjects are owned by their parent. Otherwise use `std::unique_ptr` or `QPointer`. Never use a manual `delete`.

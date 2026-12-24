@@ -105,7 +105,7 @@ LESSON_BUCKETS = (
         {'cpp-qt', 'test', 'luau', 'wayland', 'geometry', 'terminal', 'crash', 'i18n', 'freebsd'},
         'glob',
         '**/*.cpp, **/*.h, **/*.hpp, **/*.luau, **/tests/**, **/test_*',
-        'Lessons learned for C++20/Qt 6, Wayland, Luau, PTY and test suites',
+        'Lessons learned for C++23/Qt 6, Wayland, Luau, PTY and test suites',
     ),
     (
         'general',

@@ -4,7 +4,7 @@
 # @LIBTARGET@: the first library of @REPO@. It configures alone from this
 # directory too, with its own project().
 
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.20)
 
 set(@LIBUPPER@_VERSION "0.1.0")
 
@@ -18,7 +18,7 @@ endif()
 
 if(NOT PROJECT_VERSION)
     project(@LIBTARGET@ VERSION ${@LIBUPPER@_VERSION} LANGUAGES CXX)
-    set(CMAKE_CXX_STANDARD 20)
+    set(CMAKE_CXX_STANDARD 23)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
 endif()
 
@@ -48,7 +48,7 @@ target_include_directories(@LIBTARGET@
         $<INSTALL_INTERFACE:${KDE_INSTALL_INCLUDEDIR}>
 )
 
-target_compile_features(@LIBTARGET@ PUBLIC cxx_std_20)
+target_compile_features(@LIBTARGET@ PUBLIC cxx_std_23)
 target_compile_definitions(@LIBTARGET@ PRIVATE @LIBUPPER@_VERSION_STRING="${@LIBUPPER@_VERSION}")
 
 target_link_libraries(@LIBTARGET@

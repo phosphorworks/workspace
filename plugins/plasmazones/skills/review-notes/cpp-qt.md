@@ -3,7 +3,7 @@
 
 # PlasmaZones notes for phosphor-works:cpp-qt-reviewer
 
-PlasmaZones is a Wayland-only window tiling app for Plasma (Qt6, KF6, C++20). Apply these notes in addition to the shared reviewer's checks.
+PlasmaZones is a Wayland-only window tiling app for Plasma (Qt6, KF6, C++23). Apply these notes in addition to the shared reviewer's checks.
 
 ## Scope and hand-offs in PlasmaZones
 - The C++ core reviewer covers `libs/plasmazones-core` (`core/`, `common/`, `config/`), the daemon in `plasmazones/src` with its D-Bus adaptors in `plasmazones/src/dbus`, the C++ of `editor/src` and `settings/src` that the QML reviewer does not claim, and the C++ of `../phosphor-libs/libs/phosphor-*` and `../phosphor-engine-libs/libs/phosphor-*` not claimed by another specialist, including `../phosphor-libs/libs/phosphor-protocol` (the D-Bus contract library).
