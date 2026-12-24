@@ -13,7 +13,8 @@
 A PR is REPO#N (a phosphor-works repository), OWNER/REPO#N, or a pull request URL.
 
 Each round asks GitHub once for each PR that is still open (GraphQL, the head commit's
-checks), then sleeps --interval seconds. The result of a PR is final as soon as one of these
+checks), then sleeps --interval seconds. When the answer leaves out a part of the checks, the PR
+waits, and the list shows "checks that GitHub did not give yet". The result of a PR is final as soon as one of these
 is true, and the tool does not wait for the other checks of that PR:
 
   failed       a check failed, was canceled, timed out, or needs action. The tool prints
@@ -139,6 +140,7 @@ query($owner: String!, $repo: String!, $number: Int!) {
 EXIT = {'passed': 0, 'merged': 0, 'no-checks': 0, 'failed': 1, 'conflict': 2, 'closed': 2, 'draft': 2,
         'unmergeable': 2, 'not-mine': 2, 'stopped': 2, 'timeout': 3}
 STALE = 4
+UNREAD = 'checks that GitHub did not give yet'
 BAD = ('failed', 'conflict', 'closed', 'draft', 'unmergeable', 'not-mine')
 
 
@@ -240,24 +242,45 @@ def fetch(owner, repo, number):
            '-F', f'number={number}')
     if r.returncode:
         return None, r.stderr.strip()
-    data = json.loads(r.stdout)['data']
-    pr = data['repository']['pullRequest']
+    # GitHub can give null for a part that it cannot read yet, for example directly after a push.
+    data = json.loads(r.stdout).get('data') or {}
+    repository = data.get('repository') or {}
+    pr = repository.get('pullRequest')
+    nodes = ((pr or {}).get('commits') or {}).get('nodes')
+    if not data.get('viewer') or nodes is None or any(not (n and n.get('commit')) for n in nodes):
+        return None, 'its answer is not complete'
     pr['mine'] = (pr.get('author') or {}).get('login') == data['viewer']['login']
-    pr['defaultBranch'] = (data['repository'].get('defaultBranchRef') or {}).get('name')
-    nodes = pr['commits']['nodes']
+    pr['defaultBranch'] = (repository.get('defaultBranchRef') or {}).get('name')
     commit = nodes[0]['commit'] if nodes else {}
+    # A commit with no checks has no rollup, but always a list of check suites.
     rollup = commit.get('statusCheckRollup')
+    contexts, missing = readable(rollup.get('contexts')) if rollup else ([], False)
+    suite_nodes, missing_suites = readable(commit.get('checkSuites')) if commit else ([], False)
     # The commit whose checks these are, and how many checks it has (more than 100 do not fit one page).
     pr['checked'] = commit.get('oid')
-    pr['check_count'] = rollup['contexts']['totalCount'] if rollup else 0
-    contexts = rollup['contexts']['nodes'] if rollup else []
+    pr['check_count'] = ((rollup or {}).get('contexts') or {}).get('totalCount') or 0
     # The check suites also show a run that has no check yet. Those of other apps have no workflow run.
     runs = [{'id': s['workflowRun']['databaseId'], 'suite': s['databaseId'], 'event': s['workflowRun']['event'],
              'workflow': s['workflowRun']['workflow']['databaseId'], 'name': s['workflowRun']['workflow']['name'],
              'conclusion': s['conclusion'], 'link': s['workflowRun']['url']}
-            for s in (commit.get('checkSuites') or {}).get('nodes', []) if s['workflowRun']]
+            for s in suite_nodes if s['workflowRun']]
     suites = [(c.get('checkSuite') or {}).get('databaseId') for c in contexts]
-    return pr, without_replaced(checks(contexts), suites, runs)
+    found = without_replaced(checks(contexts), suites, runs)
+    if missing_suites:
+        # The run that replaced a canceled one can be in the missing part, so this result is not final yet.
+        found = [(name, 'PENDING' if state == 'CANCELLED' else state, link) for name, state, link in found]
+    if missing or missing_suites:
+        # Without this entry, a wait could miss a check and report a pass.
+        found.append((UNREAD, 'PENDING', ''))
+    return pr, found
+
+
+def readable(connection):
+    """(nodes, missing): the entries of a GraphQL connection that are not null, and whether one is missing."""
+    nodes = (connection or {}).get('nodes')
+    if nodes is None:
+        return [], True
+    return [n for n in nodes if n is not None], None in nodes
 
 
 def rest_lines(*args):
@@ -663,7 +686,7 @@ def wait(args, prs, names, state_file):
                 continue
             head = pr.get('headRefOid') or ''
             state_file.seen(p, head, found)
-            if found:
+            if any(name != UNREAD for name, _, _ in found):
                 seen_check[p] = True
             seen = (p, head)
             most_seen[seen] = max(most_seen.get(seen, 0), pr.get('check_count') or 0)

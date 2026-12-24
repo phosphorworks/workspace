@@ -302,6 +302,97 @@ class BeforeMerge(unittest.TestCase):
         stale.merges = fake.merges
         self.assert_waits(stale, 'workflow runs are not completed')
 
+    def wait_with(self, change, merge=True, always=False, fake=None, options=('--timeout', '1')):
+        """(exit code, output, GraphQL reads, merges) of a wait whose first GraphQL answer (or each) goes
+        through change(data, pull_request, commit)."""
+        fake, reads = fake or FakeGitHub(GREEN), []
+
+        def changed(*args):
+            r = fake(*args)
+            if args[:2] == ('api', 'graphql'):
+                reads.append(args)
+                if always or len(reads) == 1:
+                    answer = json.loads(r.stdout)
+                    pull = answer['data']['repository']['pullRequest']
+                    change(answer, pull, pull['commits']['nodes'][0]['commit'])
+                    r.stdout = json.dumps(answer)
+            return r
+
+        out = io.StringIO()
+        argv = ['pr-wait', *(['--merge'] if merge else []), '--interval', '0', *options, 'o/r#1']
+        with mock.patch.object(pw, 'gh', changed), mock.patch.object(pw, 'stale_copy', return_value=None), \
+                mock.patch.object(pw, 'failed_log', return_value=''), \
+                mock.patch.object(pw.time, 'sleep'), mock.patch.object(sys, 'argv', argv), \
+                contextlib.redirect_stdout(out):
+            code = pw.main()
+        return code, out.getvalue(), len(reads), len(fake.merges)
+
+    def test_a_null_in_the_lists_of_checks_is_pending(self):
+        changes = {
+            'suite': lambda a, p, c: c['checkSuites']['nodes'].append(None),
+            'suite list': lambda a, p, c: c['checkSuites'].update(nodes=None),
+            'suites': lambda a, p, c: c.update(checkSuites=None),
+            'check': lambda a, p, c: c['statusCheckRollup']['contexts']['nodes'].append(None),
+            'check list': lambda a, p, c: c['statusCheckRollup']['contexts'].update(nodes=None),
+            'checks': lambda a, p, c: c['statusCheckRollup'].update(contexts=None)}
+        for name, change in changes.items():
+            for merge in (True, False):
+                with self.subTest(name, merge=merge):
+                    code, out, reads, merges = self.wait_with(change, merge)
+                    self.assertIn(pw.UNREAD, out)
+                    self.assertEqual((code, reads, merges), (0, 2, int(merge)), out)
+
+    def test_a_null_above_the_checks_is_read_again(self):
+        changes = {
+            'data': lambda a, p, c: a.update(data=None),
+            'viewer': lambda a, p, c: a['data'].update(viewer=None),
+            'repository': lambda a, p, c: a['data'].update(repository=None),
+            'pull request': lambda a, p, c: a['data']['repository'].update(pullRequest=None),
+            'commits': lambda a, p, c: p.update(commits=None),
+            'commit node': lambda a, p, c: p['commits'].update(nodes=[None]),
+            'commit': lambda a, p, c: p['commits']['nodes'][0].update(commit=None)}
+        for name, change in changes.items():
+            with self.subTest(name):
+                code, out, reads, merges = self.wait_with(change)
+                self.assertIn('its answer is not complete', out)
+                self.assertEqual((code, reads, merges), (0, 2, 1), out)
+
+    def test_a_final_state_shows_with_a_null_suite(self):
+        def null_suite(pull=None, check=None):
+            def change(answer, p, commit):
+                commit['checkSuites']['nodes'].append(None)
+                p.update(pull or {})
+                commit['statusCheckRollup']['contexts']['nodes'][0].update(check or {})
+            return change
+        for change, code in ((null_suite({'state': 'MERGED'}), 0), (null_suite({'state': 'CLOSED'}), 2),
+                             (null_suite({'mergeable': 'CONFLICTING'}), 2), (null_suite(check={'conclusion': 'FAILURE'}), 1)):
+            got, out, reads, merges = self.wait_with(change, always=True)
+            self.assertEqual((got, reads, merges), (code, 1, 0), out)
+
+    def test_a_canceled_run_waits_while_a_suite_is_missing(self):
+        # Run 2 replaced run 1, and the first answer does not give the suite of run 2.
+        changes = {'suite': lambda a, p, c: c['checkSuites'].update(
+                       nodes=[None if n['databaseId'] == 1002 else n for n in c['checkSuites']['nodes']]),
+                   'suites': lambda a, p, c: c.update(checkSuites=None)}
+        checks = [('CI / Arch', 'COMPLETED', 'CANCELLED', 1), ('CI / Arch', 'COMPLETED', 'SUCCESS', 2)]
+        runs = [(1, 'CI', 'pull_request', 'CANCELLED'), (2, 'CI', 'pull_request', 'SUCCESS')]
+        for name, change in changes.items():
+            with self.subTest(name):
+                code, out, reads, merges = self.wait_with(change, fake=FakeGitHub(checks, runs=runs))
+                self.assertEqual((code, reads, merges), (0, 2, 1), out)
+
+    def test_a_null_suite_is_no_check_in_a_repository_without_pull_request_ci(self):
+        def change(answer, p, commit):
+            commit['checkSuites']['nodes'].append(None)
+        clock = iter(range(0, 100000, 10))
+        with mock.patch.object(pw, 'repo_has_pr_ci', return_value=False), \
+                mock.patch.object(pw.time, 'monotonic', lambda: next(clock)):
+            code, out, reads, merges = self.wait_with(change, merge=False, fake=FakeGitHub([]),
+                                                      options=('--no-checks', '50', '--timeout', '2000'))
+        self.assertIn('no-checks', out)
+        self.assertEqual((code, merges), (0, 0), out)
+        self.assertLess(reads, 10)
+
     def test_merges_the_checked_head(self):
         fake = FakeGitHub(GREEN)
         code, out = self.merge(fake)
