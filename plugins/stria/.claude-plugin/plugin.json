@@ -1,0 +1,6 @@
+{
+  "name": "stria",
+  "description": "Stria compiler skills and agents: build, end-to-end verification, feature checklist and specialist reviewers for frontend, sema, codegen and spec.",
+  "author": { "name": "Phosphor Works Team" },
+  "license": "GPL-3.0-or-later"
+}
