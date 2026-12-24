@@ -9,9 +9,9 @@
   tools/run-slot --free N [--pid PID]                       stop the run that holds slot N
 
 The machine runs PHOSPHOR_BUILD_SLOTS builds at the same time (2 by default). Each build takes
-one free slot and waits while every slot is in use. The first waiter that finds a free slot
-takes it: the waiters have no order. With --exclusive the command takes every slot, so that no
-other build changes what it measures. The command runs in a systemd scope with MemoryMax set to
+one free slot and waits while every slot is in use. The waiters take the free slots in the order
+in which they started to wait. With --exclusive the command takes every slot, so that no other
+build changes what it measures. The command runs in a systemd scope with MemoryMax set to
 PHOSPHOR_BUILD_MEMORY (20G by default) and no swap, so that systemd-oomd never stops the user's
 session: at the cap the kernel stops only the build.
 
@@ -21,10 +21,27 @@ describe it, and a reader ignores each one that its lock does not confirm.
 
   slot.N.json    The holder of slot N, with the fields below. It is valid only while that pid,
                  with that start time, holds the lock of the slot.
-  wait.PID.json  A run that waits for a slot: pid, pid_start, command, cwd, since, holder and
-                 exclusive. The waiter holds a lock on the file while it waits. It is valid only
-                 while that lock is held, so the file of a waiter that died counts for nothing.
+  wait.PID.json  A run that waits for a slot: pid, pid_start, command, cwd, since, holder,
+                 exclusive, slots (the number of slots that it chooses from) and queued (its place
+                 in the queue). Here, since is the time when run-slot started. The waiter holds a
+                 lock on the file while it waits. It is valid only while that lock is held, so the
+                 file of a waiter that died counts for nothing.
   idle.N.json    The CPU time of the scope of slot N at the last --status, and when it last grew.
+
+The order of the waiters is the `queued` of their files, so a waiter that died has no place. A run
+takes a slot only when no waiter with an earlier place can take that slot. A waiter that ^Z stopped
+does not count until it continues. An exclusive run that has the first place waits until every slot
+is free, and the runs behind it wait too. After EXCLUSIVE_WAIT seconds in the first place
+(RUN_SLOT_EXCLUSIVE_WAIT) it goes to the end of the queue when another run waits. So a holder that
+never ends does not block the other slots for ever. No run starts while the record of slot 1 names an
+exclusive run. An exclusive run also takes MOST_SLOTS slots, so a run with a PHOSPHOR_BUILD_SLOTS up to
+that number does not start beside it before that record is there.
+
+An older run-slot also writes a waiter file, and its place is its `since`. But it takes any free slot
+with no look at the order, so it can also pass a newer waiter. A plain flock can do the same. Older
+runs use the lock build-gate.lock between them. An older exclusive run can hold it or wait for it for
+ever, and the older runs behind it then wait too. So no older run has a place after EXCLUSIVE_WAIT
+seconds. This version does not use that lock.
 
 The fields of a record:
 
@@ -124,6 +141,10 @@ import time
 IDLE_NOTE = 360  # A scope whose CPU time did not grow for this many seconds shows as idle.
 GPU_FULL = 85  # An exclusive run warns when it starts with the memory of a GPU this full, in percent.
 GPU_STEP = 4 * 2**30  # It warns when the memory in use is this far from the last value it named, in bytes.
+POLL = 1  # Seconds from one look of a waiter at the queue to the next.
+EXCLUSIVE_WAIT = 1800  # Seconds that an exclusive run with the first place waits for the slots.
+MOST_SLOTS = 4  # An exclusive run takes this many slots, also when fewer are in use.
+OLDER_SLOTS = 2  # The slots that a waiter without the field `slots` chooses from: an older run-slot.
 GPU_PERIOD = 1  # Seconds from one look at the GPUs to the next, while an exclusive run lasts.
 
 
@@ -392,7 +413,28 @@ def waiters(directory):
         if pid_start(record['pid']) != record.get('pid_start'):
             continue
         found.append(record)
-    return sorted(found, key=lambda r: (r.get('since') or 0, r['pid']))
+    return sorted(found, key=place)
+
+
+def place(record):
+    """The place of a waiter in the queue: a smaller one is served first."""
+    return record.get('queued') or record.get('since') or 0, record['pid']
+
+
+def slots_in_turn(directory, me):
+    """The slots that the run can take now, because no earlier waiter can take them. An exclusive run
+    wants every slot, so it shares its turn with no other run. A stopped waiter (^Z) cannot take a
+    slot, so it does not hold up the others."""
+    first = 1
+    for record in waiters(directory):
+        if place(record) >= place(me) or process_state(record['pid']) in ('T', 't'):
+            continue
+        if 'slots' not in record and time.time() - (record.get('since') or 0) > EXCLUSIVE_WAIT:
+            continue
+        if me['exclusive'] or record.get('exclusive'):
+            return range(0)
+        first = max(first, record.get('slots', OLDER_SLOTS) + 1)
+    return range(first, me['slots'] + 1)
 
 
 def remove_dead_waiters(directory):
@@ -678,8 +720,10 @@ def describe(command, exclusive):
 class Waiter:
     """The record of this run while it waits: a file that the run holds a lock on."""
 
-    def __init__(self, directory, command, exclusive):
-        self.directory, self.command, self.exclusive = directory, command, exclusive
+    def __init__(self, directory, command, exclusive, slots):
+        self.directory = directory
+        self.record = describe(command, exclusive)
+        self.record.update(slots=max(slots, MOST_SLOTS) if exclusive else slots, queued=self.record['since'])
         self.path = os.path.join(directory, f'wait.{os.getpid()}.json')
         self.fd = None
 
@@ -689,7 +733,17 @@ class Waiter:
         remove_dead_waiters(self.directory)
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
         fcntl.flock(self.fd, fcntl.LOCK_EX)
-        os.write(self.fd, json.dumps(describe(self.command, self.exclusive)).encode())
+        self.write()
+
+    def write(self):
+        text = json.dumps(self.record).encode()
+        os.pwrite(self.fd, text, 0)
+        os.ftruncate(self.fd, len(text))
+
+    def go_last(self):
+        """Gives up the place of this run for the last one."""
+        self.record['queued'] = time.time()
+        self.write()
 
     def stop(self):
         if self.fd is None:
@@ -702,13 +756,63 @@ class Waiter:
         self.fd = None
 
 
-def take(path, flags, waiter):
-    """Locks the file at path. The run becomes a waiter when the lock is not free at once."""
-    fd = take_lock(path, flags | fcntl.LOCK_NB)
-    if fd is None:
+def exclusive_wait():
+    try:
+        seconds = float(os.environ.get('RUN_SLOT_EXCLUSIVE_WAIT', EXCLUSIVE_WAIT))
+    except ValueError:
+        seconds = math.nan
+    if math.isnan(seconds):
+        sys.exit('run-slot: RUN_SLOT_EXCLUSIVE_WAIT is not a number')
+    return seconds
+
+
+def exclusive_holder(directory):
+    """Whether an exclusive run holds the slots. Every exclusive run has slot 1, also one that knows
+    fewer slots than this run."""
+    return bool((holder_record(directory, 1) or {}).get('exclusive'))
+
+
+def try_slots(directory, me):
+    """Takes the slots of this run when it has its turn and they are free: one slot, or every slot
+    for an exclusive run. Returns them as [(slot, descriptor)], or [] when the run must wait. It never
+    keeps a part of the slots, so a run that waits holds nothing that another run needs."""
+    turn = slots_in_turn(directory, me)
+    if not turn or exclusive_holder(directory):
+        return []
+    held, wanted = [], me['slots'] if me['exclusive'] else 1
+    for slot in turn:
+        fd = take_lock(slot_file(directory, slot), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if fd is not None:
+            held.append((slot, fd))
+        if len(held) == wanted or (fd is None and me['exclusive']):
+            break
+    if len(held) == wanted:
+        return held
+    for _, fd in held:
+        os.close(fd)
+    return []
+
+
+def wait_for_slots(directory, waiter):
+    """Waits for the turn of this run and takes its slots. Returns them as [(slot, descriptor)]."""
+    limit = exclusive_wait()
+    first, last = 0, time.monotonic()  # The seconds in the first place, and the time of the last look.
+    while True:
+        held = try_slots(directory, waiter.record)
+        if held:
+            return held
         waiter.start()
-        fd = take_lock(path, flags)
-    return fd
+        if waiter.record['exclusive']:
+            now = time.monotonic()
+            # A long step is a time in which ^Z stopped this run, and it did not hold up another run.
+            first = first + min(now - last, 5 * POLL) if slots_in_turn(directory, waiter.record) else 0
+            last = now
+            if first >= limit and len(waiters(directory)) > 1:
+                say(f'run-slot: the slots did not all get free in {span(limit)}. '
+                    'This exclusive run goes to the end of the queue.')
+                waiter.go_last()
+                first = 0
+        time.sleep(POLL)
 
 
 def read_number(path):
@@ -1083,29 +1187,9 @@ def run(command, exclusive):
     directory, slots = state_dir(), slot_count()
     go = watch_gpus() if exclusive else None
     channel = guard_scope()
-    waiter = Waiter(directory, command, exclusive)
-    # A run holds the gate only while it takes its slots: an exclusive run alone, shared runs
-    # together. So a waiting exclusive run gets the gate as soon as no shared run is looking, and
-    # no shared run takes a slot while the exclusive run collects them.
-    gate_path = os.path.join(directory, 'build-gate.lock')
-    held = []
+    waiter = Waiter(directory, command, exclusive, slots)
     try:
-        if exclusive:
-            gate = take(gate_path, fcntl.LOCK_EX, waiter)
-            for slot in range(1, slots + 1):
-                held.append((slot, take(slot_file(directory, slot), fcntl.LOCK_EX, waiter)))
-        else:
-            gate = take(gate_path, fcntl.LOCK_SH, waiter)
-            while not held:
-                for slot in range(1, slots + 1):
-                    fd = take_lock(slot_file(directory, slot), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    if fd is not None:
-                        held.append((slot, fd))
-                        break
-                if not held:
-                    waiter.start()
-                    time.sleep(2)
-        os.close(gate)
+        held = wait_for_slots(directory, waiter)
         name = 'x' if exclusive else str(held[0][0])
         unit = f'run-slot-{name}-{os.getpid()}-{pid_start(os.getpid())}.scope'
         # The main process is not there yet. A reader sees None until it is.

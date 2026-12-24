@@ -56,14 +56,16 @@ build at the cap. Several sessions can work at the same time, so build slots lim
 - Run every build, test run and measurement through `workspace/tools/run-slot`:
   `../workspace/tools/run-slot <command>` from a main checkout, and `../../../workspace/tools/run-slot <command>`
   from a worktree (`../.worktrees/<set>/<repo>`).
-- `run-slot` takes one of 2 slots and waits while both are in use. It runs the command in a systemd scope with
-  `MemoryMax=20G` and no swap. It releases the slot when the command ends, so run only the step in it, and read the
-  results or edit code after it.
+- `run-slot` takes one of 2 slots and waits while both are in use. The runs that wait get the free slots in the
+  order in which they started to wait. If you end a run that waits and start it again, it goes to the end of the
+  queue. `run-slot` runs the command in a systemd scope with `MemoryMax=20G` and no swap. It releases the slot when
+  the command ends, so run only the step in it, and read the results or edit code after it.
 - When the command ends, `run-slot` stops each process that the command left in its scope. Start a session that must
   continue to run, such as a nested compositor or a server, outside `run-slot`. Use its own tool (such as
   `workspace/tools/nested-phosphor start` or `tools/nested-kwin/run-nested.sh` of PlasmaZones) or an Afterglow pane.
 - Run a measurement (a benchmark, a profile, a timing comparison) with `run-slot --exclusive <command>`. It takes
-  both slots for the whole phase, so that no build of another session runs beside it and changes the numbers.
+  both slots for the whole phase, so that no build of another session runs beside it and changes the numbers. When it
+  has the first place for 30 minutes and another run waits, it goes to the end of the queue.
 - `run-slot --exclusive` does not own the GPU. It prints `run-slot: warning: GPU ...` when it starts with the
   memory of a GPU 85% full or more. It prints the same when the memory in use changes by 4 GiB or more during the
   run. A run is at risk mostly in the minutes after another process filled the memory. After a warning, repeat a
