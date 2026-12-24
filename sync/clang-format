@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Phosphor Works Team
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# KDE-style clang-format for every phosphor-works repository (C++20, Qt/KDE
+# KDE-style clang-format for every phosphor-works repository (C++23, Qt/KDE
 # conventions). workspace/tools/sync writes this file into each repository: change
 # it in workspace/sync/clang-format, never in a repository.
 # See: https://community.kde.org/Policies/Frameworks_Coding_Style
@@ -10,8 +10,8 @@
 Language: Cpp
 BasedOnStyle: WebKit
 
-# C++20 (project uses set(CMAKE_CXX_STANDARD 20))
-Standard: c++20
+# C++23 (project uses set(CMAKE_CXX_STANDARD 23))
+Standard: c++23
 
 # 4 spaces indent (KDE standard)
 IndentWidth: 4

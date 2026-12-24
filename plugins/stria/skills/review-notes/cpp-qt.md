@@ -1,13 +1,13 @@
 <!-- SPDX-FileCopyrightText: 2026 Phosphor Works Team -->
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
-# Stria C++20 review notes
+# Stria C++23 review notes
 
 Read by `phosphor-works:cpp-qt-reviewer` in addition to its general checks.
 
 ## Architecture and constraints
 
-- **No Qt**: Stage 0 `stria_core` and `stria` use standard C++20 plus POSIX (`posix_spawnp`, `mkdtemp`, `waitpid`). `stria_tests` also uses `poll`. Never flag missing Qt idioms (`Q_EMIT`, `QStringLiteral`, `QObject`).
+- **No Qt**: Stage 0 `stria_core` and `stria` use standard C++23 plus POSIX (`posix_spawnp`, `mkdtemp`, `waitpid`). `stria_tests` also uses `poll`. Never flag missing Qt idioms (`Q_EMIT`, `QStringLiteral`, `QObject`).
 - **Flat SoA data structures**: `AstPool`, `TypePool`, `StringPool` and `SemaResult` store parallel arrays indexed by `uint32_t` handles (`0` is invalid). No per-node heap allocations or recursive owning AST pointers.
 - **Unity build hygiene**: CI tests with `-DCMAKE_UNITY_BUILD=ON`. Keep file-local helpers in anonymous namespaces with non-colliding names across translation units.
 

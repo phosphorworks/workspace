@@ -6,7 +6,7 @@
 
 ## Overview
 
-@DESCRIPTION@ Qt 6, C++20 and QML. Application ID `@APPID@` (the `.desktop` file, the AppStream id and the
+@DESCRIPTION@ Qt 6, C++23 and QML. Application ID `@APPID@` (the `.desktop` file, the AppStream id and the
 icon).
 
 ## Layout
