@@ -30,7 +30,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -124,6 +124,46 @@ while not os.path.exists(note):
 sys.exit(code)
 """
 
+
+# A run-slot whose waiting is that of the version before the queue had an order. Its arguments are the
+# path of run-slot and the arguments of the run.
+OLDER = '''
+import fcntl, importlib.machinery, importlib.util, os, sys, time
+loader = importlib.machinery.SourceFileLoader('run_slot', sys.argv[1])
+rs = importlib.util.module_from_spec(importlib.util.spec_from_loader('run_slot', loader))
+loader.exec_module(rs)
+
+def take(path, flags, waiter):
+    fd = rs.take_lock(path, flags | fcntl.LOCK_NB)
+    if fd is None:
+        waiter.start()
+        fd = rs.take_lock(path, flags)
+    return fd
+
+def wait_for_slots(directory, waiter):
+    del waiter.record['slots']
+    gate_path, held = os.path.join(directory, 'build-gate.lock'), []
+    if waiter.record['exclusive']:
+        gate = take(gate_path, fcntl.LOCK_EX, waiter)
+        for slot in (1, 2):
+            held.append((slot, take(rs.slot_file(directory, slot), fcntl.LOCK_EX, waiter)))
+    else:
+        gate = take(gate_path, fcntl.LOCK_SH, waiter)
+        while not held:
+            for slot in (1, 2):
+                fd = rs.take_lock(rs.slot_file(directory, slot), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if fd is not None:
+                    held.append((slot, fd))
+                    break
+            if not held:
+                waiter.start()
+                time.sleep(2)
+    os.close(gate)
+    return held
+
+rs.wait_for_slots = wait_for_slots
+sys.exit(rs.main(sys.argv[2:]))
+'''
 
 # Seconds that one case may take. A case that hangs prints the stack of each thread and ends the suite.
 CASE_LIMIT = 120
@@ -453,8 +493,8 @@ class LockCases(Slots):
                                 check=True, timeout=30)
         child = int(result.stdout)
         try:
-            # An exclusive run blocks on the lock. It has the file open, but it holds no lock.
-            waiter = self.start('--exclusive', 'sleep', '60')
+            # An older exclusive run blocks on the lock. It has the file open, but it holds no lock.
+            waiter = self.older('--exclusive', 'sleep', '60')
             self.until(lambda s: len(s['waiters']) == 1, 'the exclusive run is no waiter')
             end = time.monotonic() + 10
             while waiter.pid not in rs.open_pids(lock):
@@ -487,6 +527,233 @@ class LockCases(Slots):
         state = self.until(lambda s: len(self.held(s)) == 2 and not s['waiters'],
                            'the exclusive run did not take the slots')
         self.assertEqual({slot['pid'] for slot in state['slots']}, {measure.pid})
+
+    def wait_in_order(self, *commands):
+        """Starts runs that wait, each one after the one before it is a waiter. Returns them."""
+        runs = []
+        for command in commands:
+            runs.append(self.start(*command))
+            self.until(lambda s: runs[-1].pid in self.waiting(s), 'the run is no waiter')
+        return runs
+
+    def waiting(self, state):
+        return [waiter['pid'] for waiter in state['waiters']]
+
+    def order(self):
+        """The pids of the waiters in the order of their places."""
+        return [waiter['pid'] for waiter in sorted(self.status()['waiters'], key=rs.place)]
+
+    def holders(self, state):
+        return {slot['pid'] for slot in self.held(state)}
+
+    def fill(self):
+        """Fills both slots. Returns the holders."""
+        runs = [self.start('sleep', '60'), self.start('sleep', '60')]
+        self.until(lambda s: len(self.held(s)) == 2, 'two runs hold no slots')
+        return runs
+
+    def older(self, *args):
+        """Starts a run that waits as an older run-slot does: it writes no `slots`, it holds the gate
+        while it waits, and it looks for a free slot with no order."""
+        run = subprocess.Popen([sys.executable, '-I', '-c', OLDER, RUN_SLOT, *args], env=self.env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs.append(run)
+        return run
+
+    def test_the_waiters_take_the_slots_in_their_order(self):
+        holders = self.fill()
+        waiting = self.wait_in_order(*[('sleep', '60')] * 4)
+        order = [run.pid for run in waiting]
+        self.assertEqual(self.waiting(self.status()), order)
+        for index, ends in enumerate([*holders, *waiting[:2]]):
+            ends.send_signal(signal.SIGTERM)
+            state = self.until(lambda s: len(s['waiters']) == 3 - index and len(self.held(s)) == 2,
+                               'no waiter took the slot')
+            self.assertEqual(self.waiting(state), order[index + 1:])
+
+    def test_a_new_run_does_not_pass_a_waiter(self):
+        # The place counts, not the moment at which a run looks: the slot is free, and a waiter is first.
+        os.makedirs(self.dir)
+        with self.waiter_file(since=1.0, slots=2):
+            run = self.start('sleep', '60')
+            self.until(lambda s: run.pid in self.waiting(s), 'the run is no waiter')
+            time.sleep(2.5)
+            self.assertEqual(self.held(self.status()), [])
+        self.until(lambda s: self.holders(s) == {run.pid}, 'the run did not take the slot')
+
+    @contextmanager
+    def waiter_file(self, **fields):
+        """The locked file of a waiter that never takes a slot. Its pid is this test."""
+        path = os.path.join(self.dir, f'wait.{os.getpid()}.json')
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            os.write(fd, json.dumps({'pid': os.getpid(), 'pid_start': rs.pid_start(os.getpid()), 'command': ['make'],
+                                     'cwd': '/', 'holder': 'me', 'exclusive': False, **fields}).encode())
+            yield
+        finally:
+            os.close(fd)
+            os.unlink(path)
+
+    def test_a_waiter_holds_up_only_the_slots_that_it_can_take(self):
+        # An older run-slot has no field `slots` and knows two slots.
+        os.makedirs(self.dir)
+        self.env['PHOSPHOR_BUILD_SLOTS'] = '3'
+        with self.waiter_file(since=time.time() - 60):
+            run = self.start('sleep', '60')
+            state = self.until(lambda s: self.holders(s) == {run.pid}, 'the run did not take slot 3')
+            self.assertEqual([slot['slot'] for slot in self.held(state)], [3])
+        run.send_signal(signal.SIGTERM)
+        self.until(lambda s: not self.held(s), 'the run still has its slot')
+        with self.waiter_file(since=1.0, slots=2, exclusive=True):
+            late = self.start('sleep', '60')
+            self.until(lambda s: late.pid in self.waiting(s), 'the run is no waiter')
+            time.sleep(2.5)
+            self.assertEqual(self.held(self.status()), [], 'the run passed an exclusive waiter')
+        self.until(lambda s: self.holders(s) == {late.pid}, 'the run has no slot')
+
+    def test_an_older_exclusive_waiter_does_not_hold_up_the_queue_for_ever(self):
+        # A stopped older waiter can hold the gate, and the exclusive run then waits for ever.
+        os.makedirs(self.dir)
+        with self.waiter_file(since=time.time() - rs.EXCLUSIVE_WAIT - 1, exclusive=True):
+            run = self.start('sleep', '60')
+            self.until(lambda s: self.holders(s) == {run.pid}, 'the older waiter blocks the queue')
+
+    def test_an_older_exclusive_run_that_collects_the_slots_does_not_hold_up_the_queue_for_ever(self):
+        holders = self.fill()
+        measure = self.older('--exclusive', 'sleep', '60')
+        self.until(lambda s: measure.pid in self.waiting(s), 'the older exclusive run is no waiter')
+        behind = self.older('sleep', '60')
+        self.until(lambda s: behind.pid in self.waiting(s), 'the older run is no waiter')
+        # The first one waits for slot 1 with the gate in its hand, and the second one waits for the gate.
+        # Both wait longer than the limit, because the holder of slot 1 never ends.
+        for waiter in (measure, behind):
+            path = os.path.join(self.dir, f'wait.{waiter.pid}.json')
+            record = {**rs.read_json(path), 'since': time.time() - rs.EXCLUSIVE_WAIT - 1}
+            with open(path, 'r+', encoding='utf-8') as f:
+                json.dump(record, f)
+                f.truncate()
+        in_slot = {slot['slot']: slot['pid'] for slot in self.status()['slots']}
+        next(run for run in holders if run.pid == in_slot[2]).send_signal(signal.SIGTERM)
+        run = self.start('sleep', '60')
+        self.until(lambda s: self.holders(s) == {in_slot[1], run.pid}, 'the older exclusive run blocks slot 2')
+
+    def test_no_run_with_more_slots_runs_beside_an_exclusive_run(self):
+        for start, slots in ((self.start, '3'), (self.older, '3'), (self.start, '5')):
+            with self.subTest(older=start == self.older, slots=slots):
+                self.env['PHOSPHOR_BUILD_SLOTS'] = '2'
+                measure = start('--exclusive', 'sleep', '60')
+                self.until(lambda s: [slot['pid'] for slot in self.held(s)] == [measure.pid] * 2,
+                           'the exclusive run has no slots')
+                self.env['PHOSPHOR_BUILD_SLOTS'] = slots
+                late, = self.wait_in_order(('sleep', '60'))
+                time.sleep(1.5)
+                self.assertEqual(self.waiting(self.status()), [late.pid])
+                measure.send_signal(signal.SIGTERM)
+                self.until(lambda s: self.holders(s) == {late.pid}, 'the run has no slot')
+                late.send_signal(signal.SIGTERM)
+                self.until(lambda s: not self.held(s), 'the run still has its slot')
+
+    def test_a_stop_does_not_count_for_the_limit_of_an_exclusive_run(self):
+        self.env['RUN_SLOT_EXCLUSIVE_WAIT'] = '12'
+        self.fill()
+        measure, second = self.wait_in_order(('--exclusive', 'sleep', '60'), ('sleep', '60'))
+        measure.send_signal(signal.SIGSTOP)
+        time.sleep(13)
+        measure.send_signal(signal.SIGCONT)
+        time.sleep(2)
+        self.assertEqual(self.order(), [measure.pid, second.pid])
+
+    def test_a_waiter_that_dies_loses_its_place(self):
+        holders = self.fill()
+        first, second = self.wait_in_order(('sleep', '60'), ('sleep', '60'))
+        first.kill()
+        first.wait()
+        holders[0].send_signal(signal.SIGTERM)
+        self.until(lambda s: second.pid in self.holders(s), 'the dead waiter blocks the queue')
+
+    def test_a_stopped_waiter_does_not_hold_up_the_queue(self):
+        holders = self.fill()
+        first, second = self.wait_in_order(('--exclusive', 'sleep', '60'), ('sleep', '60'))
+        first.send_signal(signal.SIGSTOP)
+        holders[0].send_signal(signal.SIGTERM)
+        self.until(lambda s: second.pid in self.holders(s), 'the stopped waiter blocks the queue')
+        # It has the first place again when it continues.
+        third, = self.wait_in_order(('sleep', '60'))
+        first.send_signal(signal.SIGCONT)
+        holders[1].send_signal(signal.SIGTERM)
+        second.send_signal(signal.SIGTERM)
+        state = self.until(lambda s: self.holders(s) == {first.pid}, 'the run that continued has no slot')
+        self.assertEqual(self.waiting(state), [third.pid])
+
+    def test_an_exclusive_run_has_its_place_in_the_queue(self):
+        holders = self.fill()
+        first, measure, last = self.wait_in_order(('sleep', '60'), ('--exclusive', 'sleep', '60'), ('sleep', '60'))
+        holders[0].send_signal(signal.SIGTERM)
+        self.until(lambda s: first.pid in self.holders(s), 'the first waiter has no slot')
+        holders[1].send_signal(signal.SIGTERM)
+        self.until(lambda s: len(self.held(s)) == 1, 'the second holder still has its slot')
+        time.sleep(2.5)
+        # The last run leaves the free slot to the exclusive run.
+        self.assertEqual(self.waiting(self.status()), [measure.pid, last.pid])
+        first.send_signal(signal.SIGTERM)
+        self.until(lambda s: [slot['pid'] for slot in self.held(s)] == [measure.pid] * 2,
+                   'the exclusive run has no slots')
+        measure.send_signal(signal.SIGTERM)
+        self.until(lambda s: self.holders(s) == {last.pid}, 'the last run has no slot')
+
+    def test_an_exclusive_run_that_waits_too_long_goes_to_the_end(self):
+        self.env['RUN_SLOT_EXCLUSIVE_WAIT'] = '3'
+        holders = self.fill()
+        measure, second = self.wait_in_order(('--exclusive', 'sleep', '60'), ('sleep', '60'))
+        holders[0].send_signal(signal.SIGTERM)
+        # The other holder never ends.
+        state = self.until(lambda s: second.pid in self.holders(s), 'the exclusive run blocks the queue')
+        self.assertEqual(self.waiting(state), [measure.pid])
+        for run in (holders[1], second):
+            run.send_signal(signal.SIGTERM)
+        self.until(lambda s: self.holders(s) == {measure.pid}, 'the exclusive run has no slots')
+        self.assertLess(state['waiters'][0]['since'], state['waiters'][0]['queued'])
+        self.env['RUN_SLOT_EXCLUSIVE_WAIT'] = 'long'
+        self.assertIn('RUN_SLOT_EXCLUSIVE_WAIT', self.tool('true').stderr)
+
+    def test_a_plain_flock_of_slot_1_leaves_the_other_slot_to_the_queue(self):
+        os.makedirs(self.dir)
+        plain = subprocess.Popen(['flock', '--no-fork', os.path.join(self.dir, 'build.lock'), 'sleep', '60'])
+        self.procs.append(plain)
+        self.until(lambda s: s['slots'][0]['state'] == 'unknown', 'the flock does not hold slot 1')
+        holder = self.start('sleep', '60')
+        self.until(lambda s: self.holders(s) == {holder.pid}, 'the run holds no slot')
+        first, second = self.wait_in_order(('sleep', '60'), ('sleep', '60'))
+        holder.send_signal(signal.SIGTERM)
+        state = self.until(lambda s: self.holders(s) == {first.pid}, 'the first waiter has no slot')
+        self.assertEqual(self.waiting(state), [second.pid])
+        plain.send_signal(signal.SIGTERM)
+        self.until(lambda s: self.holders(s) == {first.pid, second.pid}, 'the second waiter has no slot')
+
+    def test_older_waiters_and_new_ones_all_get_a_slot(self):
+        holders = self.fill()
+        runs = []
+        for start, args in ((self.older, ['sleep', '1']), (self.start, ['sleep', '1']),
+                            (self.older, ['--exclusive', 'sleep', '1']), (self.start, ['--exclusive', 'sleep', '1']),
+                            (self.older, ['sleep', '1']), (self.start, ['sleep', '1'])):
+            runs.append(start(*args))
+            self.until(lambda s: runs[-1].pid in self.waiting(s), 'the run is no waiter')
+        for run in holders:
+            run.send_signal(signal.SIGTERM)
+        for index, run in enumerate(runs):
+            self.assertEqual(run.wait(timeout=60), 0, f'run {index}')
+        self.assertEqual(self.waiting(self.status()), [])
+
+    def test_a_new_run_waits_while_an_older_exclusive_run_collects_the_slots(self):
+        holders = self.fill()
+        measure = self.older('--exclusive', 'sleep', '60')
+        self.until(lambda s: measure.pid in self.waiting(s), 'the older exclusive run is no waiter')
+        late, = self.wait_in_order(('sleep', '60'))
+        for run in holders:
+            run.send_signal(signal.SIGTERM)
+        state = self.until(lambda s: self.holders(s) == {measure.pid}, 'the older exclusive run has no slots')
+        self.assertEqual(self.waiting(state), [late.pid])
 
     def test_an_exclusive_run_warns_about_a_gpu_whose_memory_is_full_at_the_start(self):
         self.gpu(1, used=15 * 2**30)
@@ -593,7 +860,7 @@ class LockCases(Slots):
         with open(f'/proc/{watchers[0]}/stat', encoding='ascii') as f:
             parent = int(f.read().rsplit(')', 1)[1].split()[1])
         self.assertNotEqual(parent, run.pid)
-        for name in ('build.lock', 'build.lock.2', 'build-gate.lock'):
+        for name in ('build.lock', 'build.lock.2'):
             self.assertTrue(os.path.exists(os.path.join(self.dir, name)), name)
             self.assertFalse(rs.has_open(watchers[0], os.path.join(self.dir, name)), name)
         self.assertTrue(rs.has_open(run.pid, os.path.join(self.dir, 'build.lock')))
@@ -1423,11 +1690,13 @@ class ScopeCases(Slots):
     def test_a_scope_whose_run_slot_died_stops_and_keeps_the_slot_until_then(self):
         # The child of the command is in a session of its own, and it ends 2 seconds after SIGTERM.
         # Only the stop of the scope ends it.
-        code = ('import subprocess, time\n'
-                'subprocess.Popen(["sh", "-c", "trap \'sleep 2; exit 0\' TERM; while :; do sleep 0.1; done"],\n'
-                '                 start_new_session=True)\n'
+        note = os.path.join(self.home, 'trap-is-set')
+        code = ('import subprocess, sys, time\n'
+                'subprocess.Popen(["sh", "-c", "trap \'sleep 2; exit 0\' TERM; echo set > \\"$0\\"; "\n'
+                '                  "while :; do sleep 0.1; done", sys.argv[1]], start_new_session=True)\n'
                 'time.sleep(120)\n')
-        run = self.start(sys.executable, '-I', '-c', code)
+        run = self.start(sys.executable, '-I', '-c', code, note)
+        wait_for_file(note)
         state = self.until(lambda s: self.in_scope(s) == 1, 'the run is in no scope')
         unit, main = self.held(state)[0]['unit'], self.held(state)[0]['main_pid']
         run.send_signal(signal.SIGKILL)
