@@ -8,12 +8,17 @@
   tools/run-slot --status [--json]                          who holds the slots and who waits
   tools/run-slot --free N [--pid PID]                       stop the run that holds slot N
 
-The machine runs PHOSPHOR_BUILD_SLOTS builds at the same time (2 by default). Each build takes
+The machine runs PHOSPHOR_BUILD_SLOTS builds at the same time (3 by default). Each build takes
 one free slot and waits while every slot is in use. The waiters take the free slots in the order
 in which they started to wait. With --exclusive the command takes every slot, so that no other
 build changes what it measures. The command runs in a systemd scope with MemoryMax set to
-PHOSPHOR_BUILD_MEMORY (20G by default) and no swap, so that systemd-oomd never stops the user's
-session: at the cap the kernel stops only the build.
+PHOSPHOR_BUILD_MEMORY (15G by default) and no swap: at the cap the kernel stops only the build.
+
+The caps together are more than the memory that the user's programs leave free. So a third or later
+run at the same time (FREE_RUNS) also needs FREE_MEMORY bytes of available memory. run-slot reads
+MemAvailable of /proc/meminfo, or of the file RUN_SLOT_MEMINFO. Such a run also waits until the
+newest run is SETTLE seconds old, because a build that just started does not show its memory yet.
+Two runs never need this, so the queue always moves.
 
 Slot 1 is the lock file build.lock, which a plain `flock ~/.cache/phosphor-works-tmp/build.lock`
 also takes. Slot N is build.lock.N. The lock is the truth for a slot. The files below only
@@ -41,7 +46,8 @@ An older run-slot also writes a waiter file, and its place is its `since`. But i
 with no look at the order, so it can also pass a newer waiter. A plain flock can do the same. Older
 runs use the lock build-gate.lock between them. An older exclusive run can hold it or wait for it for
 ever, and the older runs behind it then wait too. So no older run has a place after EXCLUSIVE_WAIT
-seconds. This version does not use that lock.
+seconds. This version does not use that lock. An older exclusive run knows OLDER_SLOTS slots, so it can
+start beside a run in slot 3, and its measurement is then not valid.
 
 The fields of a record:
 
@@ -89,9 +95,10 @@ logout, ends the guard too, and the scope then runs on without a slot.
 
 --status prints each slot and each waiter. For a held slot it gives the idle time: how long the
 CPU time of the scope (cpu.stat of its cgroup) did not grow, measured from one --status to the
-next. --json prints {"slots": [...], "waiters": [...]} with the fields above, "state" (free,
-held, or unknown for a lock with no valid record) and "idle_seconds". An unknown slot also has
-"open_by", the processes that hold the lock. A guard that stops a scope is one.
+next. When a slot is free and the first run in the queue may not take it, it gives the reason.
+--json prints {"slots": [...], "waiters": [...], "held_back": the reason or null} with the fields
+above, "state" (free, held, or unknown for a lock with no valid record) and "idle_seconds". An
+unknown slot also has "open_by", the processes that hold the lock. A guard that stops a scope is one.
 
 With --exclusive, the run also watches the memory of each GPU, because it does not own the GPUs.
 It reads mem_info_vram_used and mem_info_vram_total of each card in /sys/class/drm (or in
@@ -141,6 +148,9 @@ import time
 IDLE_NOTE = 360  # A scope whose CPU time did not grow for this many seconds shows as idle.
 GPU_FULL = 85  # An exclusive run warns when it starts with the memory of a GPU this full, in percent.
 GPU_STEP = 4 * 2**30  # It warns when the memory in use is this far from the last value it named, in bytes.
+FREE_RUNS = 2  # So many runs start with no look at the memory.
+FREE_MEMORY = 15 * 2**30  # Each further run needs this much available memory, in bytes: the default cap.
+SETTLE = 60  # Seconds that a further run waits after the start of the newest run.
 POLL = 1  # Seconds from one look of a waiter at the queue to the next.
 EXCLUSIVE_WAIT = 1800  # Seconds that an exclusive run with the first place waits for the slots.
 MOST_SLOTS = 4  # An exclusive run takes this many slots, also when fewer are in use.
@@ -156,7 +166,7 @@ def state_dir():
 
 def slot_count():
     try:
-        return max(1, int(os.environ.get('PHOSPHOR_BUILD_SLOTS', '2')))
+        return max(1, int(os.environ.get('PHOSPHOR_BUILD_SLOTS', '3')))
     except ValueError:
         sys.exit('run-slot: PHOSPHOR_BUILD_SLOTS is not a number')
 
@@ -421,15 +431,20 @@ def place(record):
     return record.get('queued') or record.get('since') or 0, record['pid']
 
 
+def has_place(record):
+    """Whether a waiter holds up the ones behind it: not while ^Z stops it, and an older run-slot only
+    for EXCLUSIVE_WAIT seconds."""
+    if process_state(record['pid']) in ('T', 't'):
+        return False
+    return 'slots' in record or time.time() - (record.get('since') or 0) <= EXCLUSIVE_WAIT
+
+
 def slots_in_turn(directory, me):
     """The slots that the run can take now, because no earlier waiter can take them. An exclusive run
-    wants every slot, so it shares its turn with no other run. A stopped waiter (^Z) cannot take a
-    slot, so it does not hold up the others."""
+    wants every slot, so it shares its turn with no other run."""
     first = 1
     for record in waiters(directory):
-        if place(record) >= place(me) or process_state(record['pid']) in ('T', 't'):
-            continue
-        if 'slots' not in record and time.time() - (record.get('since') or 0) > EXCLUSIVE_WAIT:
+        if place(record) >= place(me) or not has_place(record):
             continue
         if me['exclusive'] or record.get('exclusive'):
             return range(0)
@@ -482,7 +497,14 @@ def status(directory):
         slots.append(entry)
     held_runs = {(entry['pid'], entry['pid_start']) for entry in slots if entry['state'] == 'held'}
     waiting = [entry for entry in waiting if (entry['pid'], entry['pid_start']) not in held_runs]
-    return {'slots': slots, 'waiters': waiting}
+    # Why the free slots stay free while a run waits.
+    first, reason = next(filter(has_place, waiting), None), None
+    if first and any(entry['state'] == 'free' for entry in slots):
+        if exclusive_holder(directory) or not first.get('exclusive'):
+            reason = why_no_further_run(directory, len(slots))
+        else:
+            reason = 'the first run in the queue is exclusive and waits until every slot is free'
+    return {'slots': slots, 'waiters': waiting, 'held_back': reason}
 
 
 def span(seconds):
@@ -521,6 +543,8 @@ def print_status(state):
               f"(pid {waiter['pid']}): {words(waiter)}")
     if not state['waiters']:
         print('no run waits')
+    if state['held_back']:
+        print(f"no run starts now: {state['held_back']}")
 
 
 FREE_WAIT = 10  # Seconds that --free waits for the main process of a run to enter its scope.
@@ -772,12 +796,47 @@ def exclusive_holder(directory):
     return bool((holder_record(directory, 1) or {}).get('exclusive'))
 
 
+def available_memory():
+    """The memory that a new program can use with no swap, in bytes, or None when the kernel does not say."""
+    try:
+        with open(os.environ.get('RUN_SLOT_MEMINFO', '/proc/meminfo'), encoding='ascii') as f:
+            for line in f:
+                if line.startswith('MemAvailable:'):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def why_no_further_run(directory, slots, mine=None):
+    """Why no shared run may start beside the runs that hold a slot, or None when one may. `mine` is
+    the slot that the asking run has already. It counts also the slots that this run does not use."""
+    if exclusive_holder(directory):
+        return 'an exclusive run holds the machine'
+    busy = [slot for slot in range(1, max(slots, MOST_SLOTS) + 1)
+            if slot != mine and slot_locked(slot_file(directory, slot))]
+    if len(busy) < FREE_RUNS:
+        return None
+    memory = available_memory()
+    if memory is not None and memory < FREE_MEMORY:
+        return (f'run {len(busy) + 1} at the same time needs {gib(FREE_MEMORY)} GiB of available memory, '
+                f'and {gib(memory)} GiB are available')
+    # A run has its lock before it writes its record, and it is a waiter until the record is there. So the
+    # waiters come first. A lock with no record and no waiter is a plain flock, which has no age.
+    starting = {record['pid'] for record in waiters(directory)}
+    records = [holder_record(directory, slot) for slot in busy]
+    if (any(starting.intersection(flock_owners(slot_file(directory, slot))) for slot in busy)
+            or any(record and time.time() - (record.get('since') or 0) < SETTLE for record in records)):
+        return f'run {len(busy) + 1} at the same time waits until the newest run is {SETTLE} seconds old'
+    return None
+
+
 def try_slots(directory, me):
     """Takes the slots of this run when it has its turn and they are free: one slot, or every slot
     for an exclusive run. Returns them as [(slot, descriptor)], or [] when the run must wait. It never
     keeps a part of the slots, so a run that waits holds nothing that another run needs."""
     turn = slots_in_turn(directory, me)
-    if not turn or exclusive_holder(directory):
+    if not turn or (not me['exclusive'] and why_no_further_run(directory, me['slots'])):
         return []
     held, wanted = [], me['slots'] if me['exclusive'] else 1
     for slot in turn:
@@ -786,7 +845,8 @@ def try_slots(directory, me):
             held.append((slot, fd))
         if len(held) == wanted or (fd is None and me['exclusive']):
             break
-    if len(held) == wanted:
+    # A run that looked at the same moment can have a slot since the test above. Both then see the other.
+    if len(held) == wanted and (me['exclusive'] or not why_no_further_run(directory, me['slots'], held[0][0])):
         return held
     for _, fd in held:
         os.close(fd)
@@ -796,12 +856,13 @@ def try_slots(directory, me):
 def wait_for_slots(directory, waiter):
     """Waits for the turn of this run and takes its slots. Returns them as [(slot, descriptor)]."""
     limit = exclusive_wait()
+    # The run is in the queue before its first look, so runs that start together see each other.
+    waiter.start()
     first, last = 0, time.monotonic()  # The seconds in the first place, and the time of the last look.
     while True:
         held = try_slots(directory, waiter.record)
         if held:
             return held
-        waiter.start()
         if waiter.record['exclusive']:
             now = time.monotonic()
             # A long step is a time in which ^Z stopped this run, and it did not hold up another run.
@@ -1210,7 +1271,7 @@ def run(command, exclusive):
             pass
         finally:
             os.close(go)
-    memory = os.environ.get('PHOSPHOR_BUILD_MEMORY', '20G')
+    memory = os.environ.get('PHOSPHOR_BUILD_MEMORY', '15G')
     argv = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit', unit,
             '-p', f'MemoryMax={memory}', '-p', 'MemorySwapMax=0', '--', *command]
     # A signal that comes before the wait stays pending until the wait takes it.

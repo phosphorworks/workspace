@@ -185,6 +185,9 @@ class Slots(unittest.TestCase):
         os.makedirs(self.drm)
         self.env['RUN_SLOT_DRM'] = self.drm
         self.env['RUN_SLOT_GPU_PERIOD'] = '0.2'
+        # Nor does a case depend on the free memory of the machine.
+        self.env['RUN_SLOT_MEMINFO'] = os.path.join(self.home, 'meminfo')
+        self.memory(64)
         if self.fake_scope:
             fake = os.path.join(self.home, 'bin')
             os.makedirs(fake)
@@ -254,6 +257,13 @@ class Slots(unittest.TestCase):
         pid = int(words[0])
         self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
         return run, pid, words[1:]
+
+    def memory(self, gib):
+        """Writes the available memory that run-slot sees."""
+        path = self.env['RUN_SLOT_MEMINFO']
+        with open(path + '.new', 'w', encoding='ascii') as f:
+            f.write(f'MemTotal:       99999999 kB\nMemAvailable:   {gib * 2**20} kB\n')
+        os.replace(path + '.new', path)
 
     def gpu(self, card, used, total=16 * 2**30):
         """Writes the files of one GPU, as amdgpu shows them in /sys/class/drm."""
@@ -397,7 +407,7 @@ class LockCases(Slots):
         with open(lock, 'w', encoding='utf-8'):
             pass
         with mock.patch.object(rs.fcntl, 'flock', side_effect=AssertionError('a reader took a lock')), \
-                mock.patch.dict(os.environ, {'HOME': self.home}):
+                mock.patch.dict(os.environ, {'HOME': self.home, 'PHOSPHOR_BUILD_SLOTS': '2'}):
             self.assertEqual([slot['state'] for slot in rs.status(self.dir)['slots']], ['free', 'free'])
             self.assertFalse(rs.slot_locked(lock))
 
@@ -754,6 +764,153 @@ class LockCases(Slots):
             run.send_signal(signal.SIGTERM)
         state = self.until(lambda s: self.holders(s) == {measure.pid}, 'the older exclusive run has no slots')
         self.assertEqual(self.waiting(state), [late.pid])
+
+    def age(self, run):
+        """Makes the holder record of a run older than SETTLE."""
+        def mine(state):
+            return [slot for slot in self.held(state) if slot['pid'] == run.pid and slot['main_pid']]
+        slot = mine(self.until(mine, 'the run holds no slot'))[0]['slot']
+        path = os.path.join(self.dir, f'slot.{slot}.json')
+        rs.write_json(path, {**rs.read_json(path), 'since': time.time() - rs.SETTLE - 1})
+
+    def two_of_three(self):
+        """Fills two of three slots with runs that are old enough. Returns them."""
+        self.env['PHOSPHOR_BUILD_SLOTS'] = '3'
+        runs = self.fill()
+        for run in runs:
+            self.age(run)
+        return runs
+
+    def test_the_default_is_three_slots_of_15_gib(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop('PHOSPHOR_BUILD_SLOTS', None)
+            self.assertEqual(rs.slot_count(), 3)
+        self.env.pop('PHOSPHOR_BUILD_MEMORY', None)
+        argv, start = [], os.posix_spawnp
+
+        def spawn(*args, **kwargs):
+            argv.extend(args[1])
+            return start(*args, **kwargs)
+
+        with mock.patch.dict(os.environ):
+            os.environ.pop('PHOSPHOR_BUILD_MEMORY', None)
+            self.guarded_run(spawn)
+        self.assertIn('MemoryMax=15G', argv)
+
+    def test_a_third_run_starts_with_enough_memory(self):
+        runs = self.two_of_three()
+        third = self.start('sleep', '60')
+        state = self.until(lambda s: len(self.held(s)) == 3, 'the third run has no slot')
+        self.assertEqual(self.holders(state), {run.pid for run in (*runs, third)})
+        self.assertIsNone(state['held_back'])
+
+    def test_a_third_run_waits_for_memory(self):
+        self.two_of_three()
+        self.memory(14)
+        third, = self.wait_in_order(('sleep', '60'))
+        time.sleep(1.5)
+        state = self.status()
+        self.assertEqual(self.waiting(state), [third.pid])
+        self.assertIn('14.0 GiB are available', state['held_back'])
+        self.assertIn('no run starts now', self.tool('--status').stdout)
+        self.memory(16)
+        self.until(lambda s: third.pid in self.holders(s), 'the third run did not see the memory')
+
+    def test_runs_that_start_together_count_each_other(self):
+        self.env['PHOSPHOR_BUILD_SLOTS'] = '3'
+        self.memory(1)
+        for _ in range(5):
+            runs = [self.start('sleep', '60') for _ in range(3)]
+            state = self.until(lambda s: len(self.held(s)) + len(s['waiters']) == 3 and len(self.held(s)) >= 2,
+                               'the runs did not start')
+            time.sleep(1.2)
+            state = self.status()
+            self.assertEqual((len(self.held(state)), len(state['waiters'])), (2, 1))
+            for run in runs:
+                run.send_signal(signal.SIGTERM)
+                run.wait(timeout=10)
+
+    def test_a_run_that_has_its_lock_and_no_record_yet_is_new(self):
+        old = self.start('sleep', '60')
+        self.age(old)
+        fd = os.open(os.path.join(self.dir, 'build.lock.2'), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with mock.patch.dict(os.environ, self.env):
+                with self.waiter_file(since=time.time(), slots=3):
+                    self.assertIn('seconds old', rs.why_no_further_run(self.dir, 3, mine=3))
+                # A plain flock has no record and no waiter file. It does not hold the third run back for ever.
+                self.assertIsNone(rs.why_no_further_run(self.dir, 3, mine=3))
+        finally:
+            os.close(fd)
+
+    def test_a_run_counts_the_slots_that_it_does_not_use(self):
+        one, two = self.two_of_three()
+        third = self.start('sleep', '60')
+        state = self.until(lambda s: len(self.held(s)) == 3, 'the third run has no slot')
+        in_slot = {slot['slot']: slot['pid'] for slot in state['slots']}
+        next(run for run in (one, two, third) if run.pid == in_slot[2]).send_signal(signal.SIGTERM)
+        self.until(lambda s: len(self.held(s)) == 2, 'slot 2 is not free')
+        self.memory(1)
+        self.env['PHOSPHOR_BUILD_SLOTS'] = '2'
+        late, = self.wait_in_order(('sleep', '60'))
+        time.sleep(1.5)
+        self.assertEqual(self.waiting(self.status()), [late.pid])
+
+    def test_the_status_says_that_an_exclusive_run_waits_first(self):
+        self.two_of_three()
+        self.wait_in_order(('--exclusive', 'sleep', '60'), ('sleep', '60'))
+        for gib in (1, 64):
+            self.memory(gib)
+            self.assertIn('is exclusive and waits', self.status()['held_back'])
+
+    def test_low_memory_does_not_block_two_runs(self):
+        self.memory(1)
+        holders = self.two_of_three()
+        first, second = self.wait_in_order(('sleep', '60'), ('sleep', '60'))
+        holders[0].send_signal(signal.SIGTERM)
+        state = self.until(lambda s: self.holders(s) == {holders[1].pid, first.pid}, 'the first waiter has no slot')
+        self.assertEqual(self.waiting(state), [second.pid])
+
+    def test_low_memory_does_not_block_an_exclusive_run(self):
+        self.memory(1)
+        holders = self.two_of_three()
+        measure, last = self.wait_in_order(('--exclusive', 'sleep', '60'), ('sleep', '60'))
+        for run in holders:
+            run.send_signal(signal.SIGTERM)
+        self.until(lambda s: [slot['pid'] for slot in self.held(s)] == [measure.pid] * 3,
+                   'the exclusive run has no slots')
+        measure.send_signal(signal.SIGTERM)
+        self.until(lambda s: self.holders(s) == {last.pid}, 'the last run has no slot')
+
+    def test_a_third_run_waits_until_the_newest_run_shows_its_memory(self):
+        self.env['PHOSPHOR_BUILD_SLOTS'] = '3'
+        one, two = self.fill()
+        self.age(one)
+        third, = self.wait_in_order(('sleep', '60'))
+        self.assertIn('seconds old', self.status()['held_back'])
+        self.age(two)
+        self.until(lambda s: third.pid in self.holders(s), 'the third run has no slot')
+
+    def test_no_run_starts_beside_an_older_exclusive_run(self):
+        # The older run-slot takes slots 1 and 2 only, so slot 3 is free.
+        self.env['PHOSPHOR_BUILD_SLOTS'] = '3'
+        measure = self.older('--exclusive', 'sleep', '60')
+        self.until(lambda s: self.holders(s) == {measure.pid}, 'the older exclusive run has no slots')
+        late, = self.wait_in_order(('sleep', '60'))
+        self.age(measure)
+        time.sleep(1.5)
+        state = self.status()
+        self.assertEqual([slot['state'] for slot in state['slots']], ['held', 'held', 'free'])
+        self.assertIn('exclusive', state['held_back'])
+        measure.send_signal(signal.SIGTERM)
+        self.until(lambda s: self.holders(s) == {late.pid}, 'the run has no slot')
+
+    def test_an_unreadable_meminfo_does_not_hold_a_run_back(self):
+        self.two_of_three()
+        os.unlink(self.env['RUN_SLOT_MEMINFO'])
+        third = self.start('sleep', '60')
+        self.until(lambda s: third.pid in self.holders(s), 'the third run has no slot')
 
     def test_an_exclusive_run_warns_about_a_gpu_whose_memory_is_full_at_the_start(self):
         self.gpu(1, used=15 * 2**30)

@@ -34,13 +34,13 @@ ctest --preset dev --output-on-failure --no-tests=error -j12
 '
 ```
 
-Before opening a pull request, run ASan (`-j10`) and Clang unity builds too:
+Before opening a pull request, run ASan (`-j8`) and Clang unity builds too:
 
 ```sh
 ../../../workspace/tools/run-slot bash -c '
 set -euo pipefail
 cmake --preset asan
-cmake --build --preset asan -j10
+cmake --build --preset asan -j8
 ctest --preset asan --output-on-failure --no-tests=error -j12
 cmake -B build-clang-unity -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DBUILD_TESTING=ON -DCMAKE_UNITY_BUILD=ON
 cmake --build build-clang-unity -j12

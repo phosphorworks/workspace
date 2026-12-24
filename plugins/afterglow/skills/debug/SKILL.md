@@ -46,4 +46,4 @@ you want to look at again after you read the code.
 5. End with `quit` and `close_pane`.
 
 A pane runs in the cgroup of the user's `aglow-mux.service`. A program that can fill the memory runs in
-`systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0` there too.
+`systemd-run --user --scope -p MemoryMax=15G -p MemorySwapMax=0` there too.
