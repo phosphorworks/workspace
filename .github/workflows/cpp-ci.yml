@@ -351,15 +351,22 @@ jobs:
       # after the build, also when the build or a later step fails: what
       # compiled is still good, and a run that saved nothing made the next
       # run start cold. Each project turns ccache on when it finds it.
+      # A repository's caches share 10 GB. So its build jobs share 6 GB, and
+      # one job uses 2 GB at most: four jobs, as in PlasmaZones, get 1.5 GB
+      # each. The rest is for the Nix jobs and for the moment of a pin move,
+      # when main has the dependencies of both pins.
       - name: Set up the compiler cache
+        env:
+          BUILD_JOBS: ${{ strategy.job-total }}
         run: |
+          limit=$((6000 / BUILD_JOBS))
           {
             echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache"
             echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
             echo "CCACHE_NOHASHDIR=true"
             echo "CCACHE_COMPILERCHECK=content"
             echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime"
-            echo "CCACHE_MAXSIZE=2G"
+            echo "CCACHE_MAXSIZE=$((limit < 2000 ? limit : 2000))M"
           } >> "$GITHUB_ENV"
 
       - name: Restore the compiler cache
@@ -516,6 +523,12 @@ jobs:
             grep -E -B2 -A2 "$pattern" "$RUNNER_TEMP/build.log"
             exit 1
           fi
+
+      # A cache that was saved with a higher limit shrinks only as new entries
+      # come in, so this brings it below the limit before the save.
+      - name: Trim the compiler cache
+        if: ${{ always() && env.SAVE_CACHES == 'true' && steps.ccache-restore.outcome == 'success' }}
+        run: ccache --cleanup || true
 
       # Before the save, so that main never holds two compiler caches of one
       # job, not even for a moment. Runs on main do not overlap (the callers'
