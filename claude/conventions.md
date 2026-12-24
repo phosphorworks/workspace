@@ -50,11 +50,12 @@ and resolve any disagreement by updating one file. `tools/sync --check` reports 
   `pgrep -a NAME` followed by `kill PID`, never `kill $(pgrep -f ...)`.
 - Never commit secrets, credentials or `.env` files, and never put a token in a command line or log.
 - The Bash tool runs zsh. Quote a glob that can match nothing (`'*.md'`), and do not start a word with `=`.
-- Run every build, test run and measurement through `workspace/tools/run-slot <command>`. It acquires one of 2 build
-  slots and enforces `MemoryMax=20G` with no swap so `systemd-oomd` cannot kill the user's session. Use
+- Run every build, test run and measurement through `workspace/tools/run-slot <command>`. It acquires one of 3 build
+  slots and enforces `MemoryMax=15G` with no swap, so the kernel stops only the build at the cap. A third run can
+  wait for free memory while a slot is free (`run-slot --status` gives the reason). Use
   `run-slot --exclusive <command>` for measurements. `run-slot --status` shows holders (`RUN_SLOT_HOLDER`).
-- Memory limits job counts (~2.5 GB per large test file). Use `-j12` for Debug and `ctest`, `-j10` for
-  `relwithdebinfo` or full Afterglow builds, and `-j6` for Afterglow `asan`. Presets default to 6 build jobs and 3
+- Memory limits job counts (~2.5 GB per large test file). Use `-j12` for Debug and `ctest`, `-j8` for
+  `relwithdebinfo` or full Afterglow builds, and `-j4` for Afterglow `asan`. Presets default to 6 build jobs and 3
   test jobs for CI.
 - A change is finished when it builds with zero warnings and its tests pass. Verify visible or behavioral changes
   live where the repository's verify skill says so.
