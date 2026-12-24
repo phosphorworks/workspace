@@ -9,13 +9,13 @@
 #
 # The run saves no cache (only a push to main saves one, and this workflow
 # does not run on a push), so every job starts cold. The Nix jobs build
-# phosphor-libs from source.
+# phosphor-libs from source, with an empty compiler cache.
 
 name: C++ CI test
 
 on:
   pull_request:
-    paths: [".github/workflows/cpp-ci.yml", ".github/workflows/cpp-ci-test.yml", "tools/sync"]
+    paths: [".github/workflows/cpp-ci.yml", "tools/nix-ci/**", "tools/test_nix_ci.py", ".github/workflows/cpp-ci-test.yml", "tools/sync"]
   workflow_dispatch:
 
 permissions:
@@ -26,6 +26,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  nix-ci:
+    name: Nix CI tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The tests compile with it.
+      - name: Install ccache
+        run: sudo apt-get update && sudo apt-get install -y ccache
+
+      - name: nix-ci tests
+        run: python3 -I tools/test_nix_ci.py
+
   branch:
     name: Branch
     runs-on: ubuntu-latest
