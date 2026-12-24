@@ -34,22 +34,25 @@
 #     read from the forge at the pinned commits (tools/sync --pins). It runs
 #     on every pull request, also one that changes only documentation.
 #   * Lint: clang-format and qmlformat over every tracked C++ and QML file.
-#   * Nix, where the repository has a flake: `nix flake check` (the package
+#   * Nix, where the repository has a flake: every output evaluates
+#     (`nix flake check --no-build`), and the checks of the flake (the package
 #     with its tests in the sandbox), the package, `nix-verify` on the
-#     package, and the dev shell, on x86_64 and aarch64. When the package
+#     package, and the dev shell build, on x86_64 and aarch64. When the package
 #     has `passthru.dependencies`, the derivations that it builds from pinned
 #     sources and that are not the repository's own code (the Phosphor
 #     libraries of an app, say), the job caches their closure with
 #     cache-nix-action. A push to main saves it, and every run restores it,
 #     so a run that changes only the repository's code builds only that.
+#     The builds in the sandbox use a compiler cache of their own
+#     (tools/nix-ci), so they compile only the files whose input changed.
 #
 # The caches. A repository's Actions caches share 10 GB, and past that GitHub
 # evicts the entries that were read least recently, which can be the Nix
 # dependencies or main's compiler cache. So only a push to main saves a cache,
 # and a pull request restores the entries of main. Main keeps one compiler
 # cache for each job: the job deletes the older ones before it saves its own.
-# Main keeps one archive cache and one Nix dependency cache for each system,
-# of the current pins. Such a job needs
+# Main keeps one archive cache, and for each system one Nix dependency cache,
+# of the current pins, and one Nix compiler cache. Such a job needs
 # `actions: write`, which the caller grants (see the example above).
 #
 # A pull request that changes only documentation (Markdown, docs/, the
@@ -647,11 +650,17 @@ jobs:
           - system: aarch64-linux
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    # actions: write, to delete the dependencies of older pins.
+    # actions: write, to delete the dependencies of older pins and the older
+    # compiler caches.
     permissions:
       actions: write
       contents: read
     env:
+      # Only a push to main saves a cache (see the top of this file).
+      SAVE_CACHES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      COMPILER_CACHE: /var/cache/nix-ccache
+      COMPILER_CACHE_PREFIX: nix-ccache-${{ matrix.system }}-main-
+      COMPILER_CACHE_KEY: nix-ccache-${{ matrix.system }}-main-${{ github.run_id }}-${{ github.run_attempt }}
       # Stops the Nix daemon and waits until no daemon process runs (see
       # "Stop the Nix daemon before the restore").
       STOP_NIX_DAEMON: |
@@ -669,10 +678,53 @@ jobs:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.repository != '' && inputs.ref || '' }}
 
+      # tools/nix-ci of the workspace commit that this workflow comes from (see
+      # the pins job). The directory is not tracked, so it is not a part of
+      # the flake's source.
+      - name: Checkout the workspace tools
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .workspace
+          sparse-checkout: tools/nix-ci
+
+      # The sandbox has the compiler cache as /ccache.
       - name: Install Nix
         uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24  # v31.11.1
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            extra-sandbox-paths = /ccache=${{ env.COMPILER_CACHE }}
+
+      # The arguments of each `nix build` below. They are the package and the
+      # checks of the flake, with a stdenv that compiles through ccache. The
+      # cache is not in the home directory, which the build users cannot enter.
+      - name: Set up the build with the compiler cache
+        run: |
+          sudo install -d -o "$(id -un)" "$COMPILER_CACHE"
+          echo "NIX_CI=-f .workspace/tools/nix-ci --argstr flake git+file://$GITHUB_WORKSPACE?shallow=1" >> "$GITHUB_ENV"
+
+      # A pull request starts from main's cache. ccache hashes the compiler, the
+      # arguments, and the source and headers of each file
+      # (tools/nix-ci/ccache-arguments.sh covers the headers that are new), so
+      # an old entry is a miss, never a wrong object, and the key needs no hash
+      # of the flake.
+      - name: Restore the compiler cache
+        id: ccache-restore
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.COMPILER_CACHE }}
+          key: ${{ env.COMPILER_CACHE_KEY }}
+          restore-keys: ${{ env.COMPILER_CACHE_PREFIX }}
+
+      # The build users of Nix write to it. A build of the largest repository
+      # needs about 100 MB, and the limit keeps the caches of every repository
+      # below the 10 GB (see the top of this file).
+      - name: Open the compiler cache to the sandbox
+        run: |
+          echo "max_size = 150M" > "$COMPILER_CACHE/ccache.conf"
+          chmod -R a+rwX "$COMPILER_CACHE"
 
       - name: Show flake outputs
         run: nix flake show
@@ -689,7 +741,7 @@ jobs:
           SYSTEM: ${{ matrix.system }}
         run: |
           set -euo pipefail
-          path=$(nix eval --raw .#default --apply 'p: if p ? dependencies then p.dependencies.outPath else ""')
+          path=$(nix eval --raw $NIX_CI dependencies --apply 'd: if d == null then "" else d.outPath')
           if [ -z "$path" ]; then
             echo "The package has no passthru.dependencies, so nothing is cached."
             exit 0
@@ -726,13 +778,17 @@ jobs:
         if: steps.deps.outputs.key != ''
         run: sudo systemctl start nix-daemon.socket
 
+      # Every output of the flake as a user gets it, without a build.
+      - name: Flake check (evaluate)
+        run: nix flake check --no-build
+
       # --fallback: build from source if a binary substitute fails, so a
       # transient cache.nixos.org fault does not turn a good build red.
       - name: Flake check (build and test)
-        run: nix flake check -L --fallback
+        run: nix build -L --fallback --no-link $NIX_CI checks
 
       - name: Build the package
-        run: nix build -L --fallback .#default
+        run: nix build -L --fallback $NIX_CI default
 
       - name: Verify the package
         shell: bash
@@ -743,7 +799,45 @@ jobs:
           bash -euo pipefail -c "$VERIFY"
 
       - name: Verify the dev shell
-        run: nix develop --fallback -c cmake --version
+        run: nix develop --fallback $NIX_CI devShell -c cmake --version
+
+      - name: Compiler cache statistics
+        if: always() && steps.ccache-restore.outcome == 'success'
+        run: |
+          nix build --fallback --out-link "$RUNNER_TEMP/ccache" $NIX_CI ccache
+          export CCACHE_DIR="$COMPILER_CACHE"
+          "$RUNNER_TEMP/ccache/bin/ccache" --show-stats --verbose
+          # The saved cache starts to count again.
+          "$RUNNER_TEMP/ccache/bin/ccache" --zero-stats
+
+      # Main keeps one entry for each system (see the build job, which does the
+      # same). always(): what compiled is good, also when a test fails.
+      - name: Delete the older compiler caches of main
+        if: always() && env.SAVE_CACHES == 'true' && steps.ccache-restore.outcome == 'success'
+        uses: actions/github-script@v9
+        with:
+          retries: 3
+          script: |
+            const prefix = process.env.COMPILER_CACHE_PREFIX;
+            const entries = await github.paginate(github.rest.actions.getActionsCacheList, {
+              ...context.repo, ref: 'refs/heads/main', key: prefix, per_page: 100,
+            });
+            for (const entry of entries.filter((e) => e.key.startsWith(prefix))) {
+              core.info(`Delete ${entry.key} (${Math.round(entry.size_in_bytes / 1e6)} MB)`);
+              try {
+                await github.rest.actions.deleteActionsCacheById({ ...context.repo, cache_id: entry.id });
+              } catch (error) {
+                // It is gone already.
+                if (error.status !== 404) throw error;
+              }
+            }
+
+      - name: Save the compiler cache
+        if: always() && env.SAVE_CACHES == 'true' && steps.ccache-restore.outcome == 'success'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.COMPILER_CACHE }}
+          key: ${{ env.COMPILER_CACHE_KEY }}
 
       # On a push to main whose key has no entry yet. The store keeps only the
       # closure of the dependencies, and the Nix of the runner: everything else
@@ -753,13 +847,13 @@ jobs:
       - name: Keep only the dependencies in the store
         id: deps-gc
         if: >-
-          always() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          always() && env.SAVE_CACHES == 'true' &&
           steps.deps.outputs.key != '' && steps.deps-restore.outputs.hit-primary-key != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          nix build --fallback --out-link "$RUNNER_TEMP/nix-dependencies" .#default.dependencies
-          rm -f result result-*
+          nix build --fallback --out-link "$RUNNER_TEMP/nix-dependencies" $NIX_CI dependencies
+          rm -f result result-* "$RUNNER_TEMP/ccache"
           nix store gc
           echo "Closure of the dependencies:"
           nix path-info --recursive --closure-size --human-readable "$RUNNER_TEMP/nix-dependencies" | sort -k2 -h | tail -15
