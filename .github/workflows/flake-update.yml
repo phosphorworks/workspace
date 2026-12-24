@@ -37,6 +37,7 @@ jobs:
           - PlasmaZones
           - Afterglow
           - Lambent
+          - Phosphor
           - phosphor-libs
           - phosphor-engine-libs
           - phosphor-shell-libs
