@@ -19,6 +19,11 @@
       "name": "afterglow",
       "source": "./plugins/afterglow",
       "description": "Afterglow skills and agents: build, live verification, debugging, settings, script API, shader packs and domain reviewers."
+    },
+    {
+      "name": "stria",
+      "source": "./plugins/stria",
+      "description": "Stria compiler skills and agents: build, end-to-end verification, feature checklist and specialist reviewers for frontend, sema, codegen and spec."
     }
   ]
 }

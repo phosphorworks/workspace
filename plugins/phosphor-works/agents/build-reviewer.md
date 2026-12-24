@@ -29,7 +29,7 @@ You are a senior reviewer auditing the build, tests, developer tools, licensing 
 
 ## App notes
 1. Find the repo under review. It is the checkout the audit runs in: the dispatch prompt names it, or run `git rev-parse --show-toplevel` in your working directory. A partition can hold sibling library files (`../phosphor-libs/...`), and the app is still the one the audit runs in.
-2. Map the repo to its app plugin: `PlasmaZones` → `plasmazones`, `Afterglow` → `afterglow`. Read `plugins/<plugin>/skills/review-notes/build.md` in the workspace checkout (`../workspace` beside the repo). If the workspace checkout is not there, find the installed copy with `find ~/.claude/plugins -path '*/<plugin>/skills/review-notes/build.md'`.
+2. Map the repo to its app plugin: `PlasmaZones` → `plasmazones`, `Afterglow` → `afterglow`, `Stria` → `stria`. Read `plugins/<plugin>/skills/review-notes/build.md` in the workspace checkout (`../workspace` beside the repo). If the workspace checkout is not there, find the installed copy with `find ~/.claude/plugins -path '*/<plugin>/skills/review-notes/build.md'`.
 3. If the file exists, read it FULLY and apply it in addition to this file. Its paths, targets, invariants, hand-offs and past-bug shapes are more specific than the rules here, so they take precedence where the two differ.
 4. If no notes file exists (Lambent, the library repos), apply this file alone. Take the repo's specifics from its CLAUDE.md, docs and CMake.
 
