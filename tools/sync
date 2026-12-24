@@ -80,6 +80,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -476,39 +477,52 @@ def local_pin_reader(fetch):
     return read
 
 
-# Seconds for each git command of remote_pin_reader.
-REMOTE_TIMEOUT = 120
+# Seconds for each git command of remote_pin_reader, its tries, and the seconds between two tries.
+REMOTE_TIMEOUT = 60
+REMOTE_TRIES = 3
+REMOTE_PAUSE = 10
+# What git prints for a fault of the network or the server. A 4xx answer is a real error, except 408 and 429.
+NETWORK_FAULT = re.compile(r'unable to access (?!.*returned error: 4(?!08|29))|RPC failed|early EOF|hung up|'
+                           r'unexpected disconnect')
 
 
 def remote_pin_reader(forge, workdir):
     """A reader for pin_problems that fetches each library at the pinned commit from @p forge into a partial,
     shallow clone under @p workdir: the commit and its trees, and only the blob of the pin file. For a runner of
-    the CI, which has no sibling checkouts."""
-    def read(lib, commit):
-        if lib not in all_repos():
-            return None
-        git_dir = Path(workdir) / lib
-        if not git_dir.exists():
-            subprocess.run(['git', 'init', '--quiet', '--bare', str(git_dir)], check=True, capture_output=True)
-            subprocess.run(['git', '-C', str(git_dir), 'remote', 'add', 'origin', f'{forge}/{lib}'], check=True,
-                           capture_output=True)
+    the CI, which has no sibling checkouts. A network fault gets REMOTE_TRIES tries, any other error one."""
+    def fetch(git_dir, commit):
+        """The pin file or None, why it is None, and whether a network fault can be the cause."""
         # No prompt for credentials: a library that the forge does not serve fails at once.
         env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
-        why = ''
         try:
             fetched = subprocess.run(['git', '-C', str(git_dir), 'fetch', '--quiet', '--depth=1',
                                       '--filter=blob:none', 'origin', commit], capture_output=True, text=True,
                                      env=env, timeout=REMOTE_TIMEOUT)
             if fetched.returncode == 0:
-                text = pin_file_at(git_dir, commit, env, REMOTE_TIMEOUT)
-                why = 'the fetch of the blob of the pin file failed'
-            else:
-                lines = fetched.stderr.strip().splitlines()
-                text = None
-                why = next((line for line in lines if line.startswith(('fatal:', 'error:'))),
-                           lines[0] if lines else '')
+                # The commit is there, so only the fetch of the blob can fail.
+                return pin_file_at(git_dir, commit, env, REMOTE_TIMEOUT), \
+                    'the fetch of the blob of the pin file failed', True
         except subprocess.TimeoutExpired:
-            text, why = None, f'no answer in {REMOTE_TIMEOUT} s'
+            return None, f'no answer in {REMOTE_TIMEOUT} s', True
+        lines = fetched.stderr.strip().splitlines()
+        why = next((line for line in lines if line.startswith(('fatal:', 'error:'))), lines[0] if lines else '')
+        return None, why, bool(NETWORK_FAULT.search(fetched.stderr))
+
+    def read(lib, commit):
+        if lib not in all_repos():
+            return None
+        for left in reversed(range(REMOTE_TRIES)):
+            # A new repository for each try: a git that the time limit killed leaves its lock files.
+            git_dir = Path(workdir) / str(left) / lib
+            if not git_dir.exists():
+                subprocess.run(['git', 'init', '--quiet', '--bare', str(git_dir)], check=True, capture_output=True)
+                subprocess.run(['git', '-C', str(git_dir), 'remote', 'add', 'origin', f'{forge}/{lib}'], check=True,
+                               capture_output=True)
+            text, why, network = fetch(git_dir, commit)
+            if text is not None or not network or not left:
+                break
+            print(f'{lib} at {commit[:8]}: {why}. Trying again in {REMOTE_PAUSE} s', file=sys.stderr)
+            time.sleep(REMOTE_PAUSE)
         if text is None:
             raise PinUnreadable(f'pins {lib} at {commit[:8]}, but its pin file cannot be read from {forge}/{lib}'
                                 + (f' ({why})' if why else ''))

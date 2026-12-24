@@ -131,18 +131,67 @@ class Pins(unittest.TestCase):
 
         def forge_gone(git_dir, *args, **kwargs):
             if Path(git_dir).name == 'phosphor-components':
-                shutil.rmtree(self.forge / 'phosphor-components')
+                shutil.rmtree(self.forge / 'phosphor-components', ignore_errors=True)
             return original(git_dir, *args, **kwargs)
 
         text = pin_file('A', {'phosphor-libs': self.OLD, 'phosphor-components': self.components})
         # No GIT_DIR of a hook and no configuration of the user reach the git commands of the reader.
         with unittest.mock.patch.dict(os.environ, GIT_ENV, clear=True), \
-                unittest.mock.patch.object(sync, 'pin_file_at', forge_gone):
+                unittest.mock.patch.object(sync, 'pin_file_at', forge_gone), \
+                unittest.mock.patch.object(sync, 'REMOTE_TRIES', 1):
             problems = sync.pin_problems(None, None, text=text, reader=read)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn(f'pins phosphor-components at {self.components[:8]}, but its pin file cannot be read',
                       problems[0])
         self.assertIn('(the fetch of the blob of the pin file failed)', problems[0])
+
+    def read_after(self, *faults):
+        """Read phosphor-components while its first fetches fail with FAULTS (the text of git, or None for no answer).
+        The pin file or the error, and the count of fetches."""
+        read = sync.remote_pin_reader(self.forge.as_uri(), self.tmp / 'clones')
+        original, left, fetches = subprocess.run, list(faults), []
+
+        def run(command, *args, **kwargs):
+            if 'fetch' in command:
+                fetches.append(command)
+                if left:
+                    fault = left.pop(0)
+                    if fault is None:
+                        # The killed git leaves the lock of the shallow fetch.
+                        (Path(command[command.index('-C') + 1]) / 'shallow.lock').touch()
+                        raise subprocess.TimeoutExpired(command, sync.REMOTE_TIMEOUT)
+                    return subprocess.CompletedProcess(command, 128, '', fault)
+            return original(command, *args, **kwargs)
+
+        with unittest.mock.patch.dict(os.environ, GIT_ENV, clear=True), \
+                unittest.mock.patch.object(subprocess, 'run', run), \
+                unittest.mock.patch.object(sync, 'REMOTE_PAUSE', 0):
+            try:
+                return read('phosphor-components', self.components), len(fetches)
+            except sync.PinUnreadable as error:
+                return str(error), len(fetches)
+
+    def test_a_network_fault_is_tried_again(self):
+        url = "fatal: unable to access 'https://forge/phosphor-components/': "
+        for fault in (None, url + 'Could not resolve host: forge', url + 'The requested URL returned error: 503',
+                      url + 'The requested URL returned error: 429', 'error: RPC failed; curl 56 reset'):
+            with self.subTest(fault=fault):
+                text, fetches = self.read_after(fault)
+                self.assertIn(self.OLD, text)
+                self.assertEqual(fetches, 2)
+
+    def test_a_network_fault_that_stays_is_a_problem(self):
+        text, fetches = self.read_after(None, None, None)
+        self.assertIn(f'(no answer in {sync.REMOTE_TIMEOUT} s)', text)
+        self.assertEqual(fetches, 3)
+
+    def test_a_real_error_is_not_tried_again(self):
+        for error in ("fatal: unable to access 'https://forge/x/': The requested URL returned error: 404",
+                      'fatal: remote error: upload-pack: not our ref ' + '3' * 40):
+            with self.subTest(error=error):
+                text, fetches = self.read_after(error)
+                self.assertIn(error, text)
+                self.assertEqual(fetches, 1)
 
     def test_a_missing_pin_file_fails(self):
         result = subprocess.run([sys.executable, '-I', str(SYNC), '--pins', 'cmake/None.cmake', '--forge',
