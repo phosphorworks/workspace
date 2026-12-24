@@ -59,6 +59,12 @@
 # `tested-docs` and counts as code. A push to main always builds, which
 # also keeps the caches warm.
 #
+# A short network fault does not fail a job. The steps that install packages
+# try three times. "Download CPM.cmake", "Configure" and the check of the pins
+# try again only after a fault of the network or the server, so a wrong hash
+# or a 404 fails at once. Nix, git clones of actions/checkout and the cache
+# actions have retries of their own. tools/test_cpp_ci.py tests these steps.
+#
 # The repository holds the package lists: .github/ci/arch-packages.txt (for
 # both Arch jobs) and, for Fedora, .github/ci/fedora-packages.txt. One package on each line, and
 # `#` starts a comment.
@@ -156,6 +162,17 @@ on:
 permissions:
   contents: read
 
+env:
+  # Runs its arguments as a command, three times at most, for the package
+  # managers: bash -c "$RETRY" retry <command>. Their exit codes do not tell a
+  # network fault from a package that does not exist.
+  RETRY: |
+    for try in 1 2 3; do
+      "$@" && exit 0
+      [ "$try" = 3 ] || sleep 10
+    done
+    exit 1
+
 jobs:
   # Whether the pull request changes more than documentation. A pull request
   # is checked out as its merge commit, whose first parent is the base.
@@ -205,11 +222,12 @@ jobs:
   # differs builds a library against a commit that it was not tested with.
   # The check fetches the pin file of each library at the pinned commit from
   # the forge. It takes seconds, so it runs on every run, also on a pull
-  # request that changes only documentation.
+  # request that changes only documentation. The time limit leaves room for the
+  # retries of a fetch that gets no answer.
   pins:
     name: Pins
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -279,7 +297,7 @@ jobs:
     steps:
       # The images have no git, and actions/checkout needs it for a real clone.
       - name: Bootstrap git
-        run: ${{ matrix.distro == 'fedora' && 'dnf install -y git' || 'pacman -Syu --noconfirm --needed git' }}
+        run: bash -c "$RETRY" retry ${{ matrix.distro == 'fedora' && 'dnf install -y git' || 'pacman -Syu --noconfirm --needed git' }}
 
       - name: Checkout
         uses: actions/checkout@v7
@@ -292,13 +310,11 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t packages < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$PACKAGES")
-          # mold, the linker of every build job (see Configure).
-          packages+=(mold)
-          for try in 1 2 3; do
-            $INSTALL "${packages[@]}" && exit 0
-            [ "$try" = 3 ] && exit 1
-            sleep 10
-          done
+          # mold, the linker of every build job (see Configure), and curl, for
+          # "Download CPM.cmake".
+          packages+=(mold curl)
+          # Unquoted: the command and its options.
+          bash -c "$RETRY" retry $INSTALL "${packages[@]}"
 
       # Before the configure, which picks the compiler from CC and CXX.
       - name: Use Clang
@@ -307,7 +323,7 @@ jobs:
           # openmp is Clang's OpenMP runtime. GCC has its own, and KF6Kirigami's
           # CMake package needs OpenMP, so without it a Kirigami app does not
           # configure under Clang.
-          pacman -S --noconfirm --needed clang openmp
+          bash -c "$RETRY" retry pacman -S --noconfirm --needed clang openmp
           { echo "CC=clang"; echo "CXX=clang++"; } >> "$GITHUB_ENV"
           # No unity build: Clang reports an unused variable or function only in
           # the main file of a compile, and a unity build makes every source an
@@ -359,11 +375,93 @@ jobs:
           ARGS: ${{ inputs.variant-configure-args }}
         run: echo "CONFIGURE_ARGS=$ARGS" >> "$GITHUB_ENV"
 
+      # The pin file downloads CPM.cmake itself, with few tries or only one. This
+      # step makes five, with longer waits, and puts the file where the pin file
+      # looks for it, when the cache has no copy with the pinned hash. The file
+      # goes into the cache directory only after its hash agrees.
+      - name: Download CPM.cmake
+        shell: bash
+        env:
+          PIN_FILE: ${{ inputs.pin-file }}
+        run: |
+          set -euo pipefail
+          pin() { sed -nE "s/^[[:space:]]*set\([A-Z_]*CPM_$1 \"([^\"]+)\"\).*/\1/p" "$PIN_FILE" | head -n 1; }
+          version=$(pin VERSION)
+          sha256=$(pin SHA256)
+          if [ -z "$version" ] || [ -z "$sha256" ]; then
+            echo "$PIN_FILE pins no CPM.cmake."
+            exit 0
+          fi
+          file=.cache/cpm/cpm/CPM_$version.cmake
+          matches() { [ -f "$1" ] && [ "$(sha256sum "$1" | cut -d ' ' -f 1)" = "$sha256" ]; }
+          if matches "$file"; then
+            echo "The cache has CPM.cmake $version."
+            exit 0
+          fi
+          url=https://github.com/cpm-cmake/CPM.cmake/releases/download/v$version/CPM.cmake
+          part=$RUNNER_TEMP/CPM.cmake
+          for try in 1 2 3 4 5; do
+            code=0
+            http=$(curl --silent --show-error --fail --location --connect-timeout 20 --max-time 60 \
+                        --output "$part" --write-out '%{http_code}' "$url") || code=$?
+            case "$code:$http" in
+              0:*)
+                if ! matches "$part"; then
+                  echo "::error::$url does not match its pin: expected $sha256, got $(sha256sum "$part" | cut -d ' ' -f 1)"
+                  exit 1
+                fi
+                mkdir -p "${file%/*}"
+                mv "$part" "$file"
+                echo "Downloaded CPM.cmake $version."
+                exit 0 ;;
+              # The server is busy or has a fault.
+              22:408|22:429|22:5??) ;;
+              # No address, no connection, a timeout or a connection that broke.
+              5:*|6:*|7:*|16:*|18:*|28:*|35:*|52:*|55:*|56:*|92:*) ;;
+              *)
+                echo "::error::Could not download $url (curl exit code $code, HTTP status $http)"
+                exit 1 ;;
+            esac
+            echo "Try $try of 5 failed (curl exit code $code, HTTP status $http)."
+            [ "$try" = 5 ] || sleep $((try * 10))
+          done
+          echo "::error::Could not download $url in 5 tries"
+          exit 1
+
       # mold links much faster than ld.bfd, and a repository with many test
       # programs spends much of a build in the linker. CONFIGURE_ARGS is empty
       # but in the Clang and variant jobs.
+      #
+      # The configure downloads the pinned archives. CMake tries an archive
+      # again after a failed connection, but not after a 5xx answer or a
+      # connection that broke, and it waits without end for a server that sends
+      # nothing. So the step configures again after such a fault. A configure
+      # takes less than a minute, so one that takes 5 minutes waits for a
+      # server. CPM takes each directory in its cache for a complete package,
+      # so the packages go before the next try. Any other error fails at once.
       - name: Configure
-        run: cmake --preset "$PRESET" -DCMAKE_LINKER_TYPE=MOLD ${CONFIGURE_ARGS:-}
+        shell: bash
+        run: |
+          set -euo pipefail
+          log=$RUNNER_TEMP/configure.log
+          fault='status_code: (5|6|7|16|18|28|35|52|55|56|92)$|returned error: (408|429|5[0-9][0-9])'
+          for try in 1 2 3; do
+            code=0
+            timeout --kill-after=10 300 cmake --fresh --preset "$PRESET" -DCMAKE_LINKER_TYPE=MOLD ${CONFIGURE_ARGS:-} \
+              2>&1 | tee "$log" || code=$?
+            [ "$code" != 0 ] || exit 0
+            # 124 and 137: the time limit.
+            if [ "$code" != 124 ] && [ "$code" != 137 ] && ! grep -qE "$fault" "$log"; then
+              exit "$code"
+            fi
+            echo "Try $try of 3 failed on a network fault."
+            if [ "$try" != 3 ]; then
+              [ ! -d .cache/cpm ] || find .cache/cpm -mindepth 1 -maxdepth 1 ! -name cpm -exec rm -rf {} +
+              sleep $((try * 20))
+            fi
+          done
+          echo "::error::The configure failed on a network fault in 3 tries"
+          exit 1
 
       # After a configure that succeeded, which downloaded every archive. The
       # other jobs of the run save the same key: the first one to save it
@@ -382,6 +480,7 @@ jobs:
         env:
           CPM_KEY: ${{ steps.cpm-restore.outputs.cache-primary-key }}
         with:
+          retries: 3
           script: |
             const entries = await github.paginate(github.rest.actions.getActionsCacheList, {
               ...context.repo, ref: 'refs/heads/main', key: 'cpm-', per_page: 100,
@@ -423,6 +522,7 @@ jobs:
         if: ${{ always() && env.SAVE_CACHES == 'true' && steps.ccache-restore.outcome == 'success' }}
         uses: actions/github-script@v9
         with:
+          retries: 3
           script: |
             const prefix = process.env.COMPILER_CACHE_PREFIX;
             const entries = await github.paginate(github.rest.actions.getActionsCacheList, {
@@ -490,7 +590,7 @@ jobs:
       image: ${{ inputs.ci-images && 'ghcr.io/phosphorworks/ci-arch:latest' || 'archlinux:latest' }}
     steps:
       - name: Bootstrap git
-        run: pacman -Syu --noconfirm --needed git
+        run: bash -c "$RETRY" retry pacman -Syu --noconfirm --needed git
 
       - name: Checkout
         uses: actions/checkout@v7
@@ -503,7 +603,7 @@ jobs:
       # between major versions. diffutils for the qmlformat diff.
       - name: Install the formatters
         run: |
-          pacman -S --noconfirm --needed clang qt6-declarative diffutils
+          bash -c "$RETRY" retry pacman -S --noconfirm --needed clang qt6-declarative diffutils
           clang-format --version
 
       - name: clang-format
@@ -690,6 +790,7 @@ jobs:
           PREFIX: nix-deps-${{ matrix.system }}-
           KEEP: ${{ steps.deps.outputs.key }}
         with:
+          retries: 3
           script: |
             const entries = await github.paginate(github.rest.actions.getActionsCacheList, {
               ...context.repo, ref: 'refs/heads/main', key: process.env.PREFIX, per_page: 100,
