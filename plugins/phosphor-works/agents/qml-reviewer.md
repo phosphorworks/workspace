@@ -49,6 +49,7 @@ The orchestrator applies your fixes without re-deriving them. A confident causal
 - **Accessibility**: `Accessible.name` on interactive elements.
 - **Identity**: persistent ids (QUuid) in QML too, never indices. Compare ids the way the engine that consumes them does (case-sensitive or not).
 - **Logic placement**: business logic belongs in C++; nontrivial JS in QML is an architecture finding. Controllers bridge via `Q_PROPERTY`.
+- **Invokables**: a `Q_INVOKABLE`, slot or signal with an explicit object parameter (`this auto& self`) is a finding. moc leaves such a `Q_INVOKABLE` out without an error, so the call from QML fails at run time.
 - **Control bounds**: slider `from`/`to` and similar limits come from a controller `CONSTANT` facade over the config schema, never QML literals. Fractions use percent units.
 - **Untrusted text**: text that a program, a file or the network controls is shown with `textFormat: Text.PlainText`, never the default auto-detect.
 - **Lazy overlays**: an overlay or dialog created hidden sets up its state in `Component.onCompleted` and again when it becomes visible, or it opens with stale or uninitialized values.
