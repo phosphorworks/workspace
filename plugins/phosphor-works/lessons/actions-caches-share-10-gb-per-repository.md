@@ -30,10 +30,26 @@ The budget of a repository with one release branch, at the limits:
 | Archives | less than 0.05 GB | less than 0.05 GB |
 
 The sum is 9.7 GB. A second pair of Nix dependencies does not fit, so only main saves them, and the job deletes the old
-pair before it saves the new one. One build of a job uses 0.1 GB in Afterglow, 0.3 GB in Lambent, 0.2 to 0.6 GB in the
-libraries, 0.78 GB in PlasmaZones and 1.25 GB in Phosphor. The job warns when a build outgrows its limit. A second
-active release branch does not fit at its limits. GitHub deletes an entry that no run read for 7 days, so the caches of
-a branch that ended go away.
+pair before it saves the new one. A second active release branch does not fit at its limits. GitHub deletes an entry
+that no run read for 7 days, so the caches of a branch that ended go away.
+
+The largest build of a job, from the first runs of main with these limits (2026-12-25), and what each job can save:
+
+| Repository | One build | Limit on main |
+| --- | --- | --- |
+| Afterglow | 96 MB | 1333 MB |
+| Lambent | 379 MB | 1333 MB |
+| phosphor-components | 401 MB | 1333 MB |
+| phosphor-shell-libs | 411 MB | 1333 MB |
+| phosphor-libs | 505 MB | 1333 MB |
+| phosphor-engine-libs | 602 MB | 1333 MB |
+| PlasmaZones | 779 MB | 1000 MB |
+| Phosphor | 1335 MB | 2000 MB |
+
+The build jobs of a repository share its limit, so a new build job can lower the limit of every job. Phosphor has
+two build jobs. A third one would leave 1333 MB for each, and its GCC build would not fit. Change the shares in
+`cpp-ci.yml` first. The job log gives the size of the build ("That is N MB of the M MB that this job can save"), and
+the run page has a warning when a build outgrows the limit.
 
 A new cache follows the same rule. To choose a limit, take the cache size that `ccache --show-stats` gives in the log
 of a run that started cold. Or restore the entry of main in a job and add up the files by the time of their last use:
