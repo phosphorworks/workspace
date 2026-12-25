@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -158,7 +159,13 @@ class FakeGitHub:
 
     def __init__(self, graphql, rest_runs=None, rest_head=HEAD, checked=HEAD, workflows=('completed',),
                  statuses=(), total=None, stack=False, async_states=({'status': 'merged'},), put=None,
-                 put_rc=0, poll_rc=(), below=(), base='main', runs=None):
+                 put_rc=0, poll_rc=(), below=(), base='main', runs=None, branch='topic', users=(),
+                 in_stack=None, own=True, above=(), refs=()):
+        # users: the open PRs whose base is branch, as (number, stack), or None when GitHub does not answer.
+        # above: what each read of an open PR above gives after the merge, as (state, merged, base) or None when
+        # GitHub does not answer. refs: whether the branch is there at each read, or None. The last value stays.
+        self.branch, self.users, self.in_stack, self.own = branch, users, in_stack, own
+        self.above, self.refs, self.reads = list(above) or [('open', False, base)], list(refs) or [False], 0
         self.runs = runs
         self.base = base
         self.stack, self.async_states, self.polls = stack, async_states, 0
@@ -210,8 +217,30 @@ class FakeGitHub:
                 return subprocess.CompletedProcess(args, 1, '', 'HTTP 502')
             return ok(answer)
         path = next(a for a in args[1:] if a.startswith('repos/'))
-        if path == 'repos/o/r/pulls/1':
-            return ok({'sha': self.rest_head})
+        above = any('.merged_at' in a for a in args)
+        if path.startswith('repos/o/r/pulls/') and not above:
+            return ok({'sha': self.rest_head, 'branch': self.branch, 'own': self.own, 'stack': self.in_stack})
+        if path.startswith('repos/o/r/pulls?state=open&'):
+            self.asked = path
+            if self.users is None:
+                return subprocess.CompletedProcess(args, 1, '', 'HTTP 502')
+            return ok(*({'number': n, 'stack': s} for n, s in self.users))
+        if path.startswith('repos/o/r/git/matching-refs/heads/'):
+            there = self.refs[min(self.reads, len(self.refs) - 1)]
+            self.reads += 1
+            if there is None:
+                return subprocess.CompletedProcess(args, 1, '', 'HTTP 502')
+            # The answer also has the branches whose names only start with the name.
+            return ok(*({'ref': f'refs/heads/{b}'} for b in [self.branch] * there + [self.branch + '-2']))
+        if above:
+            assert self.merges, 'the PR above is read after the merge'
+            # A value of above can also be {number: answer}, for PRs with different states.
+            answer = self.above[min(self.reads, len(self.above)) - 1]
+            if isinstance(answer, dict):
+                answer = answer[int(path.rsplit('/', 1)[1])]
+            if answer is None:
+                return subprocess.CompletedProcess(args, 1, '', 'HTTP 502')
+            return ok(dict(zip(('state', 'merged', 'base'), answer)))
         if path.startswith(f'repos/o/r/commits/{HEAD}/check-runs'):
             return ok(*({'name': n, 'status': st.lower(), 'conclusion': c and c.lower(), 'details_url': '',
                          'suite': i[0] + 1000 if i else 1} for n, st, c, *i in self.rest_runs))
@@ -401,6 +430,223 @@ class BeforeMerge(unittest.TestCase):
         self.assertEqual(fake.merges[0][-2:], ('--match-head-commit', HEAD))
         # The log shows what the merge was made on.
         self.assertIn('merging 2c09cab on these checks:\n    CI / Changes: SUCCESS', out)
+
+    def test_the_last_line_names_the_merged_head(self):
+        # A commit that comes after the merge is not in main (phosphor-components#107).
+        code, out = self.merge(FakeGitHub(GREEN))
+        self.assertIn(f'r#1: merged at {HEAD}\n', out)
+        self.assertTrue(out.splitlines()[-1].endswith(f' done: r#1 merged at {HEAD}'), out)
+
+    def test_the_head_of_a_merge_by_someone_else(self):
+        fake = FakeGitHub(GREEN)
+        with mock.patch.object(pw, 'classify', return_value='merged'):
+            code, out = self.merge(fake)
+        self.assertEqual((code, fake.merges), (0, []), out)
+        self.assertIn('merged on GitHub, not by this run', out)
+        self.assertTrue(out.splitlines()[-1].endswith(f' done: r#1 merged at {HEAD}'), out)
+
+
+class BaseOfAnotherPr(unittest.TestCase):
+    """An explicit delete of its base branch can close an open PR (phosphor-components#126, Lambent#73)."""
+
+    merge = BeforeMerge.merge
+
+    def test_a_branch_that_no_pr_uses_is_deleted(self):
+        fake = FakeGitHub(GREEN)
+        code, out = self.merge(fake)
+        self.assertEqual(code, 0, out)
+        self.assertIn('--delete-branch', fake.merges[0])
+
+    def test_github_changes_the_base_of_the_pr_above(self):
+        # The first read is before the change.
+        fake = FakeGitHub(GREEN, users=[(7, None)], refs=[True, False],
+                          above=[('open', False, 'topic'), ('open', False, 'main')])
+        code, out = self.merge(fake)
+        self.assertEqual((code, len(fake.merges), fake.reads), (0, 1, 3), out)
+        self.assertNotIn('--delete-branch', fake.merges[0])
+        self.assertEqual(fake.merges[0][-2:], ('--match-head-commit', HEAD))
+        self.assertIn('does not delete the branch topic, because it is the base of r#7', out)
+        self.assertNotIn('WARNING', out)
+        self.assertTrue(out.endswith(f' done: r#1 merged at {HEAD}\n'), out)
+
+    def assert_repair(self, fake, reason, *commands, need='repair'):
+        code, out = self.merge(fake)
+        self.assertEqual((code, len(fake.merges)), (5, 1), out)
+        self.assertIn(f'WARNING: r#1 is merged, but r#7 needs a {need}: {reason}\n', out)
+        # The block holds these commands and no other.
+        self.assertRegex(out, re.escape('Run:\n' + ''.join(f'    {c}\n' for c in commands)) + r'\d\d:')
+        self.assertIn(f'r#1: merged at {HEAD}\n', out)
+        self.assertTrue(out.endswith(f' done: r#1 merged at {HEAD} (repair r#7)\n'), out)
+
+    DELETE = '# Only when each base is changed: gh api repos/o/r/git/refs/heads/topic -X DELETE'
+    RESTORE = f'gh api repos/o/r/git/refs -f ref=refs/heads/topic -f sha={HEAD}'
+    REOPEN = 'gh pr reopen 7 -R o/r'
+    EDIT = 'gh pr edit 7 -R o/r --base main'
+
+    def test_a_closed_pr_above(self):
+        self.assert_repair(FakeGitHub(GREEN, users=[(7, None)], above=[('closed', False, 'topic')]),
+                           'it is closed, and its base is still topic', self.RESTORE, self.REOPEN, self.EDIT,
+                           self.DELETE)
+
+    def test_a_closed_pr_above_while_the_branch_is_there(self):
+        self.assert_repair(FakeGitHub(GREEN, users=[(7, None)], above=[('closed', False, 'topic')], refs=[True]),
+                           'it is closed, and its base is still topic', self.REOPEN, self.EDIT)
+
+    def test_a_pr_above_that_closes_after_the_change_of_its_base(self):
+        # Phosphor#111 closed one second after GitHub changed its base.
+        self.assert_repair(FakeGitHub(GREEN, users=[(7, None)],
+                                      above=[('open', False, 'main'), ('closed', False, 'main')]),
+                           'GitHub closed it', self.REOPEN)
+
+    def test_a_pr_above_that_keeps_the_deleted_base(self):
+        fake = FakeGitHub(GREEN, users=[(7, None)], above=[('open', False, 'topic')])
+        self.assert_repair(fake, 'its base is still the deleted branch topic', self.EDIT)
+        self.assertEqual(fake.reads, pw.ABOVE_READS)
+
+    def test_the_repair_names_the_base_of_the_merged_pr(self):
+        code, out = self.merge(FakeGitHub(GREEN, users=[(7, None)], base='v0.3', above=[('open', False, 'topic')]))
+        self.assertIn('gh pr edit 7 -R o/r --base v0.3\n', out)
+
+    def test_a_pr_above_that_github_does_not_give(self):
+        for answers in ({'above': [None]}, {'above': [('open', False, 'topic')], 'refs': [None]}):
+            self.assert_repair(FakeGitHub(GREEN, users=[(7, None)], **answers),
+                               'GitHub did not give its state', 'gh pr view 7 -R o/r', need='check')
+
+    def test_the_merge_shows_before_the_reads_of_the_pr_above(self):
+        _, out = self.merge(FakeGitHub(GREEN, users=[(7, None)], above=[('closed', False, 'topic')]))
+        self.assertLess(out.index(f'r#1: merged at {HEAD}'), out.index('WARNING'))
+
+    def test_the_repair_quotes_the_name_of_the_branch(self):
+        _, out = self.merge(FakeGitHub(GREEN, users=[(7, None)], branch='a;b', above=[('closed', False, 'a;b')]))
+        self.assertIn("-f ref='refs/heads/a;b' -f sha=", out)
+
+    def test_two_prs_above_with_different_states(self):
+        fake = FakeGitHub(GREEN, users=[(7, None), (8, None), (9, None)],
+                          above=[{7: ('closed', False, 'topic'), 8: ('open', False, 'main'),
+                                  9: ('closed', False, 'topic')}])
+        code, out = self.merge(fake)
+        self.assertEqual(code, 5, out)
+        self.assertIn('Run:\n' + ''.join(f'    {c}\n' for c in (
+            self.RESTORE, self.REOPEN, self.EDIT, self.REOPEN.replace('7', '9'), self.EDIT.replace('7', '9'),
+            self.DELETE)), out)
+        self.assertTrue(out.endswith('(repair r#7, r#9)\n'), out)
+
+    def run_two(self, above, *options, number=7):
+        """A run of r#1 and another PR. Returns (code, output, [(results in the state file, reads above)])."""
+        fake, results = FakeGitHub(GREEN, users=[(7, None)], above=above), []
+        write = pw.StateFile.write
+
+        def record(state_file, result):
+            results.append((dict(result), fake.reads))
+            return write(state_file, result)
+
+        with mock.patch.object(pw.StateFile, 'write', record):
+            code, out = self.main(fake, *options, *([] if 'o/r#1' in options else ['o/r#1']), f'o/r#{number}')
+        return code, out, results
+
+    def test_a_broken_pr_above_in_the_same_run_ends_it(self):
+        for state in ('open', 'closed'):
+            for options in ((), ('--in-order',)):
+                code, out, results = self.run_two([(state, False, 'topic')], *options)
+                self.assertEqual(code, 5, out)
+                self.assertTrue(out.endswith(f' done: r#1 merged at {HEAD} (repair r#7), r#7 stopped\n'), out)
+                # The state file has the merge before the first read of the PR above.
+                self.assertIn(({('o', 'r', 1): 'merged'}, 0), results)
+
+    def test_a_broken_pr_above_with_keep_going(self):
+        code, out, _ = self.run_two([('closed', False, 'topic')], '--keep-going')
+        self.assertEqual(code, 5, out)
+        self.assertTrue(out.endswith('(repair r#7), r#7 stopped\n'), out)
+
+    def test_a_broken_pr_above_stops_the_other_prs_too(self):
+        for options, other in (((), 'r#2 stopped'), (('--keep-going',), f'r#2 merged at {HEAD}')):
+            code, out, _ = self.run_two([('closed', False, 'topic')], *options, 'o/r#1', 'o/r#7', number=2)
+            self.assertEqual(code, 5, out)
+            self.assertIn(f'r#7 stopped, {other}', out)
+
+    def test_a_pr_above_that_merges_later_in_the_run_needs_no_check(self):
+        code, out, _ = self.run_two([None])
+        self.assertIn('r#7 needs a check: GitHub did not give its state', out)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out.endswith(f' done: r#1 merged at {HEAD}, r#7 merged at {HEAD}\n'), out)
+
+    def test_a_broken_pr_above_outside_the_run_does_not_end_it(self):
+        code, out, _ = self.run_two([('closed', False, 'topic')], number=2)
+        self.assertEqual(code, 5, out)
+        self.assertIn(f'r#2 merged at {HEAD}', out)
+
+    def test_another_bad_result_sets_the_exit_code(self):
+        fake = FakeGitHub(GREEN, users=[(7, None)], above=[('closed', False, 'topic')])
+        merge = pw.merge_pr
+        with mock.patch.object(pw, 'merge_pr', lambda o, r, n, *a, **k:
+                               merge(o, r, n, *a, **k) if n == 1 else (False, ['no'])):
+            code, out = self.main(fake, 'o/r#1', 'o/r#2')
+        self.assertEqual(code, 2, out)
+        self.assertIn('(repair r#7), r#2 unmergeable', out)
+
+    def test_a_repository_that_keeps_the_branch(self):
+        fake = FakeGitHub(GREEN, users=[(7, None)], above=[('open', False, 'topic')], refs=[True])
+        code, out = self.merge(fake)
+        self.assertEqual((code, fake.reads), (0, pw.ABOVE_READS), out)
+        self.assertIn(' r#7: its base is still topic, which GitHub did not delete\n', out)
+        self.assertNotIn('WARNING', out)
+        self.assertNotIn('repair', out)
+
+    def test_a_pr_above_that_someone_merged(self):
+        code, out = self.merge(FakeGitHub(GREEN, users=[(7, None)], above=[('closed', True, 'topic')]))
+        self.assertEqual(code, 0, out)
+
+    def test_a_refused_merge_reads_no_pr_above(self):
+        fake = FakeGitHub(GREEN, users=[(7, None)])
+        with mock.patch.object(pw, 'merge_pr', return_value=(False, ['no'])):
+            code, out = self.merge(fake)
+        self.assertEqual((code, fake.reads), (2, 0), out)
+
+    def test_the_next_pr_of_the_stack_does_not_count(self):
+        fake = FakeGitHub(GREEN, stack=True, in_stack=4, users=[(7, 4)])
+        code, out = self.merge(fake)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(fake.merges), 2)
+
+    def test_a_pr_outside_the_stack_counts(self):
+        fake = FakeGitHub(GREEN, stack=True, in_stack=4, users=[(7, 4), (8, None), (9, 5)])
+        code, out = self.merge(fake)
+        self.assertEqual((code, len(fake.merges)), (0, 2), out)
+        self.assertNotIn('--delete-branch', fake.merges[0])
+        self.assertIn('is the base of r#8, r#9\n', out)
+
+    def main(self, fake, *options):
+        out = io.StringIO()
+        argv = ['pr-wait', '--merge', '--interval', '0', '--timeout', '0', *options]
+        with mock.patch.object(pw, 'gh', fake), mock.patch.object(pw, 'stale_copy', return_value=None), \
+                mock.patch.object(pw, 'repo_has_pr_ci', return_value=False), \
+                mock.patch.object(pw.time, 'sleep'), mock.patch.object(sys, 'argv', argv), \
+                contextlib.redirect_stdout(out):
+            code = pw.main()
+        return code, out.getvalue()
+
+    def test_a_pr_with_no_checks(self):
+        fake = FakeGitHub([], users=[(7, None)], workflows=())
+        code, out = self.main(fake, '--no-checks=-1', 'o/r#1')
+        self.assertEqual((code, len(fake.merges)), (0, 1), out)
+        self.assertIn('is the base of r#7', out)
+
+    def test_a_branch_of_a_fork_is_no_base(self):
+        fake = FakeGitHub(GREEN, own=False, users=[(7, None)])
+        code, out = self.merge(fake)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(hasattr(fake, 'asked'))
+
+    def test_the_name_of_the_branch_is_quoted(self):
+        fake = FakeGitHub(GREEN, branch='fix/a&b')
+        self.merge(fake)
+        self.assertTrue(fake.asked.endswith('&base=fix%2Fa%26b'), fake.asked)
+
+    def test_waits_when_github_does_not_answer(self):
+        fake = FakeGitHub(GREEN, users=None)
+        code, out = self.merge(fake)
+        self.assertEqual((code, fake.merges), (3, []), out)
+        self.assertIn('could not check whether an open PR has its branch as its base', out)
 
 
 class ReplacedRun(unittest.TestCase):

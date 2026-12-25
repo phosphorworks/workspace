@@ -34,11 +34,12 @@ is true, and the tool does not wait for the other checks of that PR:
   not-mine     with --merge: someone else opened the PR. The tool never merges it.
   timeout      --timeout seconds went by first.
   stopped      the tool stopped before this PR had a result: another PR failed first (see
-               --keep-going), or, with --in-order, a PR before it did not merge.
+               --keep-going), or, with --in-order, a PR before it did not merge, or the PR
+               needs a repair (see "Before a merge" below).
 
 The first PR that ends badly (failed, conflict, closed, draft, unmergeable, not-mine) ends the wait
-for all of them, so an agent learns of a failure at once. --keep-going waits for every PR
-instead.
+for all of them. A PR of the run that needs a repair does the same. So an agent learns of a failure
+at once. --keep-going waits for every PR instead.
 
 On each round where the checks of a PR changed, the tool prints them with their states.
 
@@ -69,6 +70,17 @@ all of these are true:
 When one of these is false, the PR waits for the next round, and the tool prints why. A check
 that failed in the REST answer gives the result failed. The tool prints the full list of checks
 before it merges, and merges with --match-head-commit, so a push after the check stops the merge.
+The result of a merge names the merged head commit. A commit that you push later is not in main.
+
+A merge deletes the head branch, but `gh pr merge --delete-branch` can close an open PR that has this
+branch as its base. So before a merge, the tool looks for such PRs. A PR of the same stack does not
+count, because GitHub sets its base to main. When there is one, the tool leaves the delete to the
+repository setting delete_branch_on_merge. GitHub then sets the base of the other PR to the base of
+the merged one. The tool reads the other PRs again every 5 seconds, for about a minute at most. When one
+is closed, or still has the deleted branch as its base, the tool prints how to repair it, and the exit
+status is 5. The exit status is also 5 when GitHub does not give the state of the other PR. The result
+of the merged PR stays merged. When the PR that needs a repair is in the same run, its result is
+stopped. The run then ends, or continues with the other PRs with --keep-going.
 
 A stack (gh stack) is a set of PRs whose base is the branch of the PR below. Give its PRs from the
 bottom up, with --in-order. GitHub refuses `gh pr merge` (the GraphQL merge) for a PR of a stack.
@@ -98,7 +110,8 @@ without removing it. A run removes its file when it ends, and the files of dead 
 
 Exit status: 0 when every PR passed or merged, 1 when one failed, 2 when one has a
 conflict, is a draft, closed, unmergeable or not-mine (or was stopped), 3 on a timeout, 4 when
-the copy of the tool is stale.
+the copy of the tool is stale, 5 when a PR above a merged one needs a repair and no PR has
+another bad result.
 Run it in the background and read its output: one line for each PR, then a summary.
 
 Needs an authenticated gh.
@@ -111,9 +124,11 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
+import urllib.parse
 
 OWNER = 'phosphorworks'
 FAILED = {'FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'ERROR', 'STALE'}
@@ -140,6 +155,7 @@ query($owner: String!, $repo: String!, $number: Int!) {
 EXIT = {'passed': 0, 'merged': 0, 'no-checks': 0, 'failed': 1, 'conflict': 2, 'closed': 2, 'draft': 2,
         'unmergeable': 2, 'not-mine': 2, 'stopped': 2, 'timeout': 3}
 STALE = 4
+REPAIR = 5
 UNREAD = 'checks that GitHub did not give yet'
 BAD = ('failed', 'conflict', 'closed', 'draft', 'unmergeable', 'not-mine')
 
@@ -364,11 +380,99 @@ STACK_REFUSAL = 'part of a stack'
 ASYNC_WAIT = 600
 
 
-def merge_pr(owner, repo, number, head):
+def branch_users(owner, repo, number):
+    """(branch, numbers): the head branch of the PR, and the open PRs that have it as their base and that an
+    explicit delete of the branch can close. None when GitHub did not answer. The PRs of the same stack do not
+    count: GitHub sets their base to main. The branch of a fork is the base of no PR here."""
+    pull = rest_lines(f'repos/{owner}/{repo}/pulls/{number}', '--jq',
+                      '{branch: .head.ref, own: (.head.repo.full_name == .base.repo.full_name), stack: .stack.number}')
+    if not pull:
+        return None
+    branch, stack = pull[0]['branch'], pull[0]['stack']
+    if not pull[0]['own']:
+        return branch, []
+    users = rest_lines('--paginate', f'repos/{owner}/{repo}/pulls?state=open&per_page=100&base='
+                       + urllib.parse.quote(branch, safe=''), '--jq', '.[] | {number, stack: .stack.number}')
+    if users is None:
+        return None
+    return branch, [u['number'] for u in users if stack is None or u['stack'] != stack]
+
+
+ABOVE_READS = 13
+ABOVE_PAUSE = 5
+
+
+def broken_above(owner, repo, branch, base, head, users):
+    """(found, commands): what the merge of the PR with the head branch `branch` did to the PRs of users.
+    found is [(number, kind, why)] without the PRs that are good. kind is 'repair', 'unknown' when GitHub did not
+    give the state, or 'note' when nothing is wrong. commands are the shell commands for the repair of all of
+    them. base is the base of the merged PR, and head its commit.
+
+    GitHub documents that it sets the base of such a PR to the base of the merged one when the head branch is
+    deleted after the merge ("Merging a pull request",
+    docs.github.com/en/pull-requests/collaborating-with-pull-requests/incorporating-changes-from-a-pull-request/merging-a-pull-request).
+    workspace#219 and Phosphor#149 stayed open so. After an explicit delete, GitHub closed phosphor-components#126
+    and Lambent#73. It closed Phosphor#111 one second after it had changed the base, so the state must be the same
+    in two reads."""
+    last = None
+    for turn in range(ABOVE_READS):
+        if turn:
+            time.sleep(ABOVE_PAUSE)
+        # The branch first: when it is gone here, a base that is read after it is not older.
+        refs = rest_lines(f'repos/{owner}/{repo}/git/matching-refs/heads/' + urllib.parse.quote(branch),
+                          '--jq', '.[] | {ref}')
+        gone = None if refs is None else {'ref': f'refs/heads/{branch}'} not in refs
+        now = {}
+        for n in users:
+            pull = rest_lines(f'repos/{owner}/{repo}/pulls/{n}', '--jq',
+                              '{state, merged: (.merged_at != null), base: .base.ref}')
+            if not pull:
+                now[n] = 'unknown'
+            elif pull[0]['merged']:
+                now[n] = 'good'
+            elif pull[0]['state'] != 'open':
+                now[n] = 'closed on the branch' if pull[0]['base'] == branch else 'closed'
+            elif pull[0]['base'] != branch:
+                now[n] = 'good'
+            else:
+                now[n] = 'unknown' if gone is None else 'on the deleted branch' if gone else 'on the branch'
+        settled = all(state in ('good', 'closed', 'closed on the branch') for state in now.values())
+        if settled and now == last:
+            break
+        last = now
+    where, refs_api = f'-R {owner}/{repo}', f'gh api repos/{owner}/{repo}/git/refs'
+    restore = gone is not False and 'closed on the branch' in now.values()
+    found, commands = [], []
+    if restore:
+        commands.append(f'{refs_api} -f ref={shlex.quote(f"refs/heads/{branch}")} -f sha={head}')
+    for n, state in now.items():
+        reopen, edit = f'gh pr reopen {n} {where}', f'gh pr edit {n} {where} --base {shlex.quote(base)}'
+        if state == 'closed':
+            found.append((n, 'repair', 'GitHub closed it'))
+            commands.append(reopen)
+        elif state == 'closed on the branch':
+            found.append((n, 'repair', f'it is closed, and its base is still {branch}'))
+            commands += [reopen, edit]
+        elif state == 'on the deleted branch':
+            found.append((n, 'repair', f'its base is still the deleted branch {branch}'))
+            commands.append(edit)
+        elif state == 'on the branch':
+            found.append((n, 'note', f'its base is still {branch}, which GitHub did not delete'))
+        elif state == 'unknown':
+            found.append((n, 'unknown', 'GitHub did not give its state'))
+            commands.append(f'gh pr view {n} {where}')
+    if restore:
+        # A delete before each base is changed can close a PR again.
+        commands.append('# Only when each base is changed: '
+                        + f'{refs_api}/heads/{urllib.parse.quote(branch)} -X DELETE')
+    return found, commands
+
+
+def merge_pr(owner, repo, number, head, keep_branch=False):
     # Every phosphor-works repository allows rebase merges only: each commit lands on main as it is.
     # --match-head-commit: GitHub refuses the merge when a push moved the head after the checks were read.
-    r = gh('pr', 'merge', str(number), '-R', f'{owner}/{repo}', '--rebase', '--delete-branch',
-           '--match-head-commit', head)
+    delete = [] if keep_branch else ['--delete-branch']
+    r = gh('pr', 'merge', str(number), '-R', f'{owner}/{repo}', '--rebase', *delete, '--match-head-commit', head)
     why = (r.stderr or r.stdout).strip().splitlines()[:1]
     if r.returncode and STACK_REFUSAL in r.stderr + r.stdout:
         return merge_in_stack(owner, repo, number, head)
@@ -661,17 +765,28 @@ def main():
         # The file only describes the run: the wait goes on without it.
         print(f'pr-wait: no state file ({error})', file=sys.stderr, flush=True)
         state_file.drop()
+    heads, repairs = {}, {}
     try:
-        result = wait(args, prs, names, state_file)
+        result = wait(args, prs, names, state_file, heads, repairs)
     finally:
         state_file.close()
     worst = max(EXIT[s] for s in result.values())
-    print(f'{time.strftime("%H:%M:%S")} done: ' + ', '.join(f'{names[p]} {result[p]}' for p in prs), flush=True)
+    # A PR whose state GitHub did not give can merge later in the same run.
+    repairs = {p: left for p, above in repairs.items() if (left := [q for q in above if result.get(q) != 'merged'])}
+
+    def summary(p):
+        text = f'{names[p]} {result[p]}' + (f' at {heads[p]}' if result[p] == 'merged' else '')
+        return text + (f' (repair {", ".join(f"{q[1]}#{q[2]}" for q in repairs[p])})' if p in repairs else '')
+
+    print(f'{time.strftime("%H:%M:%S")} done: ' + ', '.join(summary(p) for p in prs), flush=True)
+    if repairs and all(s == 'stopped' or not EXIT[s] for s in result.values()):
+        return REPAIR
     return worst
 
 
-def wait(args, prs, names, state_file):
-    """Runs the rounds until every PR has a result. Returns {pr: result}."""
+def wait(args, prs, names, state_file, heads, repairs):
+    """Runs the rounds until every PR has a result. Returns {pr: result}. heads gets the head commit of
+    each PR, and repairs the PRs above that the merge of a PR broke."""
     result, seen_check, has_pr_ci, shown, most_seen = {}, {}, {}, {}, {}
     start = time.monotonic()
     while True:
@@ -679,12 +794,15 @@ def wait(args, prs, names, state_file):
         if args.in_order:
             waiting = waiting[:1]
         for p in waiting:
+            if p in result:
+                continue
             pr, found = fetch(*p)
             now = time.strftime('%H:%M:%S')
             if pr is None:
                 print(f'{now} {names[p]}: GitHub did not answer ({found}); trying again', flush=True)
                 continue
             head = pr.get('headRefOid') or ''
+            heads[p] = head
             state_file.seen(p, head, found)
             if any(name != UNREAD for name, _, _ in found):
                 seen_check[p] = True
@@ -707,7 +825,7 @@ def wait(args, prs, names, state_file):
                 print(f'{now} {names[p]}: merged on GitHub, not by this run', flush=True)
             if args.merge and state == 'no-checks' and not pr['mine']:
                 state = 'not-mine'
-            below, base = None, pr.get('baseRefName')
+            below, base, above, blocked = None, pr.get('baseRefName'), [], []
             if args.merge and state in ('passed', 'no-checks') and base and base != pr.get('defaultBranch'):
                 below = stacked_base(*p[:2], base)
             if below == '?':
@@ -728,17 +846,44 @@ def wait(args, prs, names, state_file):
                 if verdict == 'failed':
                     state, found = 'failed', rest
                 else:
+                    in_use = branch_users(*p)
+                    if in_use is None:
+                        print(f'{now} {names[p]}: not merged yet: the tool could not check whether an open PR '
+                              f'has its branch as its base', flush=True)
+                        continue
+                    branch, users = in_use
                     print(f'{now} {names[p]}: merging {head[:7]} on these checks:', flush=True)
                     print(show(rest), flush=True)
-                    ok, why = merge_pr(*p, head)
+                    if users:
+                        print(f'{now} {names[p]}: the tool does not delete the branch {branch}, because it is the '
+                              f'base of ' + ', '.join(f'{p[1]}#{n}' for n in users), flush=True)
+                    ok, why = merge_pr(*p, head, keep_branch=bool(users))
                     if ok:
-                        state = 'merged'
+                        state, above = 'merged', users
                     else:
                         print(f'{now} {names[p]}: merge refused: {" ".join(why)}', flush=True)
                         state = 'unmergeable'
             result[p] = state
             state_file.seen(p, head, found)
-            print(f'{now} {names[p]}: {state}', flush=True)
+            print(f'{now} {names[p]}: {state}' + (f' at {head}' if state == 'merged' else ''), flush=True)
+            if above:
+                # After the result: a run that is stopped here has already shown the merge.
+                state_file.write(result)
+                found_above, commands = broken_above(*p[:2], branch, base or 'main', head, above)
+                now = time.strftime('%H:%M:%S')
+                for n, kind, reason in found_above:
+                    if kind == 'note':
+                        print(f'{now} {p[1]}#{n}: {reason}', flush=True)
+                        continue
+                    repairs.setdefault(p, []).append((p[0], p[1], n))
+                    print(f'{now} WARNING: {names[p]} is merged, but {p[1]}#{n} needs a '
+                          f'{"repair" if kind == "repair" else "check"}: {reason}', flush=True)
+                    if kind == 'repair' and (p[0], p[1], n) in prs:
+                        blocked.append((p[0], p[1], n))
+                if commands:
+                    print('\n'.join(['Run:'] + [f'    {command}' for command in commands]), flush=True)
+                for q in blocked:
+                    result.setdefault(q, 'stopped')
             if state == 'failed':
                 for name, check_state, link in found:
                     if check_state in FAILED:
@@ -746,7 +891,7 @@ def wait(args, prs, names, state_file):
                         log = failed_log(p[0], p[1], link)
                         if log:
                             print(log, flush=True)
-            if (args.in_order and state != 'merged') or (state in BAD and not args.keep_going):
+            if (args.in_order and state != 'merged') or ((state in BAD or blocked) and not args.keep_going):
                 for q in prs:
                     result.setdefault(q, 'stopped')
                 break
