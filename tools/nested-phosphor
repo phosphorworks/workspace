@@ -19,8 +19,10 @@ scrubbed. No command touches the user's running desktop, and stop terminates onl
 whose /proc start time matches. The programs of a session do not reach the light of a real monitor or keyboard:
 their /dev has no I2C, DisplayPort AUX or HID node, and their /sys is read-only and lists no backlight or LED.
 
-Phosphor runs with --test-mode (capture and dump) unless start gets --no-test-mode. It loads the
-Vulkan validation layers only when start gets --vulkan-validation.
+Phosphor runs with --test-mode (capture and dump) unless start gets --no-test-mode. In test mode it gets
+--session-bus too, so it publishes its placement API on the private session bus, where Lambent reads it.
+--no-session-bus omits that option, for a Phosphor that does not have it. Phosphor loads the Vulkan validation
+layers only when start gets --vulkan-validation.
 
 Which binary runs (phosphor, lambent, afterglow, lumen, facet, and their control tools):
   1. --*-bin, then --*-build (no usable binary there is an error), then --build-dir.
@@ -86,6 +88,7 @@ SCRUBBED_ENV_VARS = frozenset(
         "LAMBENT_SOCKET",
         "PHOSPHOR_SOCKET",
         "PHOSPHOR_APPEARANCE_SOCKET",
+        "PHOSPHOR_PRIVATE_SESSION_BUS",
         "PHOSPHOR_VULKAN_VALIDATION",
         "QT_QPA_PLATFORM",
         "QT_QPA_PLATFORMTHEME",
@@ -1305,18 +1308,22 @@ def build_compositor_command(
     outputs: list[str],
     *,
     test_mode: bool = True,
+    session_bus: bool = True,
     xwayland: bool = False,
     vulkan_validation: bool = False,
     extra_args: list[str] | None = None,
 ) -> list[str]:
     """The Phosphor command line of a session.
 
-    Test mode gives the capture and dump IPC only. The Vulkan validation layers cost a
-    large part of the compositor's CPU time, so they load only when vulkan_validation is set.
+    Test mode gives the capture and dump IPC only. With session_bus, Phosphor in test mode also publishes the
+    placement API on its session bus. The Vulkan validation layers cost a large part of the compositor's CPU time,
+    so they load only when vulkan_validation is set.
     """
     cmd = [str(phosphor_bin), f"--backend={backend}", "--print-socket", "--print-ipc-socket"]
     if test_mode:
         cmd.append("--test-mode")
+        if session_bus:
+            cmd.append("--session-bus")
     if vulkan_validation:
         cmd.append("--vulkan-validation")
     if not xwayland:
@@ -1961,7 +1968,23 @@ def start_private_dbus(
         stop_recorded_process(entry, proc=proc)
         log_tail = _tail_file(log_path, 20)
         raise HarnessError(f"private {bus_type} dbus-daemon failed to publish an address:\n{log_tail}")
+    if bus_type == "session":
+        try:
+            require_private_session_bus(address, session_dir)
+        except HarnessError:
+            stop_recorded_process(entry, proc=proc)
+            raise
     return entry, proc, address
+
+
+def require_private_session_bus(address: str, session_dir: Path) -> None:
+    """Refuse a session bus whose socket is not in the runtime directory of the session. The compositor and the
+    apps take names on this bus, so it is never the user's."""
+    transport, _, options = address.partition(":")
+    path = next((o.removeprefix("path=") for o in options.split(",") if o.startswith("path=")), "")
+    socket_path = Path(urllib.parse.unquote(path)).resolve()
+    if transport != "unix" or ";" in address or not path or socket_path.parent != (session_dir / "runtime").resolve():
+        raise HarnessError(f"the session bus is not the private bus of the session: {address!r}")
 
 
 def is_unix_socket(path: Path) -> bool:
@@ -2635,12 +2658,15 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             state["backend"],
             outputs,
             test_mode=not args.no_test_mode,
+            session_bus=not args.no_session_bus,
             xwayland=args.xwayland,
             vulkan_validation=args.vulkan_validation,
             extra_args=args.compositor_arg or [],
         )
         comp_env = dict(base_env)
         comp_env["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
+        # Phosphor refuses a bus below /tmp/dbus-* unless the harness says that it is private.
+        comp_env["PHOSPHOR_PRIVATE_SESSION_BUS"] = dbus_address
         comp_env["PHOSPHOR_SOCKET"] = str(ipc_socket)
         comp_env.pop("QT_QPA_PLATFORM", None)
         if host_wayland:
@@ -3116,6 +3142,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--visible", action="store_true", help="open visible host Wayland windows (--backend=wayland)")
     p_start.add_argument("--xwayland", action="store_true", help="enable XWayland inside Phosphor (disabled by default)")
     p_start.add_argument("--no-test-mode", action="store_true", help="omit --test-mode (disables capture/dump)")
+    p_start.add_argument(
+        "--no-session-bus",
+        action="store_true",
+        help="omit --session-bus, so a Phosphor in test mode publishes no placement API (for a Phosphor from before "
+        "2026-12-20, which does not have the option)",
+    )
     p_start.add_argument(
         "--vulkan-validation",
         action="store_true",
