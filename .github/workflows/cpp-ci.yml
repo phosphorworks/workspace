@@ -66,7 +66,8 @@
 # try three times. "Download CPM.cmake", "Configure" and the check of the pins
 # try again only after a fault of the network or the server, so a wrong hash
 # or a 404 fails at once. Nix, git clones of actions/checkout and the cache
-# actions have retries of their own. tools/test_cpp_ci.py tests these steps.
+# actions have retries of their own. tools/test_cpp_ci.py tests these steps
+# and "Trim the compiler cache".
 #
 # The repository holds the package lists: .github/ci/arch-packages.txt (for
 # both Arch jobs) and, for Fedora, .github/ci/fedora-packages.txt. One package on each line, and
@@ -368,6 +369,9 @@ jobs:
             echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime"
             echo "CCACHE_MAXSIZE=$((limit < 2000 ? limit : 2000))M"
           } >> "$GITHUB_ENV"
+          # For "Trim the compiler cache": the time of the day, and the time
+          # since the start of the machine, which nobody sets.
+          echo "$(date +%s) $(cut -d. -f1 /proc/uptime)" > "$RUNNER_TEMP/ccache-start"
 
       - name: Restore the compiler cache
         id: ccache-restore
@@ -511,6 +515,7 @@ jobs:
       # count: a tool that the build runs (a fixture checker, say) can print
       # "warning:" about its input on purpose.
       - name: Build
+        id: build
         shell: bash
         run: |
           set -euo pipefail
@@ -524,11 +529,42 @@ jobs:
             exit 1
           fi
 
-      # A cache that was saved with a higher limit shrinks only as new entries
-      # come in, so this brings it below the limit before the save.
+      # Main keeps what its last build used, so that the next build has room
+      # below the limit. A cache over its limit can lose a large entry that was
+      # just used, such as a precompiled header. Then every file that uses the
+      # header compiles again. ccache sets the time of an entry at each hit, so the
+      # entries that are older than this run are the unused ones. That is true
+      # only if the whole tree was built and nobody set the clock meanwhile.
+      # Otherwise the cache keeps everything that fits the limit. The eviction
+      # does not look at the limit, so a cleanup follows it. A run that saves
+      # no cache does this too, so a pull request shows that it works. The
+      # step never fails the job.
       - name: Trim the compiler cache
-        if: ${{ always() && env.SAVE_CACHES == 'true' && steps.ccache-restore.outcome == 'success' }}
-        run: ccache --cleanup || true
+        if: ${{ always() && steps.ccache-restore.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          set -uo pipefail
+          keep() {
+            echo "The cache keeps its older entries: $1."
+            ccache --cleanup || true
+            exit 0
+          }
+          [ "$BUILD_OUTCOME" = success ] || keep "the build did not succeed"
+          dir=build; [ "$PRESET" = dev ] || dir="build-$PRESET"
+          objects=$(ninja -C "$dir" -t inputs all | grep -E '\.(o|gch|pch)$') || keep "ninja names no object files"
+          absent=$(cd "$dir" && while IFS= read -r file; do [ -e "$file" ] || echo "$file"; done <<< "$objects" | wc -l) || keep "the object files could not be checked"
+          [ "$absent" -eq 0 ] || keep "$absent object files were not built"
+          read -r date uptime < "$RUNNER_TEMP/ccache-start" || keep "the start of the run is not known"
+          age=$(($(cut -d. -f1 /proc/uptime) - uptime))
+          drift=$(($(date +%s) - date - age))
+          [ "${drift#-}" -le 5 ] || keep "the clock moved by $drift seconds"
+          # A minute more, for the rounding and a small correction of the clock.
+          echo "The cache keeps only what the last $((age + 60)) seconds used."
+          ccache --evict-older-than "$((age + 60))s" || true
+          ccache --cleanup || true
 
       # Before the save, so that main never holds two compiler caches of one
       # job, not even for a moment. Runs on main do not overlap (the callers'
