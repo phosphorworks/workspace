@@ -1557,6 +1557,27 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 f"/opt/phosphor-works/Afterglow/build/libs:{outside.resolve()}:/usr/lib/extra",
             )
             self.assertEqual(cmd[cmd.index(str(outside.resolve())) - 1], "--bind")
+            # The folder of another binary outside the suite shows too, but not one that names the account.
+            ctl = write_executable(root / "ctl-build" / "bin" / "lambentctl", "#!/bin/sh\n")
+            named = write_executable(root / "home" / "someone" / "bin" / "lambentctl", "#!/bin/sh\n")
+            for tool, shown in ((ctl, True), (named, False)):
+                other_cmd, _ = np.prepare_launch({**state, "binaries": {"lambentctl": str(tool)}}, [str(lambent)], env)
+                binds = [other_cmd[k + 1] for k, a in enumerate(other_cmd) if a == "--bind"]
+                self.assertEqual(str(tool.parent.resolve()) in binds, shown, tool)
+            # The launcher of the compositor starts the session's lambentctl at its place in the sandbox.
+            suite_ctl = write_elf(build / "bin" / "lambentctl", ["libPhosphorIpc.so"], f"{libs.resolve()}/ipc")
+            np.write_lambentctl_launcher({**state, "binaries": {"lambentctl": str(suite_ctl)}})
+            self.assertEqual((session_dir / "runtime" / "bin" / "lambentctl").read_text().splitlines(), [
+                "#!/bin/sh",
+                "export LD_LIBRARY_PATH=/opt/phosphor-works/workspace/build-lambent/_deps/phosphor-libs-build/libs/ipc:"
+                "/opt/phosphor-works/workspace/build-lambent/_deps/phosphor-libs-build/libs/deep",
+                'exec /opt/phosphor-works/workspace/build-lambent/bin/lambentctl "$@"',
+            ])
+            # A lambentctl that the sandbox must not show gives a warning and no launcher, and no error.
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                np.write_lambentctl_launcher({**state, "binaries": {"lambentctl": str(named)}})
+            self.assertIn("the sandbox cannot show", err.getvalue())
+            self.assertFalse((session_dir / "runtime" / "bin" / "lambentctl").exists())
             self.assertNotIn("MAIL", out)
             self.assertEqual(out["DBUS_SYSTEM_BUS_ADDRESS"], "unix:path=/run/someone/bus")
             del out["DBUS_SYSTEM_BUS_ADDRESS"]
@@ -1687,7 +1708,8 @@ def write_mocks(bins: Path) -> dict[str, Path]:
             """\
             #!/usr/bin/env python3
             import json, os, sys
-            print(json.dumps({"argv": sys.argv[1:], "socket": os.environ.get("LAMBENT_SOCKET", "")}))
+            print(json.dumps({"program": os.path.realpath(sys.argv[0]), "argv": sys.argv[1:],
+                              "socket": os.environ.get("LAMBENT_SOCKET", "")}))
             """
         ),
     )
@@ -2075,6 +2097,7 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                     self.assertIsNone(state["processes"]["system_dbus"], flags)
                     comp_env = json.loads((session_dir / "runtime" / "phosphor.env.json").read_text())
                     self.assertEqual(comp_env["DBUS_SYSTEM_BUS_ADDRESS"], expected, flags)
+                    self.assert_lock_command_reaches(comp_env, first, state)
                     env_sh = (session_dir / "env.sh").read_text().replace("'", "")
                     self.assertIn(f"export DBUS_SYSTEM_BUS_ADDRESS={expected}", env_sh, flags)
                     if flags == ["--keep-system-bus"]:
@@ -2086,6 +2109,8 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                         saved = json.loads((session_dir / "state.json").read_text())
                         self.assertEqual(saved["binaries"]["lambent"], str((other / "lambent").resolve()))
                         self.assertEqual(saved["binaries"]["lambentctl"], str((other / "lambentctl").resolve()))
+                        # The compositor still runs with its first PATH, and finds the new build.
+                        self.assert_lock_command_reaches(comp_env, other, state)
                         # The new lambent's folder comes first in PATH, and the old one's is gone. The folder of
                         # phosphor stays.
                         self.assertEqual(saved["path_prepend"][0], str(other.resolve()))
@@ -2107,6 +2132,47 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                         self.assertEqual(saved["binaries"]["lambent"], str((third / "lambent").resolve()))
                 finally:
                     subprocess.run([*base, "stop", *where], env=env, capture_output=True, timeout=30, check=False)
+
+    def assert_lock_command_reaches(self, comp_env: dict[str, str], build: Path, state: dict) -> None:
+        """The compositor starts its lock command (lambentctl) by name. That is the one in build, and it calls the
+        shell of the session."""
+        ran = subprocess.run(["/bin/sh", "-c", "lambentctl call lock.lock"], env=comp_env, capture_output=True,
+                             text=True, timeout=30, check=True)
+        answer = json.loads(ran.stdout)
+        self.assertEqual(answer["program"], str((build / "lambentctl").resolve()))
+        self.assertEqual(answer["argv"], ["call", "lock.lock"])
+        self.assertEqual(answer["socket"], state["lambent_socket"])
+
+    def test_the_compositor_finds_the_lambentctl_of_a_later_shell(self) -> None:
+        """start knows no Lambent, then shell brings one. A start in the same directory has no launcher of the
+        earlier session."""
+        if not shutil.which("dbus-daemon"):
+            self.skipTest("dbus-daemon not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mocks = write_mocks(root / "bins")
+            session_dir = root / "sessions" / "later"
+            base = [sys.executable, str(TOOL_PATH)]
+            where = ["--session", "later", "--dir", str(session_dir)]
+            start_cmd = [*base, "start", *where, "--phosphor-bin", str(mocks["phosphor"]), "--json"]
+            launcher = session_dir / "runtime" / "bin" / "lambentctl"
+            # --dir can name a folder with a bin of the user, which start leaves alone.
+            kept = write_executable(session_dir / "bin" / "tool", "#!/bin/sh\n")
+            try:
+                start = subprocess.run(start_cmd, capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(start.returncode, 0, start.stderr)
+                self.assertFalse(launcher.exists())
+                comp_env = json.loads((session_dir / "runtime" / "phosphor.env.json").read_text())
+                subprocess.run([*base, "shell", *where, "--lambent-bin", str(mocks["lambent"])],
+                               capture_output=True, text=True, timeout=30, check=True)
+                self.assert_lock_command_reaches(comp_env, root / "bins", json.loads(start.stdout))
+                subprocess.run([*base, "stop", *where], capture_output=True, timeout=30, check=True)
+                start = subprocess.run(start_cmd, capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(start.returncode, 0, start.stderr)
+                self.assertFalse(launcher.exists())
+                self.assertTrue(kept.is_file())
+            finally:
+                subprocess.run([*base, "stop", *where], capture_output=True, timeout=30, check=False)
 
     def test_demo_identity_session_in_bubblewrap(self) -> None:
         """Every process of a --demo-identity session sees the demo user, host, HOME and TZ."""
@@ -2152,6 +2218,10 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                 lines = run.stdout.splitlines()
                 self.assertEqual(lines[:4], ["demo", "stage", "stage", "/home/demo demo demo UTC"])
                 self.assertEqual(lines[4:], ["demo"])  # /home holds the private HOME only
+                launcher = str(session_dir / "runtime" / "bin" / "lambentctl")
+                locked = subprocess.run([*base, "run", *where, "--", launcher, "x"],
+                                        capture_output=True, text=True, timeout=30, check=True)
+                self.assertEqual(json.loads(locked.stdout)["program"], str(mocks["lambentctl"].resolve()))
                 # No device that leads to a real light shows, and /sys is read-only. ls and test open no device.
                 lights = subprocess.run([*base, "run", *where, "--", "sh", "-c", LIGHTS_PROBE],
                                         capture_output=True, text=True, timeout=30, check=True)

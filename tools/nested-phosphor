@@ -1252,6 +1252,10 @@ SESSION_ENV_KEYS = frozenset(
 )
 
 
+# The folder of the session directory that the compositor's PATH starts with (see write_lambentctl_launcher)
+LAUNCHER_DIR = "runtime/bin"
+
+
 def prepare_launch(state: dict[str, Any], cmd: list[str], env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
     """The command and environment of a session process, in the demo identity sandbox when the session has one,
     else through hide_lights.
@@ -1292,6 +1296,10 @@ def prepare_launch(state: dict[str, Any], cmd: list[str], env: dict[str, str]) -
                 binds.append(str(d))  # outside the suite, so it shows at its own path
             if (moved_dir := to_sandbox_path(str(d), suite_root)) not in libs:
                 libs.append(moved_dir)
+        # A session process can start the session's other binaries by name, so their folders show too.
+        folder = Path(os.path.realpath(program)).parent
+        if program != cmd[0] and not (folder.is_relative_to(suite_root) or shows(folder) or refused(folder)):
+            binds.append(str(folder))
     if libs:
         out["LD_LIBRARY_PATH"] = ":".join(libs + ([out["LD_LIBRARY_PATH"]] if out.get("LD_LIBRARY_PATH") else []))
     display = out.get("WAYLAND_DISPLAY", "")
@@ -2256,6 +2264,40 @@ def _sweep_dbus_activated(dbus_address: str) -> None:
         stop_recorded_process({"pid": pid, "pid_start": start}, timeout=2.0)
 
 
+def write_lambentctl_launcher(state: dict[str, Any]) -> None:
+    """Write LAUNCHER_DIR/lambentctl in the session directory, which starts the lambentctl of the session.
+
+    The PATH of the running compositor cannot change, but the shell command can choose another Lambent build.
+    So the compositor's PATH has this folder, and each start of a shell writes the launcher again. Without a
+    lambentctl in the session, or with one that the sandbox must not show, there is no launcher."""
+    launcher = Path(state["session_dir"]) / LAUNCHER_DIR / "lambentctl"
+    launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    program = (state.get("binaries") or {}).get("lambentctl", "")
+    if not program:
+        launcher.unlink(missing_ok=True)
+        return
+    if _sandboxed(state):
+        folder = os.path.dirname(os.path.realpath(program))
+        inside = Path(folder).is_relative_to(state["identity"]["suite_root"]) or sandbox_shows(folder, state)
+        if not inside and bind_refused(folder, state["identity"], state["session_dir"]):
+            print(f"nested-phosphor: warning: the sandbox cannot show {program}, so a lock screen does not come back "
+                  "after the shell restarts", file=sys.stderr)
+            launcher.unlink(missing_ok=True)
+            return
+    lines = ["#!/bin/sh"]
+    if _sandboxed(state):
+        # The compositor's sandbox has the library folders of the build that the session started with
+        libs = prepare_launch(state, [program], {})[1].get("LD_LIBRARY_PATH", "")
+        program = to_sandbox_path(os.path.realpath(program), state["identity"]["suite_root"])
+        if libs:
+            lines.append(f"export LD_LIBRARY_PATH={shlex.quote(libs)}")
+    lines.append(f'exec {shlex.quote(program)} "$@"')
+    new = launcher.with_suffix(".new")
+    new.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    new.chmod(0o700)
+    os.replace(new, launcher)
+
+
 def _launch_lambent(
     state: dict[str, Any],
     ctx: RepoContext,
@@ -2295,6 +2337,7 @@ def _launch_lambent(
     lambent_dir = str(lambent_bin.parent)
     path_prepend = [d for d in state.get("path_prepend", []) if d not in old_dirs and d != lambent_dir]
     state["path_prepend"] = [lambent_dir, *path_prepend]
+    write_lambentctl_launcher(state)
 
     lambent_sock = Path(state["lambent_socket"])
     if lambent_sock.exists():
@@ -2669,6 +2712,11 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
         # Phosphor refuses a bus below /tmp/dbus-* unless the harness says that it is private.
         comp_env["PHOSPHOR_PRIVATE_SESSION_BUS"] = dbus_address
         comp_env["PHOSPHOR_SOCKET"] = str(ipc_socket)
+        # The compositor starts its lock command by name (lambentctl), also to bring the lock screen back after the
+        # shell restarts. The launcher in this folder follows the Lambent build of the session.
+        write_lambentctl_launcher(state)
+        comp_env["LAMBENT_SOCKET"] = state["lambent_socket"]
+        comp_env["PATH"] = ":".join([str(session_dir / LAUNCHER_DIR), *filter(None, [comp_env.get("PATH")])])
         comp_env.pop("QT_QPA_PLATFORM", None)
         if host_wayland:
             # Only the visible compositor sees the host display socket.
