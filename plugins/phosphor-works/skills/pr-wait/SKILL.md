@@ -28,7 +28,8 @@ files, in parallel, and fix what they find. The PR body lists each finding and w
    | Merge when green | `../workspace/tools/pr-wait --merge Lambent#26 PlasmaZones#1330` |
    | Merge a change set | `../workspace/tools/pr-wait --merge --in-order phosphor-libs#80 PlasmaZones#1330 workspace#90` |
 
-2. Read the last line when it exits. It gives the result of each PR.
+2. Read the last line when it exits. It gives the result of each PR, and the head commit of each merged one. A
+   commit that you pushed after that head is not in main.
 
 `../workspace/tools/pr-wait --status` shows the runs of the tool on the machine: each PR with its result so far and
 its count of passed checks. Each run keeps this state in a file that it locks, in
@@ -46,8 +47,9 @@ A PR is `REPO#N` (a phosphor-works repository), `OWNER/REPO#N` or a URL. Give a 
 | `conflict` | 2 | Rebase the branch onto `origin/main`, resolve, push with `git push --force-with-lease origin BRANCH`, and start the tool again. Never merge `main` into the branch. |
 | `draft`, `unmergeable` | 2 | Read why. Mark the PR ready (`gh pr ready`) only when it is yours and complete. |
 | `not-mine` | 2 | Someone else opened the PR. Do not merge it. |
-| `closed`, `stopped` | 2 | `stopped` means that another PR ended badly first, or a PR before it in `--in-order` did not merge. |
+| `closed`, `stopped` | 2 | `stopped` means that another PR ended badly first, a PR before it in `--in-order` did not merge, or the PR needs a repair (exit 5). |
 | `timeout` | 3 | The checks ran longer than `--timeout` (default 4 h). Look at the run before you wait again. |
+| `merged` with a `WARNING` | 5 | The merge is done, but a PR above is closed, has a base that is gone, or gave no state. Run the commands that the tool prints. Another bad result sets its own exit code, but the last line still names the repair. |
 | (stale copy) | 4 | The checkout that holds the tool lacks the last change to `tools/pr-wait` on `origin/main`. Update that checkout (`git -C ../workspace pull --ff-only` on `main`, or `tools/setup`) and start the tool again. Never run an old copy. |
 
 The log shows each workflow run as an entry beside its checks, such as `CI (run 123)`. The entry is pending until
@@ -69,6 +71,10 @@ when all of these are true:
 - Every workflow run of the commit is completed.
 
 Otherwise the PR waits for the next round, and the tool prints why. It merges with `--match-head-commit`, so a push after the check stops the merge.
+
+When an open PR outside the stack has the branch as its base, the tool does not delete the branch. The repository
+setting deletes it, and GitHub then changes the base of the other PR. The tool reads that PR again for at most a
+minute.
 
 The log shows the checks and their states on each round where they changed, and the full list just before a
 merge. A PR that someone else merged shows `merged on GitHub, not by this run`.
