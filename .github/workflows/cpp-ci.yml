@@ -732,11 +732,15 @@ jobs:
           restore-keys: ${{ env.COMPILER_CACHE_PREFIX }}
 
       # The build users of Nix write to it. A build of the largest repository
-      # needs about 100 MB, and the limit keeps the caches of every repository
-      # below the 10 GB (see the top of this file).
+      # needs about 140 MB. The limit has room for two builds, because a cache
+      # at its limit loses entries that the last build used. It keeps the
+      # caches of every repository below the 10 GB (see the top of this file).
+      # Nothing removes the unused entries here. A run that takes the pinned
+      # libraries from the Nix dependency cache does not use their entries, but
+      # the next move of a pin needs them.
       - name: Open the compiler cache to the sandbox
         run: |
-          echo "max_size = 150M" > "$COMPILER_CACHE/ccache.conf"
+          echo "max_size = 300M" > "$COMPILER_CACHE/ccache.conf"
           chmod -R a+rwX "$COMPILER_CACHE"
 
       - name: Show flake outputs

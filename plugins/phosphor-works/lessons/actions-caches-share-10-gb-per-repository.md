@@ -15,8 +15,8 @@ repository went past 10 GB, and the Nix dependency entries were evicted. The rul
 only a run of main saves a cache, a pull request restores main's entries, and a job deletes the older entries of its own
 prefix on main before it saves. The Nix job deletes the dependency entries of older pins after it saves the new one,
 because each pin move makes a new key of about 400 MB for each system. The compiler cache of the Nix job
-(`tools/nix-ci`) has a limit of 150 MB for each system. The build jobs of a repository share 6 GB, with 2 GB at most for
-each, so the caches reach about 7.9 GB while a pin moves. A new cache follows the same rule. To choose a limit, restore
+(`tools/nix-ci`) has a limit of 300 MB for each system. The build jobs of a repository share 6 GB, with 2 GB at most for
+each, so the caches reach about 8.2 GB while a pin moves. A new cache follows the same rule. To choose a limit, restore
 the entry of main in a job and add up the files by the time of their last use: ccache updates that time at each hit, so
 the newest group is what one build needs. Check a repository with `gh api repos/phosphorworks/REPO/actions/cache/usage`
 and `gh cache list -R phosphorworks/REPO`.
