@@ -266,6 +266,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 "PHOSPHOR_SOCKET": "/run/user/1000/phosphor.sock",
                 "PHOSPHOR_APPEARANCE_SOCKET": "/run/user/1000/phosphor-appearance.sock",
                 "PHOSPHOR_VULKAN_VALIDATION": "1",
+                "PHOSPHOR_PRIVATE_SESSION_BUS": "unix:path=/run/user/1000/bus",
                 "PIPEWIRE_RUNTIME_DIR": "/run/user/1000",
                 "QT_QPA_PLATFORM": "xcb",
                 "QT_QPA_PLATFORMTHEME": "kde",
@@ -298,6 +299,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 "LAMBENT_SOCKET",
                 "PHOSPHOR_SOCKET",
                 "PHOSPHOR_APPEARANCE_SOCKET",
+                "PHOSPHOR_PRIVATE_SESSION_BUS",
                 "PHOSPHOR_VULKAN_VALIDATION",
                 "PIPEWIRE_RUNTIME_DIR",
                 "QT_QPA_PLATFORM",
@@ -325,6 +327,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
                 "--print-socket",
                 "--print-ipc-socket",
                 "--test-mode",
+                "--session-bus",
                 "--no-xwayland",
                 "--output",
                 "1280x720",
@@ -340,9 +343,39 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             "/b/phosphor", "wayland", [], test_mode=False, xwayland=True, vulkan_validation=True, extra_args=["--x"]
         )
         self.assertNotIn("--test-mode", bare)
+        # Phosphor ignores --session-bus without --test-mode and warns about it.
+        self.assertNotIn("--session-bus", bare)
         self.assertNotIn("--no-xwayland", bare)
         self.assertIn("--vulkan-validation", bare)
         self.assertEqual(bare[-1], "--x")
+
+        older = np.build_compositor_command("/b/phosphor", "headless", [], session_bus=False)
+        self.assertIn("--test-mode", older)
+        self.assertNotIn("--session-bus", older)
+
+    def test_only_a_bus_in_the_session_directory_is_private(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp) / "a session"
+            runtime = session_dir / "runtime"
+            runtime.mkdir(parents=True)
+            host_bus = Path(tmp) / "bus"
+            host_bus.touch()
+            (runtime / "dbus-own").touch()
+            (runtime / "dbus-link").symlink_to(host_bus)
+            escaped = str(runtime).replace(" ", "%20")
+            np.require_private_session_bus(f"unix:path={escaped}/dbus-own,guid=12ab", session_dir)
+            for address in (
+                "",
+                "unix:path=/run/user/1000/bus",
+                f"unix:path={host_bus}",
+                f"unix:path={escaped}/../../bus",
+                f"unix:path={escaped}/dbus-link",
+                f"unix:path={escaped}/dbus-own;unix:path=/run/user/1000/bus",
+                "unix:abstract=/tmp/dbus-own",
+                "tcp:host=localhost,port=1",
+            ):
+                with self.subTest(address=address), self.assertRaises(np.HarnessError):
+                    np.require_private_session_bus(address, session_dir)
 
     def test_write_env_file_does_not_leak_host_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1720,6 +1753,46 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                         proc.kill()
                         proc.wait()
 
+    def test_start_refuses_a_bus_outside_the_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mocks = write_mocks(root / "bins")
+            session_dir = root / "s1"
+            # A dbus-daemon that gives the address of another bus.
+            daemon = root / "path" / "dbus-daemon"
+            daemon.parent.mkdir()
+            daemon.write_text(
+                "#!/bin/sh\n"
+                'for a; do case $a in --print-address=*) echo "unix:path=/nonexistent/host/bus" >&"${a#*=}";; esac; done\n'
+                "exec sleep 300\n",
+                encoding="utf-8",
+            )
+            daemon.chmod(0o755)
+            env = {"PATH": f"{daemon.parent}:{os.environ['PATH']}"}
+            argv = ["start", "--session", "s1", "--dir", str(session_dir), "--phosphor-bin", str(mocks["phosphor"])]
+            started: list[dict[str, Any]] = []
+            record = np.record_process
+
+            def keep_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                started.append(record(*args, **kwargs))
+                return started[-1]
+
+            # With the fault present, start leaves its processes, and the state file goes with the directory.
+            self.addCleanup(lambda: [np.stop_recorded_process(entry) for entry in started])
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(np, "record_process", side_effect=keep_record),
+                mock.patch.object(np, "_sweep_dbus_activated") as sweep,
+                mock.patch.object(np, "stop_recorded_process", side_effect=np.stop_recorded_process) as stop,
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                code = np.main(argv)
+            self.assertNotEqual(code, 0)
+            self.assertIn("not the private bus of the session", err.getvalue())
+            sweep.assert_not_called()
+            self.assertEqual([call.args[0]["name"] for call in stop.call_args_list], ["dbus"])
+            self.assertFalse((session_dir / "runtime" / "phosphor.args.json").exists())
+
     def test_full_mock_session_lifecycle(self) -> None:
         if not shutil.which("dbus-daemon"):
             self.skipTest("dbus-daemon not available")
@@ -1799,7 +1872,12 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
                 self.assertNotIn("DISPLAY", comp_env)
                 self.assertNotIn("WAYLAND_DISPLAY", comp_env)
                 self.assertEqual(comp_env["HOME"], str(session_dir / "home"))
+                # Phosphor publishes the placement API, on the bus of the session and never on the host's.
+                self.assertIn("--session-bus", comp_args)
                 self.assertNotEqual(comp_env["DBUS_SESSION_BUS_ADDRESS"], env["DBUS_SESSION_BUS_ADDRESS"])
+                self.assertEqual(comp_env["DBUS_SESSION_BUS_ADDRESS"], state["dbus_address"])
+                self.assertEqual(comp_env["PHOSPHOR_PRIVATE_SESSION_BUS"], state["dbus_address"])
+                self.assertIn(f"unix:path={session_dir}/runtime/", comp_env["DBUS_SESSION_BUS_ADDRESS"])
                 self.assertIn("--backend=headless", comp_args)
                 self.assertIn("--test-mode", comp_args)
                 self.assertNotIn("--vulkan-validation", comp_args)
