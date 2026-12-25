@@ -138,6 +138,17 @@ steps, and links. Never put plans, audits, status reports or TODOs in repository
 ## C++ and QML
 
 - C++23, `#pragma once`, `explicit` on single-argument constructors, `override` on virtuals.
+- A new function that returns a value or the reason of a failure returns `std::expected`. It has no error
+  out-parameter. Do not convert an old function because of this rule. These keep their form in new code too:
+  - A signature that QML or D-Bus uses.
+  - A result type that has more than two outcomes, or that holds more than the reason after a failure.
+  - A predicate that gives a reason for a "no".
+- A method that moc handles (`Q_INVOKABLE`, a slot or a signal) has no explicit object parameter (`this auto& self`).
+  moc leaves such a `Q_INVOKABLE` out without an error, so the call fails at run time.
+- Use `std::ranges::contains()`, the `contains()` of `std::string` and `std::move_only_function` in new code and when a
+  file changes anyway. Do not make a sweep.
+- A release branch keeps the C++ standard that it was cut with. A fix that also goes to a C++20 release branch uses
+  no C++23 feature.
 - Members are `m_camelCase`. Classes are `PascalCase`, functions `camelCase`.
 - `Q_EMIT`, `Q_SIGNALS:` and `Q_SLOTS:`. Emit a signal only when the value changed.
 - QObjects are owned by their parent. Otherwise use `std::unique_ptr` or `QPointer`. Never use a manual `delete`.
