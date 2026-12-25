@@ -26,7 +26,7 @@ concurrency:
 jobs:
   ci:
     name: CI
-    # The build jobs delete the older caches of main.
+    # The jobs delete their older caches.
     permissions:
       actions: write
       contents: read

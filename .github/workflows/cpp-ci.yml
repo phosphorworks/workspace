@@ -6,7 +6,7 @@
 #
 #   jobs:
 #     ci:
-#       # The build jobs delete the older caches of main.
+#       # The jobs delete their older caches.
 #       permissions:
 #         actions: write
 #         contents: read
@@ -41,19 +41,26 @@
 #     has `passthru.dependencies`, the derivations that it builds from pinned
 #     sources and that are not the repository's own code (the Phosphor
 #     libraries of an app, say), the job caches their closure with
-#     cache-nix-action. A push to main saves it, and every run restores it,
-#     so a run that changes only the repository's code builds only that.
+#     cache-nix-action. A push to main saves it, and every run with the same
+#     pins restores it, so a run that changes only the repository's code
+#     builds only that.
 #     The builds in the sandbox use a compiler cache of their own
 #     (tools/nix-ci), so they compile only the files whose input changed.
 #
 # The caches. A repository's Actions caches share 10 GB, and past that GitHub
 # evicts the entries that were read least recently, which can be the Nix
-# dependencies or main's compiler cache. So only a push to main saves a cache,
-# and a pull request restores the entries of main. Main keeps one compiler
-# cache for each job: the job deletes the older ones before it saves its own.
-# Main keeps one archive cache, and for each system one Nix dependency cache,
-# of the current pins, and one Nix compiler cache. Such a job needs
-# `actions: write`, which the caller grants (see the example above).
+# dependencies or main's compiler cache. So only a push to main or to a release
+# branch (vX.Y) saves a cache, and a pull request restores the entries of the
+# branch that it goes to. Main and the release branch can compile with
+# different C++ standards or pins, and then neither can use the compiler cache
+# of the other. A release branch with no compiler cache starts from the one of
+# main. Each branch keeps one compiler cache for each job, one Nix compiler
+# cache for each system and one archive cache. A job deletes the older ones of
+# its own branch and never those of another branch. Only main saves the Nix
+# dependency cache, one for each system: a second pair does not fit the 10 GB.
+# GitHub deletes the caches of a branch that no run reads for 7 days. A job that
+# deletes caches needs `actions: write`, which the caller grants (see the
+# example above).
 #
 # A pull request that changes only documentation (Markdown, docs/, the
 # license texts, REUSE.toml, the Claude Code settings) builds and tests
@@ -274,7 +281,7 @@ jobs:
     name: ${{ matrix.distro == 'arch' && 'Arch' || matrix.distro == 'arch-clang' && 'Arch (Clang)' || matrix.distro == 'arch-variant' && format('Arch ({0})', inputs.variant-name) || format('Fedora {0}', inputs.fedora-version) }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.build-timeout }}
-    # actions: write, to delete the older caches of main.
+    # actions: write, to delete the older caches.
     permissions:
       actions: write
       contents: read
@@ -292,13 +299,32 @@ jobs:
       PRESET: ${{ inputs.preset }}
       INSTALL: ${{ matrix.distro == 'fedora' && 'dnf install -y' || 'pacman -S --noconfirm --needed' }}
       PACKAGES: .github/ci/${{ matrix.distro == 'fedora' && 'fedora' || 'arch' }}-packages.txt
-      # Only a push to main saves a cache (see the top of this file).
-      SAVE_CACHES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      # Not CCACHE_*: ccache reads each CCACHE_ variable as a setting, and
-      # CCACHE_PREFIX is a command that it runs the compiler through.
-      COMPILER_CACHE_PREFIX: ccache-${{ matrix.distro }}-${{ inputs.preset }}-main-
-      COMPILER_CACHE_KEY: ccache-${{ matrix.distro }}-${{ inputs.preset }}-main-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      # A branch that is neither main nor a release branch restores the caches of
+      # main. A pull request restores those of the branch that it goes to.
+      - name: Choose the caches
+        shell: bash
+        env:
+          NAME: ccache-${{ matrix.distro }}-${{ inputs.preset }}
+        run: |
+          ref=${GITHUB_BASE_REF:+refs/heads/$GITHUB_BASE_REF}
+          branch=main
+          if [[ "${ref:-$GITHUB_REF}" =~ ^refs/heads/(v[0-9]+\.[0-9]+)$ ]]; then
+            branch=${BASH_REMATCH[1]}
+          fi
+          save=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = "refs/heads/$branch" ]; then
+            save=true
+          fi
+          # Not CCACHE_*: ccache reads each CCACHE_ variable as a setting, and
+          # CCACHE_PREFIX is a command that it runs the compiler through.
+          {
+            echo "SAVE_CACHES=$save"
+            echo "CACHE_BRANCH=$branch"
+            echo "COMPILER_CACHE_PREFIX=$NAME-$branch-"
+            echo "COMPILER_CACHE_KEY=$NAME-$branch-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_ENV"
+
       # The images have no git, and actions/checkout needs it for a real clone.
       - name: Bootstrap git
         run: bash -c "$RETRY" retry ${{ matrix.distro == 'fedora' && 'dnf install -y git' || 'pacman -Syu --noconfirm --needed git' }}
@@ -346,28 +372,34 @@ jobs:
           path: .cache/cpm
           key: cpm-${{ hashFiles(inputs.pin-file) }}
 
-      # A push to main saves one compiler cache for each job under a new key,
-      # and every run restores the newest one of main. A pull request starts
-      # from main's cache and recompiles only what it changes. Saved right
-      # after the build, also when the build or a later step fails: what
-      # compiled is still good, and a run that saved nothing made the next
-      # run start cold. Each project turns ccache on when it finds it.
-      # A repository's caches share 10 GB. So its build jobs share 6 GB, and
-      # one job uses 2 GB at most: four jobs, as in PlasmaZones, get 1.5 GB
-      # each. The rest is for the Nix jobs and for the moment of a pin move,
-      # when main has the dependencies of both pins.
+      # A push to main or a release branch saves one compiler cache for each job
+      # under a new key, and every run restores the newest one of its branch. A
+      # pull request recompiles only what it changes. Saved right after the
+      # build, also when the build or a later step fails: what compiled is still
+      # good, and a run that saved nothing made the next run start cold. Each
+      # project turns ccache on when it finds it.
+      # During the build the cache has room for what it restored and for a full
+      # build with new pins. What a branch saves is less ("Trim the compiler
+      # cache" keeps it to COMPILER_CACHE_LIMIT, in MB): the build jobs of main
+      # share 4 GB, those of a release branch 3.6 GB, and one job saves 2 GB at
+      # most. With four jobs, as in PlasmaZones, that is 1 GB and 0.9 GB for
+      # each, and one build there uses 0.78 GB. Together with the Nix caches,
+      # main and one release branch stay below the 10 GB of a repository.
       - name: Set up the compiler cache
         env:
           BUILD_JOBS: ${{ strategy.job-total }}
         run: |
-          limit=$((6000 / BUILD_JOBS))
+          share=3600
+          if [ "$CACHE_BRANCH" = main ]; then share=4000; fi
+          limit=$((share / BUILD_JOBS))
           {
             echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache"
             echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
             echo "CCACHE_NOHASHDIR=true"
             echo "CCACHE_COMPILERCHECK=content"
             echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime"
-            echo "CCACHE_MAXSIZE=$((limit < 2000 ? limit : 2000))M"
+            echo "CCACHE_MAXSIZE=3500M"
+            echo "COMPILER_CACHE_LIMIT=$((limit < 2000 ? limit : 2000))"
           } >> "$GITHUB_ENV"
           # For "Trim the compiler cache": the time of the day, and the time
           # since the start of the machine, which nobody sets.
@@ -380,6 +412,16 @@ jobs:
           path: .ccache
           key: ${{ env.COMPILER_CACHE_KEY }}
           restore-keys: ${{ env.COMPILER_CACHE_PREFIX }}
+
+      # A step of its own: the documentation of GitHub does not say if a pull
+      # request searches main or the branch that it goes to first.
+      - name: Start from the compiler cache of main
+        if: ${{ env.CACHE_BRANCH != 'main' && steps.ccache-restore.outputs.cache-matched-key == '' }}
+        uses: actions/cache/restore@v5
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.distro }}-${{ inputs.preset }}-main-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-${{ matrix.distro }}-${{ inputs.preset }}-main-
 
       # Before the configure. The variant's arguments go through GITHUB_ENV, as
       # the Clang job's do.
@@ -497,7 +539,7 @@ jobs:
           retries: 3
           script: |
             const entries = await github.paginate(github.rest.actions.getActionsCacheList, {
-              ...context.repo, ref: 'refs/heads/main', key: 'cpm-', per_page: 100,
+              ...context.repo, ref: context.ref, key: 'cpm-', per_page: 100,
             });
             for (const entry of entries.filter((e) => e.key !== process.env.CPM_KEY)) {
               core.info(`Delete ${entry.key} (${Math.round(entry.size_in_bytes / 1e6)} MB)`);
@@ -529,17 +571,20 @@ jobs:
             exit 1
           fi
 
-      # Main keeps what its last build used, so that the next build has room
-      # below the limit. A cache over its limit can lose a large entry that was
-      # just used, such as a precompiled header. Then every file that uses the
-      # header compiles again. ccache sets the time of an entry at each hit, so the
-      # entries that are older than this run are the unused ones. That is true
-      # only if the whole tree was built and nobody set the clock meanwhile.
-      # Otherwise the cache keeps everything that fits the limit. The eviction
-      # does not look at the limit, so a cleanup follows it. A run that saves
-      # no cache does this too, so a pull request shows that it works. The
-      # step never fails the job.
+      # A branch saves only what its last build used. ccache sets the time of an
+      # entry at each hit, so the entries that are older than this run are the
+      # unused ones. That is true only if the whole tree was built and nobody
+      # set the clock meanwhile. Otherwise the cache keeps its older entries
+      # while it is below its limit. Above the limit, a cleanup can drop a large
+      # entry that was just used, such as a precompiled header, and then every
+      # file that uses it compiles again. So the unused entries go first, also
+      # after a build that failed or stopped. If no build ran, or the clock is no
+      # guide, nothing shows which entries are unused. Then a cache above the
+      # limit is not saved. The limit has room for one build, and the step warns
+      # when a build outgrows it. A run that saves no cache does this too, so a
+      # pull request shows that it works. The step never fails the job.
       - name: Trim the compiler cache
+        id: trim
         if: ${{ always() && steps.ccache-restore.outcome == 'success' }}
         continue-on-error: true
         shell: bash
@@ -547,38 +592,67 @@ jobs:
           BUILD_OUTCOME: ${{ steps.build.outcome }}
         run: |
           set -uo pipefail
-          keep() {
-            echo "The cache keeps its older entries: $1."
-            ccache --cleanup || true
-            exit 0
+          size() {
+            local kib
+            kib=$(ccache --print-stats | sed -n 's/^cache_size_kibibyte\t//p') || kib=0
+            echo "$((${kib:-0} * 1024 / 1000000))"
           }
-          [ "$BUILD_OUTCOME" = success ] || keep "the build did not succeed"
-          dir=build; [ "$PRESET" = dev ] || dir="build-$PRESET"
-          objects=$(ninja -C "$dir" -t inputs all | grep -E '\.(o|gch|pch)$') || keep "ninja names no object files"
-          absent=$(cd "$dir" && while IFS= read -r file; do [ -e "$file" ] || echo "$file"; done <<< "$objects" | wc -l) || keep "the object files could not be checked"
-          [ "$absent" -eq 0 ] || keep "$absent object files were not built"
-          read -r date uptime < "$RUNNER_TEMP/ccache-start" || keep "the start of the run is not known"
-          age=$(($(cut -d. -f1 /proc/uptime) - uptime))
-          drift=$(($(date +%s) - date - age))
-          [ "${drift#-}" -le 5 ] || keep "the clock moved by $drift seconds"
+          # Why the build is not a full one, or nothing.
+          partial() {
+            [ "$BUILD_OUTCOME" = success ] || { echo "the build did not succeed"; return; }
+            local dir=build objects absent
+            [ "$PRESET" = dev ] || dir="build-$PRESET"
+            objects=$(ninja -C "$dir" -t inputs all | grep -E '\.(o|gch|pch)$') || { echo "ninja names no object files"; return; }
+            absent=$(cd "$dir" && while IFS= read -r file; do [ -e "$file" ] || echo "$file"; done <<< "$objects" | wc -l) || { echo "the object files could not be checked"; return; }
+            [ "$absent" -eq 0 ] || echo "$absent object files were not built"
+          }
+          why=$(partial)
+          # The age of the run in seconds, or nothing when the clock is no guide.
+          age=
+          if read -r date uptime < "$RUNNER_TEMP/ccache-start"; then
+            age=$(($(cut -d. -f1 /proc/uptime) - uptime))
+            drift=$(($(date +%s) - date - age))
+            if [ "${drift#-}" -gt 5 ]; then age=; why=${why:-the clock moved by $drift seconds}; fi
+          else
+            why=${why:-the start of the run is not known}
+          fi
           # A minute more, for the rounding and a small correction of the clock.
-          echo "The cache keeps only what the last $((age + 60)) seconds used."
-          ccache --evict-older-than "$((age + 60))s" || true
-          ccache --cleanup || true
+          if [ -z "$why" ]; then
+            echo "The cache keeps only what the last $((age + 60)) seconds used."
+            ccache --evict-older-than "$((age + 60))s" || true
+            size=$(size)
+            echo "That is $size MB of the $COMPILER_CACHE_LIMIT MB that this job can save."
+            if [ "$size" -gt "$COMPILER_CACHE_LIMIT" ]; then
+              echo "::warning title=The compiler cache is too small::One build uses $size MB, but this job can save only $COMPILER_CACHE_LIMIT MB. The next runs compile files again that did not change. See \"Set up the compiler cache\" in cpp-ci.yml of the workspace repository."
+            fi
+          else
+            echo "The cache keeps its older entries: $why."
+            if [ "$(size)" -gt "$COMPILER_CACHE_LIMIT" ]; then
+              case "$BUILD_OUTCOME" in success | failure | cancelled) ;; *) age= ;; esac
+              if [ -z "$age" ]; then
+                echo "It is above its limit, so it is not saved, and the branch keeps the cache that it has."
+                exit 1
+              fi
+              echo "It is above its limit, so the entries that this run did not use go first."
+              ccache --evict-older-than "$((age + 60))s" || true
+            fi
+          fi
+          CCACHE_MAXSIZE="${COMPILER_CACHE_LIMIT}M" ccache --cleanup || exit 1
 
-      # Before the save, so that main never holds two compiler caches of one
-      # job, not even for a moment. Runs on main do not overlap (the callers'
-      # concurrency group), so no other run saves between the two steps.
+      # Before the save, so that a branch never holds two compiler caches of one
+      # job, not even for a moment. Runs on one branch do not overlap (the
+      # callers' concurrency group), so no other run saves between the two steps.
       # always(): a job that its time limit cancels saves what it compiled too.
-      - name: Delete the older compiler caches of main
-        if: ${{ always() && env.SAVE_CACHES == 'true' && steps.ccache-restore.outcome == 'success' }}
+      - name: Delete the older compiler caches of the branch
+        id: delete-older
+        if: ${{ always() && env.SAVE_CACHES == 'true' && steps.trim.outcome == 'success' }}
         uses: actions/github-script@v9
         with:
           retries: 3
           script: |
             const prefix = process.env.COMPILER_CACHE_PREFIX;
             const entries = await github.paginate(github.rest.actions.getActionsCacheList, {
-              ...context.repo, ref: 'refs/heads/main', key: prefix, per_page: 100,
+              ...context.repo, ref: context.ref, key: prefix, per_page: 100,
             });
             for (const entry of entries.filter((e) => e.key.startsWith(prefix))) {
               core.info(`Delete ${entry.key} (${Math.round(entry.size_in_bytes / 1e6)} MB)`);
@@ -591,7 +665,7 @@ jobs:
             }
 
       - name: Save the compiler cache
-        if: ${{ always() && env.SAVE_CACHES == 'true' && steps.ccache-restore.outcome == 'success' }}
+        if: ${{ always() && env.SAVE_CACHES == 'true' && steps.delete-older.outcome == 'success' }}
         uses: actions/cache/save@v5
         with:
           path: .ccache
@@ -705,11 +779,7 @@ jobs:
       actions: write
       contents: read
     env:
-      # Only a push to main saves a cache (see the top of this file).
-      SAVE_CACHES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       COMPILER_CACHE: /var/cache/nix-ccache
-      COMPILER_CACHE_PREFIX: nix-ccache-${{ matrix.system }}-main-
-      COMPILER_CACHE_KEY: nix-ccache-${{ matrix.system }}-main-${{ github.run_id }}-${{ github.run_attempt }}
       # Stops the Nix daemon and waits until no daemon process runs (see
       # "Stop the Nix daemon before the restore").
       STOP_NIX_DAEMON: |
@@ -721,6 +791,31 @@ jobs:
         echo "::error::a nix-daemon process still runs 60 s after the stop"
         exit 1
     steps:
+      # A branch that is neither main nor a release branch restores the caches of
+      # main. A pull request restores those of the branch that it goes to.
+      - name: Choose the caches
+        shell: bash
+        env:
+          NAME: nix-ccache-${{ matrix.system }}
+        run: |
+          ref=${GITHUB_BASE_REF:+refs/heads/$GITHUB_BASE_REF}
+          branch=main
+          if [[ "${ref:-$GITHUB_REF}" =~ ^refs/heads/(v[0-9]+\.[0-9]+)$ ]]; then
+            branch=${BASH_REMATCH[1]}
+          fi
+          save=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = "refs/heads/$branch" ]; then
+            save=true
+          fi
+          # Not CCACHE_*: ccache reads each CCACHE_ variable as a setting, and
+          # CCACHE_PREFIX is a command that it runs the compiler through.
+          {
+            echo "SAVE_CACHES=$save"
+            echo "CACHE_BRANCH=$branch"
+            echo "COMPILER_CACHE_PREFIX=$NAME-$branch-"
+            echo "COMPILER_CACHE_KEY=$NAME-$branch-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -754,8 +849,8 @@ jobs:
           sudo install -d -o "$(id -un)" "$COMPILER_CACHE"
           echo "NIX_CI=-f .workspace/tools/nix-ci --argstr flake git+file://$GITHUB_WORKSPACE?shallow=1" >> "$GITHUB_ENV"
 
-      # A pull request starts from main's cache. ccache hashes the compiler, the
-      # arguments, and the source and headers of each file
+      # A pull request starts from the cache of its base branch. ccache hashes
+      # the compiler, the arguments, and the source and headers of each file
       # (tools/nix-ci/ccache-arguments.sh covers the headers that are new), so
       # an old entry is a miss, never a wrong object, and the key needs no hash
       # of the flake.
@@ -766,6 +861,16 @@ jobs:
           path: ${{ env.COMPILER_CACHE }}
           key: ${{ env.COMPILER_CACHE_KEY }}
           restore-keys: ${{ env.COMPILER_CACHE_PREFIX }}
+
+      # A step of its own: the documentation of GitHub does not say if a pull
+      # request searches main or the branch that it goes to first.
+      - name: Start from the compiler cache of main
+        if: ${{ env.CACHE_BRANCH != 'main' && steps.ccache-restore.outputs.cache-matched-key == '' }}
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.COMPILER_CACHE }}
+          key: nix-ccache-${{ matrix.system }}-main-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nix-ccache-${{ matrix.system }}-main-
 
       # The build users of Nix write to it. A build of the largest repository
       # needs about 140 MB. The limit has room for two builds, because a cache
@@ -863,9 +968,10 @@ jobs:
           # The saved cache starts to count again.
           "$RUNNER_TEMP/ccache/bin/ccache" --zero-stats
 
-      # Main keeps one entry for each system (see the build job, which does the
-      # same). always(): what compiled is good, also when a test fails.
-      - name: Delete the older compiler caches of main
+      # A branch keeps one entry for each system (see the build job, which does
+      # the same). always(): what compiled is good, also when a test fails.
+      - name: Delete the older compiler caches of the branch
+        id: delete-older
         if: always() && env.SAVE_CACHES == 'true' && steps.ccache-restore.outcome == 'success'
         uses: actions/github-script@v9
         with:
@@ -873,7 +979,7 @@ jobs:
           script: |
             const prefix = process.env.COMPILER_CACHE_PREFIX;
             const entries = await github.paginate(github.rest.actions.getActionsCacheList, {
-              ...context.repo, ref: 'refs/heads/main', key: prefix, per_page: 100,
+              ...context.repo, ref: context.ref, key: prefix, per_page: 100,
             });
             for (const entry of entries.filter((e) => e.key.startsWith(prefix))) {
               core.info(`Delete ${entry.key} (${Math.round(entry.size_in_bytes / 1e6)} MB)`);
@@ -886,21 +992,22 @@ jobs:
             }
 
       - name: Save the compiler cache
-        if: always() && env.SAVE_CACHES == 'true' && steps.ccache-restore.outcome == 'success'
+        if: always() && env.SAVE_CACHES == 'true' && steps.delete-older.outcome == 'success'
         uses: actions/cache/save@v5
         with:
           path: ${{ env.COMPILER_CACHE }}
           key: ${{ env.COMPILER_CACHE_KEY }}
 
-      # On a push to main whose key has no entry yet. The store keeps only the
-      # closure of the dependencies, and the Nix of the runner: everything else
-      # is collected first (the package, the compilers, the flake inputs), so
-      # the entry stays small next to the compiler caches of the other jobs.
+      # Only on a push to main (see the top of this file), when the key has no
+      # entry yet. The store keeps only the closure of the dependencies, and the
+      # Nix of the runner: everything else is collected first (the package, the
+      # compilers, the flake inputs), so the entry stays small next to the
+      # compiler caches of the other jobs.
       # always(): a package whose tests fail still built its dependencies.
       - name: Keep only the dependencies in the store
         id: deps-gc
         if: >-
-          always() && env.SAVE_CACHES == 'true' &&
+          always() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
           steps.deps.outputs.key != '' && steps.deps-restore.outputs.hit-primary-key != 'true'
         shell: bash
         run: |
@@ -920,18 +1027,15 @@ jobs:
         shell: bash
         run: bash -euo pipefail -c "$STOP_NIX_DAEMON"
 
-      - name: Save the dependencies
-        id: deps-save
-        if: always() && steps.deps-gc.outcome == 'success'
-        uses: nix-community/cache-nix-action/save@7df957e333c1e5da7721f60227dbba6d06080569  # v7.0.2
-        with:
-          primary-key: ${{ steps.deps.outputs.key }}
-
-      # A pin or flake.lock that changes makes a new key, and no run reads the
-      # entry of the old one again. After the new entry is saved, the older
-      # entries of this system go, so that main keeps one.
+      # A pin or flake.lock that changes makes a new key, and no run of main
+      # reads the entry of the old one again. The older entries of this system
+      # go before the save, so that main never has two of them: two do not fit
+      # into the 10 GB together with the caches of a release branch. Until the
+      # save ends, main has none, and a pull request that starts then builds the
+      # dependencies itself. If the save fails, the next run of main saves them.
       - name: Delete the dependencies of older pins
-        if: always() && steps.deps-save.outcome == 'success'
+        id: deps-delete
+        if: always() && steps.deps-gc.outcome == 'success'
         uses: actions/github-script@v9
         env:
           PREFIX: nix-deps-${{ matrix.system }}-
@@ -951,3 +1055,9 @@ jobs:
                 if (error.status !== 404) throw error;
               }
             }
+
+      - name: Save the dependencies
+        if: always() && steps.deps-delete.outcome == 'success'
+        uses: nix-community/cache-nix-action/save@7df957e333c1e5da7721f60227dbba6d06080569  # v7.0.2
+        with:
+          primary-key: ${{ steps.deps.outputs.key }}

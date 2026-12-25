@@ -7,8 +7,8 @@
 # GCC and with Clang, Fedora, lint, and Nix on x86_64 and aarch64 with
 # passthru.dependencies, so the steps around cache-nix-action run too.
 #
-# The run saves no cache (only a push to main saves one, and this workflow
-# does not run on a push), so every job starts cold. The Nix jobs build
+# The run saves no cache (only a push to main or to a release branch saves one,
+# and this workflow does not run on a push), so every job starts cold. The Nix jobs build
 # phosphor-libs from source, with an empty compiler cache.
 
 name: C++ CI test
