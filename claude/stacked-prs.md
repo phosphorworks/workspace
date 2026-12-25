@@ -28,3 +28,7 @@ of the pull request below it. Use `gh stack`, the GitHub extension for stacks
   `main`.
 - When the bottom pull request merges, GitHub rebases the remaining pull requests on its server and sets the next
   base to `main`.
+- `gh stack merge N` merges pull request N and every one below it in one operation. When one of them cannot merge,
+  none merges. The command reads N first as the number of a stack, then as a pull request.
+- Keep a pull request in its stack until the one below it is merged. Outside a stack, `gh pr merge --delete-branch` on
+  the lower one can close it. `tools/pr-wait` does not delete such a branch.
