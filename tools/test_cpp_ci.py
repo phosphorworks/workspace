@@ -4,8 +4,9 @@
 script, and of the downloads in the template of a pin file. Each test runs the text of the step from the workflow with
 bash, against a server on 127.0.0.1 that gives one planned answer to each request. Programs in front of PATH send the
 URL of CPM.cmake to that server and shorten the waits. The template runs with cmake -P, with the addresses, the hashes
-and the waits replaced in its text. "Trim the compiler cache" runs on a small build with a real cache. The tests need
-PyYAML, curl, cmake, gcc, ninja and ccache.
+and the waits replaced in its text. "Trim the compiler cache" runs on a small build with a real cache. The steps that
+delete caches run with node on a list of caches in memory. The tests need PyYAML, curl, cmake, gcc, ninja, ccache and
+node.
 
   python3 -I tools/test_cpp_ci.py
 """
@@ -355,18 +356,22 @@ class Retry(Steps):
 class TrimCache(Steps):
     """The cache of main holds old.c, which the build does not have any more, and a.c. The build has a.c and b.c."""
 
-    def setUp(self):
-        super().setUp()
-        self.cache = self.tmp / 'cache'
-        self.env = {'CCACHE_DIR': str(self.cache), 'CCACHE_CONFIGPATH': str(self.tmp / 'none'), 'PRESET': 'dev'}
-        for name in ('old', 'a', 'b'):
-            (self.repo / f'{name}.c').write_text(f'int {name};\n')
-        for name in ('old', 'a'):
-            self.assertEqual(self.compile(name), 'miss')
+    def make_old(self):
         hour = time.time() - 3600
         for path in self.cache.rglob('*'):
             if path.is_file():
                 os.utime(path, (hour, hour))
+
+    def setUp(self):
+        super().setUp()
+        self.cache = self.tmp / 'cache'
+        self.env = {'CCACHE_DIR': str(self.cache), 'CCACHE_CONFIGPATH': str(self.tmp / 'none'), 'PRESET': 'dev',
+                    'COMPILER_CACHE_LIMIT': '100'}
+        for name in ('old', 'a', 'b'):
+            (self.repo / f'{name}.c').write_text(f'int {name};\n')
+        for name in ('old', 'a'):
+            self.assertEqual(self.compile(name), 'miss')
+        self.make_old()
         self.start()
 
     def compile(self, name):
@@ -405,17 +410,70 @@ class TrimCache(Steps):
         self.assertRegex(self.trim(), r'The cache keeps only what the last \d+ seconds used\.')
         self.assertEqual([self.compile(name) for name in ('a', 'b', 'old')], ['hit', 'hit', 'miss'])
 
-    def test_a_full_build_above_the_limit_is_cut_to_it(self):
-        # 40 entries of this run, 1.1 MB in all after the compression.
-        for number in range(40):
-            text = ''.join(hashlib.sha256(f'{number} {i}'.encode()).hexdigest() for i in range(800))
-            (self.repo / f'big{number}.c').write_text(f'char text{number}[] = "{text}";\n')
-            self.compile(f'big{number}')
+    def big_files(self, prefix='big'):
+        """80 entries of this run, 2.2 MB in all after the compression."""
+        names = [f'{prefix}{number}' for number in range(80)]
+        for name in names:
+            text = ''.join(hashlib.sha256(f'{name} {i}'.encode()).hexdigest() for i in range(800))
+            (self.repo / f'{name}.c').write_text(f'char text_{name}[] = "{text}";\n')
+            self.compile(name)
+        return names
+
+    def size(self):
+        return sum(path.stat().st_size for path in self.cache.rglob('*') if path.is_file())
+
+    def test_a_cache_above_the_limit_is_cut_to_it(self):
+        self.big_files()
         self.build()
-        size = lambda: sum(path.stat().st_size for path in self.cache.rglob('*') if path.is_file())
-        self.assertGreater(size(), 800_000)
-        self.trim(CCACHE_MAXSIZE='500k')
-        self.assertLess(size(), 600_000)
+        self.assertGreater(self.size(), 1_800_000)
+        for outcome in ('success', 'failure'):
+            with self.subTest(outcome=outcome):
+                output = self.trim(outcome, COMPILER_CACHE_LIMIT='1')
+                # Only after a full build is the size of the cache the size of a build.
+                self.assertEqual('::warning title=The compiler cache is too small::' in output, outcome == 'success')
+                self.assertLess(self.size(), 1_100_000)
+                self.big_files()
+
+    def test_a_cache_below_the_limit_loses_nothing_of_this_run(self):
+        names = self.big_files()
+        self.build()
+        output = self.trim(COMPILER_CACHE_LIMIT='4')
+        self.assertRegex(output, r'That is [23] MB of the 4 MB that this job can save\.')
+        self.assertNotIn('::warning', output)
+        self.assertEqual({self.compile(name) for name in names}, {'hit'})
+
+    def test_a_stopped_build_above_the_limit_keeps_what_it_used(self):
+        self.big_files('unused')
+        self.make_old()
+        names = self.big_files()
+        for outcome in ('failure', 'cancelled'):
+            with self.subTest(outcome=outcome):
+                output = self.trim(outcome, COMPILER_CACHE_LIMIT='4')
+                self.assertIn('the entries that this run did not use go first', output)
+                self.assertNotIn('::warning', output)
+                self.assertEqual({self.compile(name) for name in names}, {'hit'})
+                self.assertEqual(self.compile('unused0'), 'miss')
+                self.big_files('unused')
+                self.make_old()
+                self.big_files()
+
+    def test_a_cache_above_the_limit_is_not_saved_when_nothing_was_built(self):
+        self.big_files()
+        for outcome, clock in (('skipped', 0), ('failure', 3600)):
+            with self.subTest(outcome=outcome, clock=clock):
+                self.start(clock)
+                self.assertIn('so it is not saved', self.check_not_saved(outcome))
+
+    def test_a_cache_that_cannot_be_cut_is_not_saved(self):
+        self.big_files()
+        self.program('ccache', 'exit 1')
+        self.check_not_saved('failure')
+
+    def check_not_saved(self, outcome):
+        result = self.bash(STEPS['Trim the compiler cache']['run'], BUILD_OUTCOME=outcome,
+                           **{**self.env, 'COMPILER_CACHE_LIMIT': '1'})
+        self.assertEqual(result.returncode, 1, result.stdout)
+        return result.stdout
 
     def test_an_object_list_that_cannot_be_read_keeps_all(self):
         self.build()
@@ -454,15 +512,198 @@ class TrimCache(Steps):
         (self.tmp / 'runner/ccache-start').unlink()
         self.check_keeps_all('the start of the run is not known')
 
+    def save_limit(self, branch='main', jobs=4):
+        """Run "Set up the compiler cache". Return the limit of what the job saves, in MB."""
+        env = self.tmp / 'env'
+        env.write_text('')
+        result = self.bash(STEPS['Set up the compiler cache']['run'], BUILD_JOBS=str(jobs), CACHE_BRANCH=branch,
+                           GITHUB_WORKSPACE=str(self.repo), GITHUB_ENV=str(env))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        room, limit = (int(re.search(rf'^{name}=(\d+)M?$', env.read_text(), re.M)[1])
+                       for name in ('CCACHE_MAXSIZE', 'COMPILER_CACHE_LIMIT'))
+        # The build has room for a cache at its limit and for a full build of Phosphor, 1.25 GB.
+        self.assertGreaterEqual(room, limit + 1250)
+        return limit
+
+    def test_main_and_one_release_branch_fit_the_10_gb(self):
+        nix_limit = int(re.search(r'max_size = (\d+)M', next(
+            step['run'] for step in WORKFLOW['jobs']['nix']['steps']
+            if step['name'] == 'Open the compiler cache to the sandbox'))[1])
+        for jobs in range(1, 5):
+            build = jobs * (self.save_limit('main', jobs) + self.save_limit('v0.3', jobs))
+            # Two systems on two branches, main's dependencies for two systems (400 MB each), and the archives.
+            with self.subTest(jobs=jobs):
+                self.assertLess(build + 2 * 2 * nix_limit + 2 * 400 + 100, 10_000)
+        # One build of a PlasmaZones job uses 780 MB.
+        self.assertGreater(self.save_limit('v3.7', 4), 850)
+
     def test_the_setup_writes_the_time_of_the_start(self):
         (self.tmp / 'runner/ccache-start').unlink()
-        result = self.bash(STEPS['Set up the compiler cache']['run'], BUILD_JOBS='4', GITHUB_WORKSPACE=str(self.repo),
-                           GITHUB_ENV=str(self.tmp / 'env'))
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn('CCACHE_MAXSIZE=1500M\n', (self.tmp / 'env').read_text())
+        self.save_limit()
         self.build()
         self.trim()
         self.assertEqual([self.compile('b'), self.compile('old')], ['hit', 'miss'])
+
+
+class CacheBranch(Steps):
+    """Which branch's caches a run restores, saves and deletes, in the build job and in the Nix job."""
+
+    JOBS = {'build': 'ccache-arch-dev', 'nix': 'nix-ccache-x86_64-linux'}
+
+    def steps(self, job):
+        return {step['name']: step for step in WORKFLOW['jobs'][job]['steps']}
+
+    def condition(self, step):
+        """The condition of a step, without the ${{ }} that GitHub makes optional."""
+        return ' '.join(step['if'].removeprefix('${{').removesuffix('}}').split())
+
+    def test_each_step_that_an_expression_reads_is_there_and_ran_before(self):
+        for job in self.JOBS:
+            ids = set()
+            for step in WORKFLOW['jobs'][job]['steps']:
+                with self.subTest(job=job, step=step['name']):
+                    self.assertLessEqual(set(re.findall(r'\bsteps\.([\w-]+)\.', json.dumps(step))), ids)
+                ids.add(step.get('id'))
+
+    def test_the_restore_reads_the_branch_and_then_main(self):
+        names = {'build': 'ccache-${{ matrix.distro }}-${{ inputs.preset }}', 'nix': 'nix-ccache-${{ matrix.system }}'}
+        for job, name in names.items():
+            with self.subTest(job=job):
+                steps = self.steps(job)
+                own, main = steps['Restore the compiler cache'], steps['Start from the compiler cache of main']
+                save = steps['Save the compiler cache']
+                self.assertEqual(steps['Choose the caches']['env']['NAME'], name)
+                self.assertNotIn('if', own)
+                self.assertEqual(own['with']['key'], '${{ env.COMPILER_CACHE_KEY }}')
+                self.assertEqual(own['with']['restore-keys'], '${{ env.COMPILER_CACHE_PREFIX }}')
+                self.assertEqual(self.condition(main), "env.CACHE_BRANCH != 'main' && "
+                                                       "steps.ccache-restore.outputs.cache-matched-key == ''")
+                self.assertEqual(main['with']['restore-keys'], f'{name}-main-')
+                self.assertEqual(save['with']['key'], '${{ env.COMPILER_CACHE_KEY }}')
+                self.assertEqual({step['with']['path'] for step in (own, main, save)}, {own['with']['path']})
+
+    def test_only_a_run_that_saves_deletes_and_only_after_the_delete_it_saves(self):
+        saves = "env.SAVE_CACHES == 'true'"
+        archives = f"{saves} && steps.cpm-restore.outputs.cache-hit != 'true'"
+        expected = {
+            'build': {
+                'Trim the compiler cache': "always() && steps.ccache-restore.outcome == 'success'",
+                'Save the dependency archives': archives,
+                'Delete the dependency archives of older pins': archives,
+                'Delete the older compiler caches of the branch':
+                    f"always() && {saves} && steps.trim.outcome == 'success'",
+                'Save the compiler cache': f"always() && {saves} && steps.delete-older.outcome == 'success'",
+            },
+            'nix': {
+                'Delete the older compiler caches of the branch':
+                    f"always() && {saves} && steps.ccache-restore.outcome == 'success'",
+                'Save the compiler cache': f"always() && {saves} && steps.delete-older.outcome == 'success'",
+                # Only main has the dependencies of the Nix job.
+                'Keep only the dependencies in the store':
+                    "always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+                    "steps.deps.outputs.key != '' && steps.deps-restore.outputs.hit-primary-key != 'true'",
+                'Delete the dependencies of older pins': "always() && steps.deps-gc.outcome == 'success'",
+                'Save the dependencies': "always() && steps.deps-delete.outcome == 'success'",
+            },
+        }
+        for job, conditions in expected.items():
+            changes = {name for name, step in self.steps(job).items()
+                       if '/save@' in step.get('uses', '')
+                       or 'deleteActionsCacheById' in step.get('with', {}).get('script', '')}
+            self.assertLessEqual(changes, set(conditions))
+            for name, condition in conditions.items():
+                with self.subTest(job=job, step=name):
+                    self.assertEqual(self.condition(self.steps(job)[name]), condition)
+
+    def test_the_trim_never_fails_the_job(self):
+        self.assertIs(STEPS['Trim the compiler cache']['continue-on-error'], True)
+
+    # The GitHub API gives the caches of one ref (all refs without one) whose key starts with `key`.
+    NODE = """
+        const [script, caches, ref] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+        const deleted = [];
+        const actions = {
+          getActionsCacheList: 'list',
+          deleteActionsCacheById: async ({ cache_id }) => { deleted.push(cache_id); },
+        };
+        const github = {
+          rest: { actions },
+          paginate: async (_, query) => caches.filter(
+            (c) => (!query.ref || c.ref === query.ref) && (!query.key || c.key.startsWith(query.key))),
+        };
+        const context = { ref, repo: { owner: 'o', repo: 'r' } };
+        const run = Object.getPrototypeOf(async () => {}).constructor;
+        new run('github', 'context', 'core', script)(github, context, { info() {} })
+          .then(() => console.log(JSON.stringify(deleted)));
+    """
+
+    def choose(self, job, event, ref, base=''):
+        out = self.tmp / 'env'
+        out.write_text('')
+        step = next(s for s in WORKFLOW['jobs'][job]['steps'] if s['name'] == 'Choose the caches')
+        result = self.bash(step['run'], NAME=self.JOBS[job], GITHUB_ENV=str(out), GITHUB_EVENT_NAME=event,
+                           GITHUB_REF=ref, GITHUB_BASE_REF=base, GITHUB_RUN_ID='7', GITHUB_RUN_ATTEMPT='1')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        return dict(line.split('=', 1) for line in out.read_text().splitlines())
+
+    def test_the_branch_and_who_saves(self):
+        cases = [
+            ('push', 'refs/heads/main', '', 'main', 'true'),
+            ('push', 'refs/heads/v0.3', '', 'v0.3', 'true'),
+            ('push', 'refs/heads/v3.10', '', 'v3.10', 'true'),
+            ('pull_request', 'refs/pull/5/merge', 'main', 'main', 'false'),
+            ('pull_request', 'refs/pull/5/merge', 'v0.3', 'v0.3', 'false'),
+            # A stacked pull request.
+            ('pull_request', 'refs/pull/5/merge', 'fix-v0.3', 'main', 'false'),
+            ('push', 'refs/heads/v0.3-fix', '', 'main', 'false'),
+            ('push', 'refs/tags/v0.3.1', '', 'main', 'false'),
+            ('push', 'refs/tags/v0.3', '', 'main', 'false'),
+            ('workflow_dispatch', 'refs/heads/v0.3', '', 'v0.3', 'false'),
+            ('workflow_dispatch', 'refs/heads/main', '', 'main', 'false'),
+        ]
+        for job, name in self.JOBS.items():
+            for event, ref, base, branch, save in cases:
+                with self.subTest(job=job, event=event, ref=ref, base=base):
+                    self.assertEqual(self.choose(job, event, ref, base), {
+                        'SAVE_CACHES': save, 'CACHE_BRANCH': branch, 'COMPILER_CACHE_PREFIX': f'{name}-{branch}-',
+                        'COMPILER_CACHE_KEY': f'{name}-{branch}-7-1'})
+
+    def test_a_job_deletes_only_its_own_caches_of_its_own_branch(self):
+        branches = ('main', 'v0.3', 'v0.30', 'v0.4')
+        names = ('ccache-arch-dev', 'ccache-arch-clang-dev', 'nix-ccache-x86_64-linux', 'nix-ccache-aarch64-linux')
+        caches = [{'key': f'{name}-{branch}-{run}-1', 'ref': f'refs/heads/{branch}'}
+                  for name in names for branch in branches for run in (5, 6)]
+        caches += [{'key': f'{kind}-{pin}', 'ref': f'refs/heads/{branch}'}
+                   for kind in ('cpm', 'nix-deps-x86_64-linux', 'nix-deps-aarch64-linux')
+                   for branch in branches for pin in ('old', 'new')]
+        for number, cache in enumerate(caches):
+            cache.update(id=number, size_in_bytes=1)
+        expected = {
+            'Delete the dependency archives of older pins': lambda branch, name: {'cpm-old'},
+            'Delete the older compiler caches of the branch':
+                lambda branch, name: {f'{name}-{branch}-{run}-1' for run in (5, 6)},
+            'Delete the dependencies of older pins': lambda branch, name: {'nix-deps-x86_64-linux-old'},
+        }
+        ran = []
+        for job, name in self.JOBS.items():
+            for step in WORKFLOW['jobs'][job]['steps']:
+                if 'deleteActionsCacheById' not in step.get('with', {}).get('script', ''):
+                    continue
+                # Only main has the dependencies of the Nix job.
+                own = ('main',) if step['name'] == 'Delete the dependencies of older pins' else ('main', 'v0.3')
+                for branch in own:
+                    ref = f'refs/heads/{branch}'
+                    env = {**self.choose(job, 'push', ref), 'CPM_KEY': 'cpm-new', 'KEEP': 'nix-deps-x86_64-linux-new',
+                           'PREFIX': 'nix-deps-x86_64-linux-'}
+                    result = subprocess.run(['node', '-e', self.NODE], text=True, capture_output=True, timeout=60,
+                                            input=json.dumps([step['with']['script'], caches, ref]),
+                                            env={**os.environ, **env})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    deleted = {(caches[number]['ref'], caches[number]['key']) for number in json.loads(result.stdout)}
+                    with self.subTest(step=step['name'], job=job, branch=branch):
+                        self.assertEqual(deleted, {(ref, key) for key in expected[step['name']](branch, name)})
+                ran.append(step['name'])
+        self.assertEqual(sorted(ran), sorted([*expected, 'Delete the older compiler caches of the branch']))
 
 
 if __name__ == '__main__':
