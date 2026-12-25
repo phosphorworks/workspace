@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Checks the Claude Code plugins on every change to them: the guard's tests,
-# the tests of tools/pr-wait (which the pr-wait skill runs), the lock cases of tools/run-slot, the tests of tools/change and of tools/sync --pins, the tests of the download steps of cpp-ci.yml and of the pin file template, the shell scripts, and that every manifest and hooks file is valid JSON with
+# the tests of tools/pr-wait (which the pr-wait skill runs), the lock cases of tools/run-slot, the tests of tools/change and of tools/sync --pins, the tests of the download and compiler cache steps of cpp-ci.yml and of the pin file template, the shell scripts, and that every manifest and hooks file is valid JSON with
 # the plugins the marketplace lists.
 
 name: Plugins
@@ -47,7 +47,11 @@ jobs:
       - name: sync tests
         run: python3 -I tools/test_sync.py
 
-      - name: cpp-ci download tests
+      # The tests of the compiler cache compile with them.
+      - name: Install ccache and ninja
+        run: sudo apt-get update && sudo apt-get install -y ccache ninja-build
+
+      - name: cpp-ci tests
         run: python3 -I tools/test_cpp_ci.py
 
       - name: nested-phosphor tests

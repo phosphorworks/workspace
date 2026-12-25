@@ -4,7 +4,8 @@
 script, and of the downloads in the template of a pin file. Each test runs the text of the step from the workflow with
 bash, against a server on 127.0.0.1 that gives one planned answer to each request. Programs in front of PATH send the
 URL of CPM.cmake to that server and shorten the waits. The template runs with cmake -P, with the addresses, the hashes
-and the waits replaced in its text. It needs PyYAML, curl and cmake.
+and the waits replaced in its text. "Trim the compiler cache" runs on a small build with a real cache. The tests need
+PyYAML, curl, cmake, gcc, ninja and ccache.
 
   python3 -I tools/test_cpp_ci.py
 """
@@ -20,6 +21,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -347,6 +349,120 @@ class Retry(Steps):
 
     def test_three_failures_fail(self):
         self.assertEqual(self.run_retry(9), (1, ['-y a b'] * 3))
+
+
+@unittest.skipUnless(all(map(shutil.which, ('ccache', 'gcc', 'ninja'))), 'needs ccache, gcc and ninja')
+class TrimCache(Steps):
+    """The cache of main holds old.c, which the build does not have any more, and a.c. The build has a.c and b.c."""
+
+    def setUp(self):
+        super().setUp()
+        self.cache = self.tmp / 'cache'
+        self.env = {'CCACHE_DIR': str(self.cache), 'CCACHE_CONFIGPATH': str(self.tmp / 'none'), 'PRESET': 'dev'}
+        for name in ('old', 'a', 'b'):
+            (self.repo / f'{name}.c').write_text(f'int {name};\n')
+        for name in ('old', 'a'):
+            self.assertEqual(self.compile(name), 'miss')
+        hour = time.time() - 3600
+        for path in self.cache.rglob('*'):
+            if path.is_file():
+                os.utime(path, (hour, hour))
+        self.start()
+
+    def compile(self, name):
+        """Compile a file outside the build. Return if the cache had it."""
+        log = self.tmp / 'log'
+        log.unlink(missing_ok=True)
+        result = self.bash(f'ccache gcc -c {name}.c -o "$RUNNER_TEMP/{name}.o"', CCACHE_STATSLOG=str(log), **self.env)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        return 'miss' if 'cache_miss' in log.read_text() else 'hit'
+
+    def start(self, clock=0):
+        """What "Set up the compiler cache" writes, on a clock that is wrong by some seconds."""
+        uptime = int(float(Path('/proc/uptime').read_text().split()[0]))
+        (self.tmp / 'runner/ccache-start').write_text(f'{int(time.time()) + clock} {uptime}\n')
+
+    def build(self, *targets, directory='build'):
+        (self.repo / directory).mkdir()
+        (self.repo / directory / 'build.ninja').write_text(
+            'rule cc\n  command = cd .. && ccache gcc -c $src -o $dir/$out\n'
+            + ''.join(f'build {name}.o: cc ../{name}.c\n  src = {name}.c\n  dir = {directory}\n' for name in 'ab')
+            + 'build all: phony a.o b.o\ndefault all\n')
+        result = self.bash('ninja -C "$@"', 'bash', directory, *targets, **self.env)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def trim(self, outcome='success', **env):
+        result = self.bash(STEPS['Trim the compiler cache']['run'], BUILD_OUTCOME=outcome, **{**self.env, **env})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        return result.stdout
+
+    def check_keeps_all(self, message, **arguments):
+        self.assertIn(f'The cache keeps its older entries: {message}', self.trim(**arguments))
+        self.assertEqual([self.compile('old'), self.compile('a')], ['hit', 'hit'])
+
+    def test_a_full_build_keeps_what_it_used(self):
+        self.build()
+        self.assertRegex(self.trim(), r'The cache keeps only what the last \d+ seconds used\.')
+        self.assertEqual([self.compile(name) for name in ('a', 'b', 'old')], ['hit', 'hit', 'miss'])
+
+    def test_a_full_build_above_the_limit_is_cut_to_it(self):
+        # 40 entries of this run, 1.1 MB in all after the compression.
+        for number in range(40):
+            text = ''.join(hashlib.sha256(f'{number} {i}'.encode()).hexdigest() for i in range(800))
+            (self.repo / f'big{number}.c').write_text(f'char text{number}[] = "{text}";\n')
+            self.compile(f'big{number}')
+        self.build()
+        size = lambda: sum(path.stat().st_size for path in self.cache.rglob('*') if path.is_file())
+        self.assertGreater(size(), 800_000)
+        self.trim(CCACHE_MAXSIZE='500k')
+        self.assertLess(size(), 600_000)
+
+    def test_an_object_list_that_cannot_be_read_keeps_all(self):
+        self.build()
+        self.program('wc', 'exit 1')
+        self.check_keeps_all('the object files could not be checked')
+
+    def test_the_build_directory_of_another_preset(self):
+        self.build(directory='build-asan')
+        self.trim(PRESET='asan')
+        self.assertEqual([self.compile(name) for name in ('a', 'b', 'old')], ['hit', 'hit', 'miss'])
+
+    def test_a_build_that_failed_or_stopped_keeps_all(self):
+        self.build()
+        for outcome in ('failure', 'cancelled', 'skipped', ''):
+            self.check_keeps_all('the build did not succeed', outcome=outcome)
+
+    def test_a_build_of_one_target_keeps_all(self):
+        self.build('b.o')
+        self.check_keeps_all('1 object files were not built')
+
+    def test_no_build_directory_keeps_all(self):
+        self.check_keeps_all('ninja names no object files')
+
+    def test_a_clock_that_was_set_keeps_all(self):
+        self.build()
+        for clock in (-3600, 3600):
+            self.start(clock)
+            output = self.trim()
+            moved = re.search(r'keeps its older entries: the clock moved by (-?\d+) seconds', output)
+            self.assertTrue(moved, output)
+            self.assertAlmostEqual(int(moved[1]), -clock, delta=5)
+            self.assertEqual([self.compile('old'), self.compile('a')], ['hit', 'hit'])
+
+    def test_no_time_of_the_start_keeps_all(self):
+        self.build()
+        (self.tmp / 'runner/ccache-start').unlink()
+        self.check_keeps_all('the start of the run is not known')
+
+    def test_the_setup_writes_the_time_of_the_start(self):
+        (self.tmp / 'runner/ccache-start').unlink()
+        result = self.bash(STEPS['Set up the compiler cache']['run'], BUILD_JOBS='4', GITHUB_WORKSPACE=str(self.repo),
+                           GITHUB_ENV=str(self.tmp / 'env'))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('CCACHE_MAXSIZE=1500M\n', (self.tmp / 'env').read_text())
+        self.build()
+        self.trim()
+        self.assertEqual([self.compile('b'), self.compile('old')], ['hit', 'miss'])
 
 
 if __name__ == '__main__':
