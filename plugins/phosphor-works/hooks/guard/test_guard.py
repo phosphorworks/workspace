@@ -86,8 +86,66 @@ class SharedRules(Case):
         for c in ('cmake --install build --prefix /tmp/pz', 'DESTDIR=/tmp/stage cmake --install build',
                   'DESTDIR=/var/tmp/stage cmake --install build', 'make DESTDIR=/tmp/stage install',
                   'cmake -DCMAKE_INSTALL_PREFIX=/tmp/p -P build/cmake_install.cmake',
-                  'cmake --build build --parallel 6', 'make test', 'ninja -C build'):
+                  'run-slot cmake --build build --parallel 6', 'run-slot make test', 'run-slot ninja -C build'):
             self.allowed(c)
+
+    def test_run_slot(self):
+        M = self.msg('run_slot')
+        for c in ('cmake --build build', 'cmake --build --preset dev -j12', 'cmake --workflow --preset dev',
+                  'ctest', 'ctest --test-dir build --output-on-failure', 'ctest -V --test-dir build', 'ctest -R help',
+                  'ninja', 'ninja -C build', 'ninja -C build -t clean', 'ninja -C build -t recompact',
+                  'ninja -dexplain -C build',
+                  'make', 'make -j8', 'make test', 'gmake -C build', 'make -fnotice.mk', 'make -jn', 'make -Onone',
+                  'bash -c "cmake --build build"', "sh -c 'ctest --test-dir build'",
+                  "bash -c 'run-slot cmake --build build && ctest --test-dir build'",
+                  "run-slot bash -c 'cmake --build build' && ctest --test-dir build",
+                  'run-slot --status && cmake --build build',
+                  'run-slot --free 1 && cmake --build build',
+                  'DESTDIR=/tmp/s cmake --build build',
+                  'DESTDIR=/tmp/s cmake --build build --target install all',
+                  'DESTDIR=/tmp/stage cmake --build build --clean-first --target install',
+                  'DESTDIR=/tmp/s ninja -C build', 'DESTDIR=/tmp/s ninja -C build all install',
+                  'DESTDIR=/tmp/s make all', 'cmake --build build --target foo -- --help'):
+            self.blocked(c, M)
+        for c in ('workspace/tools/run-slot cmake --build --preset dev -j12',
+                  '../workspace/tools/run-slot cmake --workflow --preset dev',
+                  '/home/user/workspace/tools/run-slot ninja -C build',
+                  './tools/run-slot make -j8',
+                  'RUN_SLOT_HOLDER="aster: x" ../workspace/tools/run-slot --exclusive ctest --test-dir build',
+                  'timeout 60 tools/run-slot ctest --test-dir build',
+                  'tools/run-slot timeout 60 ctest --test-dir build',
+                  'env RUN_SLOT_HOLDER=x tools/run-slot cmake --build build',
+                  "run-slot bash -c 'cmake --build build && ctest --test-dir build'",
+                  "run-slot sh -c 'ninja -C build && ctest --test-dir build'",
+                  'run-slot bash -c \'bash -c "cmake --build build"\'',
+                  'run-slot', 'run-slot -h', 'run-slot --status', 'run-slot --status --json',
+                  'run-slot --free=1', 'workspace/tools/run-slot --free 1',
+                  'workspace/tools/run-slot --free 1 --pid 123', 'workspace/tools/run-slot --help',
+                  'cmake --preset dev', 'cmake -B build -S .', 'cmake --version', 'cmake -P script.cmake',
+                  'cmake --build --help', 'cmake --build --list-presets', 'cmake --workflow --list-presets',
+                  'ctest -N', 'ctest --test-dir build -N', 'ctest --show-only', 'ctest --show-only=json-v1',
+                  'ctest --list-presets', 'ctest --help', 'ctest --version',
+                  'ninja --version', 'ninja --help', 'ninja -h', 'ninja -n', 'ninja -nj4', 'ninja -C build -n',
+                  'ninja -C build -vn', 'ninja --dry-run', 'ninja -t list', 'ninja -tlist',
+                  'ninja -vtcompdb-targets', 'ninja -C build -t targets', 'ninja -C build -t query foo',
+                  'ninja -C build -t compdb',
+                  'make -n', 'make -nj4', 'make -C build -n', 'make --dry-run', 'make -q', 'make --help', 'make -h',
+                  'make --version', 'make -sn', 'gmake -n',
+                  'DESTDIR=/tmp/stage cmake --build build --target install',
+                  'DESTDIR=/tmp/stage cmake --build build -t install/fast -j4',
+                  'DESTDIR=/tmp/stage ninja -C build install',
+                  'DESTDIR=/tmp/stage ninja -vC build install',
+                  'make -j 8 DESTDIR=/tmp/stage install',
+                  'DESTDIR=/tmp/stage make -sC build install',
+                  'DESTDIR=/tmp/stage make -sj 8 install'):
+            self.allowed(c)
+        # Precedence: install, sudo and git rules still fire before or inside run-slot
+        for c in ('run-slot cmake --install build', 'cmake --build build --target install',
+                  'run-slot cmake --build build --target install', "run-slot bash -c 'cmake --install build'"):
+            self.blocked(c, self.msg('install'))
+        for c in ('run-slot sudo make', 'sudo run-slot --status'):
+            self.blocked(c, self.msg('sudo'))
+        self.blocked('run-slot git push --force origin feat', self.msg('push'))
 
     def test_uninstall_always_blocked(self):  # decision 2
         for c in ('make uninstall', 'DESTDIR=/tmp/s make uninstall', 'ninja uninstall',
@@ -345,7 +403,8 @@ class PlasmaZones(Case):
     repo = plasmazones
 
     def test_install(self):
-        for c in ('make post-install', 'DESTDIR=/tmp/stage make post-install', 'make uninstall'):
+        for c in ('make post-install', 'run-slot make post-install', 'DESTDIR=/tmp/stage make post-install',
+                  'make uninstall'):
             self.blocked(c, self.msg('install'))
         self.assertIn('PlasmaZones', self.msg('install'))
         self.assertNotIn('moon', self.msg('install'))
@@ -599,7 +658,7 @@ class SharedMainCheckouts(unittest.TestCase):
                         f'cd {wt} || exit 1; git commit -m x',
                         f'cd {wt} || exit; git add a.txt\ngit commit -m x',
                         f'cd {wt} && git status --short | head -5 && git commit -m x',
-                        f'cd {wt} && make 2>&1 | tail -3 && git add a.txt && git commit -m x',
+                        f'cd {wt} && workspace/tools/run-slot make 2>&1 | tail -3 && git add a.txt && git commit -m x',
                         f'cd {wt} && git diff --stat |& tail -1 && git commit -m x',
                         f'H={scratch}; git -C $H/repo commit -m x'):
             self.assertIsNone(self.g.bash(allowed, app), allowed)
@@ -701,7 +760,8 @@ class Workspace(Case):
         self.blocked('afterglow mux ls', afterglow.MSG_MUX)
         self.blocked('afterglow', afterglow.MSG_LAUNCH)
         self.allowed('afterglow ctl list-panes', tool=afterglow.MCP_RUN)
-        self.allowed('cmake --workflow --preset dev')
+        self.blocked('cmake --workflow --preset dev', self.msg('run_slot'))
+        self.allowed('workspace/tools/run-slot cmake --workflow --preset dev')
         self.assertIsNone(self.guard().edit(os.path.join(os.path.dirname(self.root), 'PlasmaZones', 'x.cpp')))
 
 

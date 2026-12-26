@@ -15,7 +15,7 @@ nothing is special inside single quotes. The rest is split into simple commands 
 backquotes outside quotes, and each one is tokenized with its quotes removed. The commands in $(...) and
 backquotes are read too, nested ones included, and so is the script of `bash -c` (also `bash -lc`), `sh -c`,
 `zsh -c`, `dash -c` and `eval`. The words in front of a command (VAR=value, env, timeout, nice, nohup, sudo,
-systemd-run...) are skipped, and the variables that they set are kept for the rules that look at the environment.
+systemd-run, run-slot...) are skipped, and the variables that they set are kept for the rules that look at the environment.
 A nested shell inherits the variables and wrappers of the command that starts it. One shape of cd moves the git
 checks to its directory, `cd DIR && ...`. DIR is written out, or built from variables that the line set earlier.
 Every other cd keeps the directories before it too (see Guard.track_places).
@@ -36,7 +36,8 @@ SEPARATORS = ';&|()\n`'
 # Words that run the command after them: skipped, with their options, to find the command itself
 WRAPPERS = set(
     'then do else elif if while until ! { } time nohup env exec command builtin xargs timeout nice ionice stdbuf '
-    'setsid unbuffer systemd-run dbus-run-session sudo doas pkexec run0 valgrind heaptrack strace ltrace catchsegv'
+    'setsid unbuffer systemd-run dbus-run-session run-slot sudo doas pkexec run0 valgrind heaptrack strace ltrace '
+    'catchsegv'
     .split()
 )
 # Wrapper options that take the next word as their value
@@ -55,6 +56,17 @@ WRAPPER_VALUES = {
     'strace': {'-o', '-e', '-p', '-s', '-u', '-E', '--output', '--trace', '--string-limit', '--user', '--env'},
     'ltrace': {'-o', '-e', '-p', '-s', '-u', '--output'},
 }
+# Standalone run-slot flags that manage slots instead of wrapping a command
+RUN_SLOT_STANDALONE = {'--status', '--free', '--help', '-h'}
+# Query subtools of `ninja -t`: they read the build graph and run no build commands
+NINJA_QUERY_TOOLS = {'list', 'commands', 'inputs', 'multi-inputs', 'deps', 'missingdeps',
+                     'graph', 'query', 'targets', 'compdb', 'compdb-targets', 'rules'}
+NINJA_VALUE_OPTS = {'-C', '-f', '-j', '-k', '-l', '-d', '-w'}
+MAKE_VALUE_OPTS = {'-C', '--directory', '-E', '--eval', '-f', '--file', '--makefile',
+                   '-I', '--include-dir', '-o', '--old-file', '--assume-old',
+                   '-W', '--what-if', '--new-file', '--assume-new'}
+MAKE_OPTIONAL_NUM_OPTS = {'-j', '--jobs', '-l', '--load-average', '--max-load'}
+MAKE_DRY_LONG = {'--help', '--version', '--dry-run', '--just-print', '--recon', '--question'}
 # Debuggers that start the program after these words: gdb --args PROGRAM, lldb -- PROGRAM, rr record PROGRAM
 DEBUGGER_STARTS = {'gdb': '--args', 'lldb': '--', 'rr': 'record'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash'}
@@ -259,6 +271,9 @@ def split_wrappers(words):
                 chdirs.append('$')  # git then runs elsewhere
             i += 1
         elif name in WRAPPERS:
+            if name == 'run-slot' and (i + 1 == len(words) or words[i + 1] in RUN_SLOT_STANDALONE
+                                       or words[i + 1].startswith('--free=')):
+                return Command(env, wrappers, chdirs, name, words[i + 1 :])
             wrappers.append(name)
             values = WRAPPER_VALUES.get(name, set())
             i += 1
@@ -508,6 +523,9 @@ MESSAGES = {
     'install': ('Never install or uninstall the build (cmake --install, the install or uninstall target, '
                 'cmake_install.cmake). The user installs it. Only an install into a temporary directory '
                 '(--prefix /tmp/... or DESTDIR=/tmp/... on the command itself) is allowed.'),
+    'run_slot': ('Run every build and test through workspace/tools/run-slot. It acquires one of the build slots and '
+                 'enforces the 15G memory cap. Prefix the command with workspace/tools/run-slot, or wrap a shell '
+                 'command with workspace/tools/run-slot bash -c "...". For a measurement, pass --exclusive.'),
     'main_checkout': ('{top} is the main checkout of {name}. Every session shares it, so it stays on main and no '
                       'session changes it. Work in a worktree of your own: workspace/tools/change start NAME {name} '
                       '(then tools/change path NAME), or git -C {top} worktree add ../.worktrees/NAME/{name} -b NAME '
@@ -578,6 +596,10 @@ class Scope:
         self.places, self.state, self.env, self.wrappers = places, dict(state or {}), list(env), list(wrappers)
         self.variables, self.line = dict(variables or {}), line
         self.chain, self.after_exit, self.compound, self.readonly = None, False, False, set()
+
+    @property
+    def in_run_slot(self):
+        return 'run-slot' in self.wrappers
 
 
 class Guard:
@@ -809,7 +831,11 @@ class Guard:
         if word == 'gh' and self.unlabeled_workspace_issue(args, scope.places):
             return self.message('issue_labels')
         check = getattr(self.repo, 'check', None)
-        return check(cmd, self, scope) if check else None
+        if check and (message := check(cmd, self, scope)):
+            return message
+        if self.is_unslotted_build(cmd, scope):
+            return self.message('run_slot')
+        return None
 
     def unlabeled_workspace_issue(self, args, places):
         """Whether gh issue create makes a workspace issue without a repo label and a type label. The target is -R
@@ -871,6 +897,106 @@ class Guard:
             if 'uninstall' in args:
                 return True
             return any(INSTALL_TARGET.match(a) for a in args) and not self.temporary_destination(cmd)
+        return False
+
+    def is_unslotted_build(self, cmd, scope):
+        """Whether the command runs a build or test outside workspace/tools/run-slot."""
+        if 'run-slot' in cmd.wrappers or scope.in_run_slot:
+            return False
+        word, args = cmd.word, cmd.args
+        if word == 'cmake':
+            before_dd = args[: args.index('--')] if '--' in args else args
+            if '--build' not in before_dd and '--workflow' not in before_dd:
+                return False
+            if any(a in ('-h', '--help', '--version', '--list-presets') or a.startswith('--list-presets=')
+                   for a in before_dd):
+                return False
+            if ('--build' in before_dd and '--workflow' not in before_dd and '--clean-first' not in before_dd
+                    and self.temporary_destination(cmd)):
+                targets, k = [], 0
+                while k < len(before_dd):
+                    a = before_dd[k]
+                    if a in ('--target', '-t'):
+                        k += 1
+                        while k < len(before_dd) and not before_dd[k].startswith('-'):
+                            targets.append(before_dd[k])
+                            k += 1
+                        continue
+                    if a.startswith('--target='):
+                        targets.append(a.split('=', 1)[1])
+                    k += 1
+                if targets and all(INSTALL_TARGET.match(t) for t in targets):
+                    return False
+            return True
+        if word == 'ctest':
+            return not any(a in ('-h', '--help', '--version', '-N', '--show-only', '--list-presets')
+                           or a.startswith(('--show-only=', '--list-presets=')) for a in args)
+        if word == 'ninja':
+            targets, k = [], 0
+            while k < len(args):
+                a = args[k]
+                if a == '--':
+                    targets += args[k + 1 :]
+                    break
+                if a in ('-h', '--help', '--version', '--dry-run'):
+                    return False
+                if a == '-t':
+                    return (args[k + 1] if k + 1 < len(args) else '') not in NINJA_QUERY_TOOLS
+                if a.startswith('-t') and len(a) > 2:
+                    return a[2:] not in NINJA_QUERY_TOOLS
+                if a in NINJA_VALUE_OPTS:
+                    k += 2
+                    continue
+                if a.startswith('-') and not a.startswith('--') and a != '-':
+                    flags = a[1:]
+                    for idx, ch in enumerate(flags):
+                        if ch == 't':
+                            tool = flags[idx + 1 :] or (args[k + 1] if k + 1 < len(args) else '')
+                            return tool not in NINJA_QUERY_TOOLS
+                        if ch in 'Cfjkldw':
+                            if idx == len(flags) - 1:
+                                k += 1
+                            break
+                        if ch in ('h', 'n'):
+                            return False
+                elif not a.startswith('-'):
+                    targets.append(a)
+                k += 1
+            return not (targets and all(INSTALL_TARGET.match(t) for t in targets) and self.temporary_destination(cmd))
+        if word in ('make', 'gmake'):
+            targets, k = [], 0
+            while k < len(args):
+                a = args[k]
+                if a == '--':
+                    targets += [t for t in args[k + 1 :] if '=' not in t]
+                    break
+                if a in MAKE_DRY_LONG:
+                    return False
+                if a in MAKE_VALUE_OPTS:
+                    k += 2
+                    continue
+                if a in MAKE_OPTIONAL_NUM_OPTS:
+                    k += 2 if k + 1 < len(args) and re.fullmatch(r'[\d.]+', args[k + 1]) else 1
+                    continue
+                if a.startswith('-') and not a.startswith('--') and a != '-':
+                    flags = a[1:]
+                    for idx, ch in enumerate(flags):
+                        if ch in 'CEfIoW':
+                            if idx == len(flags) - 1:
+                                k += 1
+                            break
+                        if ch in 'jl':
+                            if idx == len(flags) - 1 and k + 1 < len(args) and re.fullmatch(r'[\d.]+', args[k + 1]):
+                                k += 1
+                            break
+                        if ch == 'O':
+                            break
+                        if ch in 'hvnq':
+                            return False
+                elif not a.startswith('-') and '=' not in a:
+                    targets.append(a)
+                k += 1
+            return not (targets and all(INSTALL_TARGET.match(t) for t in targets) and self.temporary_destination(cmd))
         return False
 
     def check_git(self, args, places, scope=None):
