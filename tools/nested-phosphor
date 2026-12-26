@@ -20,7 +20,7 @@ whose /proc start time matches. The programs of a session do not reach the light
 their /dev has no I2C, DisplayPort AUX or HID node, and their /sys is read-only and lists no backlight or LED.
 
 Phosphor runs with --test-mode (capture and dump) unless start gets --no-test-mode. In test mode it gets
---session-bus too, so it publishes its placement API on the private session bus, where Lambent reads it.
+--session-bus too, so a screen reader on the private session bus can read it.
 --no-session-bus omits that option, for a Phosphor that does not have it. Phosphor loads the Vulkan validation
 layers only when start gets --vulkan-validation.
 
@@ -1324,9 +1324,9 @@ def build_compositor_command(
 ) -> list[str]:
     """The Phosphor command line of a session.
 
-    Test mode gives the capture and dump IPC only. With session_bus, Phosphor in test mode also publishes the
-    placement API on its session bus. The Vulkan validation layers cost a large part of the compositor's CPU time,
-    so they load only when vulkan_validation is set.
+    Test mode gives the capture and dump IPC only. With session_bus, a screen reader on its session bus can
+    also read Phosphor in test mode. The Vulkan validation layers cost a large part of the compositor's CPU time, so
+    they load only when vulkan_validation is set.
     """
     cmd = [str(phosphor_bin), f"--backend={backend}", "--print-socket", "--print-ipc-socket"]
     if test_mode:
@@ -3194,7 +3194,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument(
         "--no-session-bus",
         action="store_true",
-        help="omit --session-bus, so a Phosphor in test mode publishes no placement API (for a Phosphor from before "
+        help="omit --session-bus, so a screen reader cannot read Phosphor in test mode (for a Phosphor from before "
         "2026-12-20, which does not have the option)",
     )
     p_start.add_argument(
