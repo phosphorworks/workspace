@@ -55,7 +55,9 @@
                 "WORKSPACE_BUILD_Lambent": "OFF",
                 "WORKSPACE_BUILD_Afterglow": "OFF",
                 "WORKSPACE_BUILD_Facet": "OFF",
-                "WORKSPACE_BUILD_Phosphor": "OFF"
+                "WORKSPACE_BUILD_Phosphor": "OFF",
+                "WORKSPACE_BUILD_Lumen": "OFF",
+                "WORKSPACE_BUILD_Mullion": "OFF"
             }
         },
         {
@@ -101,6 +103,17 @@
             "name": "phosphor-asan",
             "displayName": "Phosphor alone: ASan and UBSan",
             "inherits": ["phosphor", "sanitizers"]
+        },
+        {
+            "name": "mullion",
+            "displayName": "Mullion alone, against the sibling libraries: Debug",
+            "inherits": "one-app",
+            "cacheVariables": { "WORKSPACE_BUILD_Mullion": "ON" }
+        },
+        {
+            "name": "mullion-asan",
+            "displayName": "Mullion alone: ASan and UBSan",
+            "inherits": ["mullion", "sanitizers"]
         }
     ],
     "buildPresets": [
@@ -116,7 +129,9 @@
         { "name": "afterglow", "inherits": "base", "configurePreset": "afterglow" },
         { "name": "afterglow-asan", "inherits": "base", "configurePreset": "afterglow-asan" },
         { "name": "phosphor", "inherits": "base", "configurePreset": "phosphor" },
-        { "name": "phosphor-asan", "inherits": "base", "configurePreset": "phosphor-asan" }
+        { "name": "phosphor-asan", "inherits": "base", "configurePreset": "phosphor-asan" },
+        { "name": "mullion", "inherits": "base", "configurePreset": "mullion" },
+        { "name": "mullion-asan", "inherits": "base", "configurePreset": "mullion-asan" }
     ],
     "workflowPresets": [
         {
@@ -194,6 +209,20 @@
             "steps": [
                 { "type": "configure", "name": "phosphor-asan" },
                 { "type": "build", "name": "phosphor-asan" }
+            ]
+        },
+        {
+            "name": "mullion",
+            "steps": [
+                { "type": "configure", "name": "mullion" },
+                { "type": "build", "name": "mullion" }
+            ]
+        },
+        {
+            "name": "mullion-asan",
+            "steps": [
+                { "type": "configure", "name": "mullion-asan" },
+                { "type": "build", "name": "mullion-asan" }
             ]
         }
     ]
