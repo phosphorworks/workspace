@@ -54,6 +54,10 @@ repositories:
     type: git
     url: git@github.com:phosphorworks/Lumen.git
     version: main
+  Mullion:
+    type: git
+    url: git@github.com:phosphorworks/Mullion.git
+    version: main
   # In the manifest, not in the superbuild
   branding:
     type: git
