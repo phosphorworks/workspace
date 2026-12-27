@@ -161,7 +161,7 @@ jobs:
       - name: Restore the dependency archives
         id: cpm-restore
         if: steps.build.outputs.build == 'true'
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         with:
           path: workspace/.cache/cpm
           key: cpm-${{ hashFiles('*/cmake/*Dependencies.cmake') }}
@@ -185,7 +185,7 @@ jobs:
       - name: Restore the compiler cache
         id: ccache-restore
         if: steps.build.outputs.build == 'true'
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         with:
           path: .ccache
           key: ${{ env.COMPILER_CACHE_KEY }}
@@ -201,7 +201,7 @@ jobs:
       # Then the archives of older pins go.
       - name: Save the dependency archives
         if: env.SAVE_CACHES == 'true' && steps.cpm-restore.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@v6
         with:
           path: workspace/.cache/cpm
           key: ${{ steps.cpm-restore.outputs.cache-primary-key }}
@@ -258,7 +258,7 @@ jobs:
 
       - name: Save the compiler cache
         if: always() && env.SAVE_CACHES == 'true' && steps.ccache-restore.outcome == 'success'
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@v6
         with:
           path: .ccache
           key: ${{ env.COMPILER_CACHE_KEY }}
