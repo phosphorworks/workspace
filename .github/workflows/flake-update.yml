@@ -38,6 +38,7 @@ jobs:
           - Afterglow
           - Lambent
           - Phosphor
+          - Lanthorn
           - phosphor-libs
           - phosphor-engine-libs
           - phosphor-shell-libs
