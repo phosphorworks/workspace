@@ -52,9 +52,10 @@ cmake --workflow --preset lambent       # build-lambent/
 cmake --workflow --preset afterglow     # build-afterglow/
 cmake --workflow --preset phosphor      # build-phosphor/
 cmake --workflow --preset mullion       # build-mullion/
+cmake --workflow --preset lanthorn      # build-lanthorn/
 ```
 
-Each of these presets has an ASan and UBSan twin: `plasmazones-asan`, `lambent-asan`, `afterglow-asan`, `phosphor-asan`, `mullion-asan`.
+Each of these presets has an ASan and UBSan twin: `plasmazones-asan`, `lambent-asan`, `afterglow-asan`, `phosphor-asan`, `mullion-asan`, `lanthorn-asan`.
 
 | Preset | Build |
 | --- | --- |
@@ -80,7 +81,7 @@ asks for a library adds it. CPM prints one "version overridden" warning for each
 `branding` stays at the release that each app pins, because the apps need the icon trees of its release archive.
 
 To turn an app off, give `-DWORKSPACE_BUILD_<App>=OFF` (`PlasmaZones`, `Lambent`, `Afterglow`, `Facet`,
-`Phosphor`, `Lumen`, `Mullion`). The superbuild skips an app whose checkout has no `CMakeLists.txt`.
+`Phosphor`, `Lumen`, `Mullion`, `Lanthorn`). The superbuild skips an app whose checkout has no `CMakeLists.txt`.
 
 `compile_commands.json` at the root of this repository covers each repository, for clangd and Qt Creator.
 
