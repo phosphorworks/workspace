@@ -6,7 +6,8 @@
       "repos": ["PlasmaZones", "Afterglow", "Lambent", "Facet", "Phosphor", "phosphor-libs", "phosphor-engine-libs",
                 "phosphor-shell-libs", "phosphor-components", "phosphor-bots",
                 "Lumen", "Stria",
-                "Mullion"]
+                "Mullion",
+                "Lanthorn"]
     },
     {
       "path": ".editorconfig",
@@ -46,7 +47,8 @@
     "phosphor-bots": {},
     "Lumen": {},
     "Stria": {},
-    "Mullion": {}
+    "Mullion": {},
+    "Lanthorn": {}
   },
   "lefthook": "all",
   "claude": "all",
@@ -67,7 +69,8 @@
     "afterglow-packages": "other",
     "afterglow-agent-fleet": "other",
     "Stria": "app",
-    "Mullion": "app"
+    "Mullion": "app",
+    "Lanthorn": "app"
   },
   "contributing": {
     "common": [["The configuration files, such as `.editorconfig` and `lefthook.yml`", "CC0-1.0"]],
@@ -167,7 +170,8 @@
         "parts": [["The compiler, its tests, its tools and its documentation", "GPL-3.0-or-later"]],
         "texts": "`LICENSES/`"
       },
-      "Mullion": "app"
+      "Mullion": "app",
+      "Lanthorn": "app"
     }
   },
   "ref": "v13",

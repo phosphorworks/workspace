@@ -57,7 +57,8 @@
                 "WORKSPACE_BUILD_Facet": "OFF",
                 "WORKSPACE_BUILD_Phosphor": "OFF",
                 "WORKSPACE_BUILD_Lumen": "OFF",
-                "WORKSPACE_BUILD_Mullion": "OFF"
+                "WORKSPACE_BUILD_Mullion": "OFF",
+                "WORKSPACE_BUILD_Lanthorn": "OFF"
             }
         },
         {
@@ -114,6 +115,17 @@
             "name": "mullion-asan",
             "displayName": "Mullion alone: ASan and UBSan",
             "inherits": ["mullion", "sanitizers"]
+        },
+        {
+            "name": "lanthorn",
+            "displayName": "Lanthorn alone, against the sibling libraries: Debug",
+            "inherits": "one-app",
+            "cacheVariables": { "WORKSPACE_BUILD_Lanthorn": "ON" }
+        },
+        {
+            "name": "lanthorn-asan",
+            "displayName": "Lanthorn alone: ASan and UBSan",
+            "inherits": ["lanthorn", "sanitizers"]
         }
     ],
     "buildPresets": [
@@ -131,7 +143,9 @@
         { "name": "phosphor", "inherits": "base", "configurePreset": "phosphor" },
         { "name": "phosphor-asan", "inherits": "base", "configurePreset": "phosphor-asan" },
         { "name": "mullion", "inherits": "base", "configurePreset": "mullion" },
-        { "name": "mullion-asan", "inherits": "base", "configurePreset": "mullion-asan" }
+        { "name": "mullion-asan", "inherits": "base", "configurePreset": "mullion-asan" },
+        { "name": "lanthorn", "inherits": "base", "configurePreset": "lanthorn" },
+        { "name": "lanthorn-asan", "inherits": "base", "configurePreset": "lanthorn-asan" }
     ],
     "workflowPresets": [
         {
@@ -223,6 +237,20 @@
             "steps": [
                 { "type": "configure", "name": "mullion-asan" },
                 { "type": "build", "name": "mullion-asan" }
+            ]
+        },
+        {
+            "name": "lanthorn",
+            "steps": [
+                { "type": "configure", "name": "lanthorn" },
+                { "type": "build", "name": "lanthorn" }
+            ]
+        },
+        {
+            "name": "lanthorn-asan",
+            "steps": [
+                { "type": "configure", "name": "lanthorn-asan" },
+                { "type": "build", "name": "lanthorn-asan" }
             ]
         }
     ]
