@@ -2938,7 +2938,7 @@ def cmd_capture(args: argparse.Namespace, ctx: RepoContext) -> int:
         "call",
         "test.capture",
         "--arg",
-        f"outputName={args.output_name or ''}",
+        f"output={args.output_name or ''}",
         "--arg",
         f"pngPath={staged}",
     ]
