@@ -90,10 +90,11 @@ list(APPEND CMAKE_MODULE_PATH ${ECM_MODULE_PATH})
 set(QT_MAJOR_VERSION 6)
 include(KDEInstallDirs)
 
-# Apps, in this order. PlasmaZones adds phosphor-libs, phosphor-engine-libs and
-# phosphor-components, Lambent adds phosphor-shell-libs. An app with no
-# CMakeLists.txt yet (an empty repo) is skipped.
-set(WORKSPACE_APPS PlasmaZones Lambent Afterglow Facet Phosphor Lumen Mullion Lanthorn)
+# Apps, in this order. PlasmaZones and Facet add phosphor-libs,
+# phosphor-engine-libs and full phosphor-components (with shared QML modules)
+# before Lambent adds phosphor-shell-libs and only phosphor-design. An app with
+# no CMakeLists.txt yet (an empty repo) is skipped.
+set(WORKSPACE_APPS PlasmaZones Facet Lambent Afterglow Phosphor Lumen Mullion Lanthorn)
 set(WORKSPACE_BUILT_APPS "")
 # The first app adds phosphor-libs, before Afterglow can ask for the package
 # installer that only Afterglow links. It needs libarchive.
