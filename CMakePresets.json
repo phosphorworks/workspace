@@ -95,6 +95,17 @@
             "inherits": ["afterglow", "sanitizers"]
         },
         {
+            "name": "facet",
+            "displayName": "Facet alone, against the sibling libraries: Debug",
+            "inherits": "one-app",
+            "cacheVariables": { "WORKSPACE_BUILD_Facet": "ON" }
+        },
+        {
+            "name": "facet-asan",
+            "displayName": "Facet alone: ASan and UBSan",
+            "inherits": ["facet", "sanitizers"]
+        },
+        {
             "name": "phosphor",
             "displayName": "Phosphor alone, against the sibling libraries: Debug",
             "inherits": "one-app",
@@ -140,6 +151,8 @@
         { "name": "lambent-asan", "inherits": "base", "configurePreset": "lambent-asan" },
         { "name": "afterglow", "inherits": "base", "configurePreset": "afterglow" },
         { "name": "afterglow-asan", "inherits": "base", "configurePreset": "afterglow-asan" },
+        { "name": "facet", "inherits": "base", "configurePreset": "facet" },
+        { "name": "facet-asan", "inherits": "base", "configurePreset": "facet-asan" },
         { "name": "phosphor", "inherits": "base", "configurePreset": "phosphor" },
         { "name": "phosphor-asan", "inherits": "base", "configurePreset": "phosphor-asan" },
         { "name": "mullion", "inherits": "base", "configurePreset": "mullion" },
@@ -209,6 +222,20 @@
             "steps": [
                 { "type": "configure", "name": "afterglow-asan" },
                 { "type": "build", "name": "afterglow-asan" }
+            ]
+        },
+        {
+            "name": "facet",
+            "steps": [
+                { "type": "configure", "name": "facet" },
+                { "type": "build", "name": "facet" }
+            ]
+        },
+        {
+            "name": "facet-asan",
+            "steps": [
+                { "type": "configure", "name": "facet-asan" },
+                { "type": "build", "name": "facet-asan" }
             ]
         },
         {

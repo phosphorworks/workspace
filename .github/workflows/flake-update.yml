@@ -37,6 +37,7 @@ jobs:
           - PlasmaZones
           - Afterglow
           - Lambent
+          - Facet
           - Phosphor
           - Lanthorn
           - phosphor-libs
