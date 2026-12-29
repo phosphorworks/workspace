@@ -27,16 +27,22 @@ from pathlib import Path
 
 # Case-insensitive: the app names, in every spelling seen (PlasmaZones,
 # plasma-zones, plasma_zones, plasmazoned), and the programs named after
-# them. "facet", "aglow" and "kzones" start a word, so "surfaceT",
-# "SurfaceTheme" and "checkZoneSelector" do not match. "kzones" is a whole word, so "checkZoneSelector" and
-# "kZoneSelectorKeys" do not match.
-NAMES = re.compile(r'plasma[-_ ]?zone|(?<![a-z])facet|afterglow|(?<![a-z])aglow|lambent|(?<![a-z])kzones(?![a-z])', re.IGNORECASE)
+# them. "facet", "aglow", "mullion" and "lanthorn" start a word, so "surfaceT"
+# and "SurfaceTheme" do not match. "kzones", "stria" and "lumen" are whole
+# words, so "checkZoneSelector", "kZoneSelectorKeys", "industrial", "isTrial",
+# "striated" and "lumens" do not match.
+NAMES = re.compile(
+    r'plasma[-_ ]?zone|(?<![a-z])facet|afterglow|(?<![a-z])aglow|lambent|(?<![a-z])kzones(?![a-z])'
+    r'|(?<![a-z])mullion|(?<![a-z])lanthorn|(?<![a-z])stria(?![a-z])|(?<![a-z])lumen(?![a-z])',
+    re.IGNORECASE,
+)
 
 # Case-sensitive: the abbreviation of an app as the prefix of a name, at the
 # start of a word or after an underscore (PZ_FINALIZE_COLOR, pz_rand,
-# pzFinalizeColor, test_pzState). "pz" inside a word ("topz", "Gpz") does not
-# match, and "PZ" alone or "pzip" do not either.
-PREFIXES = re.compile(r'(?<![A-Za-z0-9])(?:PZ_|pz_|pz[A-Z]|Pz[A-Z])')
+# pzFinalizeColor, test_pzState), and CamelCase identifiers prefixed with
+# Lumen or Stria (LumenPlayer, StriaCompiler). "pz" inside a word ("topz",
+# "Gpz") does not match, and "PZ" alone, "pzip" or "isTrial" do not either.
+PREFIXES = re.compile(r'(?<![A-Za-z0-9])(?:PZ_|pz_|pz[A-Z]|Pz[A-Z]|Lumen[A-Z]|lumen[A-Z]|Stria[A-Z]|stria[A-Z])')
 
 SELF = 'tools/check-app-names.py'
 RELEASE_HEADING = re.compile(r'^## \[\d')
@@ -94,6 +100,20 @@ def selftest():
         ('a.md', 'afterglow ctl and aglow-mux', 1),
         ('a.md', 'lambentctl', 1),
         ('a.md', 'KZones scripts', 1),
+        ('a.md', 'the Mullion layout editor', 1),
+        ('a.cpp', 'mullionctl', 1),
+        ('a.md', 'Lanthorn greeter', 1),
+        ('a.cpp', 'lanthorn-core', 1),
+        ('a.md', 'the Stria compiler', 1),
+        ('a.cmake', 'STRIA_INSTALL_BOOTSTRAP', 1),
+        ('a.cpp', 'StriaCompiler compiler;', 1),
+        ('a.md', 'the Lumen player', 1),
+        ('a.cpp', 'lumen-core', 1),
+        ('a.cpp', 'LumenPlayer player;', 1),
+        ('a.txt', 'commercial, industrial or non-consumer uses', 0),
+        ('a.cpp', 'const bool isTrial = !isTrial;', 0),
+        ('a.md', 'striated pattern with striation', 0),
+        ('a.md', 'display brightness of 500 lumens and luminance', 0),
         ('a.h', 'template<typename SurfaceT>', 0),
         ('a.h', 'SurfaceTheme surfaceFacets', 0),
         ('a.h', 'decorationPopupZoneSelectorPath()', 0),
