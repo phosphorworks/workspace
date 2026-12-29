@@ -1570,7 +1570,7 @@ class NestedPhosphorUnitTests(unittest.TestCase):
             self.assertEqual((session_dir / "runtime" / "bin" / "lambentctl").read_text().splitlines(), [
                 "#!/bin/sh",
                 "export LD_LIBRARY_PATH=/opt/phosphor-works/workspace/build-lambent/_deps/phosphor-libs-build/libs/ipc:"
-                "/opt/phosphor-works/workspace/build-lambent/_deps/phosphor-libs-build/libs/deep",
+                '/opt/phosphor-works/workspace/build-lambent/_deps/phosphor-libs-build/libs/deep"${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"',
                 'exec /opt/phosphor-works/workspace/build-lambent/bin/lambentctl "$@"',
             ])
             # A lambentctl that the sandbox must not show gives a warning and no launcher, and no error.
@@ -2313,6 +2313,1007 @@ class NestedPhosphorLifecycleTests(unittest.TestCase):
             for rec in alive:  # the test stops what stop left, before it fails
                 np.stop_recorded_process({**rec, "group": True}, timeout=0.2)
             self.assertEqual([rec["name"] for rec in alive], [])
+
+
+class NestedPhosphorFullDETests(unittest.TestCase):
+    def test_full_de_suite_app_layouts_and_afterglow_ctl(self) -> None:
+        """mullion, lanthorn, and aglow-mux resolve across standalone and superbuild layouts. ctl supports afterglow."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = np.RepoContext(workspace_dir=root / "workspace", suite_root=root, change_set=None)
+
+            self.assertIn("mullion", np.SUITE_NAMES)
+            self.assertIn("lanthorn", np.SUITE_NAMES)
+
+            # Mullion standalone layout (mullion/mullion) vs superbuild (bin/mullion).
+            mul_old = write_executable(root / "Mullion" / "build" / "mullion" / "mullion", "#!/bin/sh\n")
+            mul_new = write_executable(root / "workspace" / "build" / "bin" / "mullion", "#!/bin/sh\n")
+            os.utime(mul_old, (mul_new.stat().st_mtime - 100, mul_new.stat().st_mtime - 100))
+            self.assertEqual(np.choose_suite_binary("mullion", ctx).path, mul_new.resolve())
+
+            # Lanthorn standalone layout (lanthorn/lanthorn).
+            lan = write_executable(root / "Lanthorn" / "build" / "lanthorn" / "lanthorn", "#!/bin/sh\n")
+            self.assertEqual(np.choose_suite_binary("lanthorn", ctx).path, lan.resolve())
+
+            # Afterglow without aglow-mux still counts (safe for aglow-only builds), and aglow-mux resolves beside it.
+            ag = write_executable(root / "Afterglow" / "build" / "afterglow" / "afterglow", "#!/bin/sh\n")
+            write_executable(root / "Afterglow" / "build" / "afterglow" / "aglow", "#!/bin/sh\n")
+            ag_choice = np.choose_suite_binary("afterglow", ctx)
+            self.assertEqual(ag_choice.path, ag.resolve())
+            mux = write_executable(root / "Afterglow" / "build" / "afterglow" / "aglow-mux", "#!/bin/sh\n")
+            self.assertEqual(np.choose_suite_binary("aglow-mux", ctx).path, mux.resolve())
+            self.assertEqual(np.companion_binary("aglow-mux", ag_choice, ctx).path, mux.resolve())
+
+            # ctl afterglow runs '<afterglow> ctl ...' inside the session client environment.
+            mock_ag = write_executable(
+                root / "bins" / "afterglow",
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "print(json.dumps({'argv': sys.argv[1:], 'wl': os.environ.get('WAYLAND_DISPLAY', ''), "
+                "'desktop': os.environ.get('XDG_CURRENT_DESKTOP', '')}))\n",
+            )
+            session_dir = root / "session"
+            session_dir.mkdir()
+            state = {
+                "session": "ctl-ag",
+                "session_dir": str(session_dir),
+                "wayland_display": "wayland-42",
+                "phosphor_socket": str(session_dir / "runtime" / "phosphor-ipc.sock"),
+                "lambent_socket": str(session_dir / "runtime" / "lambent.sock"),
+                "dbus_address": "unix:path=/tmp/fake-bus",
+                "binaries": {"afterglow": str(mock_ag)},
+            }
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(np.subprocess, "run", wraps=subprocess.run) as run_spy:
+                code = np._run_ctl(state, ctx, "afterglow", ["ls", "--json"], replace=("foo", "bar"))
+            self.assertEqual(code, 0)
+            self.assertEqual(run_spy.call_args[0][0], [str(mock_ag), "ctl", "ls", "--json"])
+            ctl_payload = json.loads(out.getvalue())
+            self.assertEqual(ctl_payload["argv"], ["ctl", "ls", "--json"])
+            self.assertEqual(ctl_payload["wl"], "wayland-42")
+            self.assertEqual(ctl_payload["desktop"], "Phosphor")
+            with self.assertRaises(np.HarnessError):
+                np._run_ctl(state, ctx, "unknown", [])
+
+    def test_write_suite_launchers_and_sandbox_translation(self) -> None:
+        """write_suite_launchers creates wrappers for all discovered suite tools, including sandbox translation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            suite = root / "home" / "someone" / "pw"
+            wt_facet = write_executable(suite / ".worktrees" / "s1" / "Facet" / "build" / "bin" / "facet", "#!/bin/sh\n")
+            (suite / ".worktrees" / "s1" / "Facet" / "build" / "plugins").mkdir()
+            (suite / ".worktrees" / "s1" / "Facet" / "build" / "qml_install").mkdir()
+            write_executable(suite / "Facet" / "build" / "bin" / "facet", "#!/bin/sh\n")
+
+            sb = suite / "workspace" / "build"
+            libs = sb / "libs"
+            mullion = write_elf(sb / "bin" / "mullion", ["libMul.so"], str(libs))
+            write_elf(libs / "libMul.so", [], "")
+            (sb / "plugins").mkdir()
+            (sb / "qml_install").mkdir()
+            afterglow = write_executable(sb / "afterglow" / "afterglow", "#!/bin/sh\n")
+            aglow = write_executable(sb / "afterglow" / "aglow", "#!/bin/sh\n")
+            aglow_mux = write_executable(sb / "afterglow" / "aglow-mux", "#!/bin/sh\n")
+            lumen = write_executable(sb / "bin" / "lumen", "#!/bin/sh\n")
+            lanthorn = write_executable(sb / "bin" / "lanthorn", "#!/bin/sh\n")
+            phosphorctl = write_executable(sb / "bin" / "phosphorctl", "#!/bin/sh\n")
+            lambentctl = write_executable(sb / "bin" / "lambentctl", "#!/bin/sh\n")
+            write_executable(sb / "bin" / "lambent", "#!/bin/sh\n")
+
+            ctx = np.RepoContext(workspace_dir=suite / "workspace", suite_root=suite, change_set="s1")
+            discovered = np.discover_suite_binaries(
+                ctx, existing={"phosphorctl": str(phosphorctl)}, include_lambent=False
+            )
+            # Change-set Facet beats main Facet. lambentctl is omitted when include_lambent=False.
+            self.assertEqual(discovered["facet"], str(wt_facet.resolve()))
+            self.assertEqual(discovered["mullion"], str(mullion.resolve()))
+            self.assertEqual(discovered["afterglow"], str(afterglow.resolve()))
+            self.assertEqual(discovered["aglow"], str(aglow.resolve()))
+            self.assertEqual(discovered["aglow-mux"], str(aglow_mux.resolve()))
+            self.assertEqual(discovered["lumen"], str(lumen.resolve()))
+            self.assertEqual(discovered["lanthorn"], str(lanthorn.resolve()))
+            self.assertEqual(discovered["phosphorctl"], str(phosphorctl))
+            self.assertNotIn("lambentctl", discovered)
+
+            # With include_lambent=True, lambentctl is included too.
+            with_lambent = np.discover_suite_binaries(
+                ctx, existing={"phosphorctl": str(phosphorctl), "lambentctl": str(lambentctl)}, include_lambent=True
+            )
+            self.assertEqual(with_lambent["lambentctl"], str(lambentctl))
+
+            # Non-sandboxed launchers include QT_PLUGIN_PATH and QML_IMPORT_PATH when present near the binary.
+            session_dir = root / "run" / "s1"
+            state: dict[str, Any] = {
+                "session": "s1",
+                "session_dir": str(session_dir),
+                "wayland_display": "wayland-1",
+                "phosphor_socket": str(session_dir / "runtime" / "phosphor-ipc.sock"),
+                "lambent_socket": str(session_dir / "runtime" / "lambent.sock"),
+                "dbus_address": "unix:path=/tmp/fake-bus",
+                "binaries": {"phosphorctl": str(phosphorctl)},
+                "suite_binaries": discovered,
+            }
+            written = np.write_suite_launchers(state)
+            self.assertIn("facet", written)
+            self.assertIn("mullion", written)
+            self.assertIn("aglow-mux", written)
+            self.assertIn("lanthorn", written)
+            facet_wrapper = (session_dir / "runtime" / "bin" / "facet").read_text(encoding="utf-8")
+            self.assertIn("export QT_PLUGIN_PATH=", facet_wrapper)
+            self.assertIn("export QML_IMPORT_PATH=", facet_wrapper)
+            self.assertIn(f'exec {wt_facet.resolve()} "$@"', facet_wrapper)
+
+            # runtime/bin is prepended to PATH in build_client_env and write_env_file.
+            client_env = np.build_client_env(state)
+            self.assertEqual(client_env["PATH"].split(":")[0], str(session_dir / "runtime" / "bin"))
+            env_sh = np.write_env_file(session_dir, state, {"HOME": "/home/real", "XDG_DATA_DIRS": "/usr/share"}).read_text()
+            self.assertIn(f"export PATH={session_dir / 'runtime' / 'bin'}", env_sh)
+
+            # Under --demo-identity sandbox, paths inside suite_root translate to /opt/phosphor-works.
+            sandbox_state = {
+                **state,
+                "identity": {
+                    "user": "demo",
+                    "host": "stage",
+                    "bwrap": "/usr/bin/bwrap",
+                    "suite_root": str(suite.resolve()),
+                    "account_words": ["someone", str(root / "home" / "someone")],
+                },
+            }
+            np.write_suite_launchers(sandbox_state)
+            mul_wrapper = (session_dir / "runtime" / "bin" / "mullion").read_text(encoding="utf-8")
+            self.assertNotIn("someone", mul_wrapper)
+            self.assertIn(
+                'export LD_LIBRARY_PATH=/opt/phosphor-works/workspace/build/libs"${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"',
+                mul_wrapper,
+            )
+            self.assertIn("export QT_PLUGIN_PATH=/opt/phosphor-works/workspace/build/plugins", mul_wrapper)
+            self.assertIn("export QML_IMPORT_PATH=/opt/phosphor-works/workspace/build/qml_install", mul_wrapper)
+            self.assertIn('exec /opt/phosphor-works/workspace/build/bin/mullion "$@"', mul_wrapper)
+
+            # Clearing a tool removes its stale launcher.
+            np.write_suite_launchers({**state, "suite_binaries": {}, "binaries": {}}, tools=("facet",))
+            self.assertFalse((session_dir / "runtime" / "bin" / "facet").exists())
+
+    def test_stage_seam_plugins_copies_go_w_and_respects_priority(self) -> None:
+        """Seam plugins are copied (never symlinked) with mode 0o755 in priority order, and env vars are scrubbed/exported."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            suite = root / "suite"
+            session_dir = root / "session"
+            (session_dir / "runtime").mkdir(parents=True)
+
+            # Main checkout builds (newest mtime, but lower tier than change set and explicit build).
+            main_sb = suite / "workspace" / "build"
+            (main_sb / "plugins" / "control").mkdir(parents=True)
+            (main_sb / "plugins" / "placement-engine").mkdir(parents=True)
+            main_place = main_sb / "plugins" / "control" / "placement.so"
+            main_place.write_bytes(b"main-placement")
+            main_place.chmod(0o777)  # group/world writable source must become 0o755 in staged dir!
+            main_snap = main_sb / "plugins" / "placement-engine" / "snapping.so"
+            main_snap.write_bytes(b"main-snapping")
+            main_auto = main_sb / "plugins" / "placement-engine" / "autotile.so"
+            main_auto.write_bytes(b"main-autotile")
+            main_scroll_real = main_sb / "plugins" / "placement-engine" / "scrolling.so.1"
+            main_scroll_real.write_bytes(b"main-scrolling")
+            main_scroll_link = main_sb / "plugins" / "placement-engine" / "scrolling.so"
+            main_scroll_link.symlink_to(main_scroll_real)  # symlinked source must be copied as regular file!
+
+            # Phosphor standalone build with settings/modules/phosphor/phosphor.so.
+            ph_build = suite / "Phosphor" / "build"
+            (ph_build / "settings" / "modules" / "phosphor").mkdir(parents=True)
+            ph_so = ph_build / "settings" / "modules" / "phosphor" / "phosphor.so"
+            ph_so.write_bytes(b"main-phosphor")
+
+            # Change-set build overrides placement.so even with older mtime.
+            cs_build = suite / ".worktrees" / "feat" / "Facet" / "build"
+            (cs_build / "plugins" / "control").mkdir(parents=True)
+            cs_place = cs_build / "plugins" / "control" / "placement.so"
+            cs_place.write_bytes(b"changeset-placement")
+            # Explicit build overrides phosphor.so even with older mtime.
+            exp_build = root / "explicit-phosphor-build"
+            (exp_build / "settings" / "modules" / "phosphor").mkdir(parents=True)
+            exp_ph = exp_build / "settings" / "modules" / "phosphor" / "phosphor.so"
+            exp_ph.write_bytes(b"explicit-phosphor")
+
+            now = time.time()
+            os.utime(cs_place, (now - 500, now - 500))
+            os.utime(exp_ph, (now - 500, now - 500))
+            os.utime(main_place, (now + 500, now + 500))
+            os.utime(ph_so, (now + 500, now + 500))
+
+            # Pre-seed a stale plugin and a symlink target in seam_dir to verify atomic replacement and stale cleanup.
+            stale_dir = session_dir / "runtime" / "plugins" / "control"
+            stale_dir.mkdir(parents=True)
+            (stale_dir / "obsolete.so").write_bytes(b"stale")
+            outside_target = root / "do-not-overwrite"
+            outside_target.write_bytes(b"untouched")
+            (stale_dir / "placement.so").symlink_to(outside_target)
+
+            ctx = np.RepoContext(workspace_dir=suite / "workspace", suite_root=suite, change_set="feat")
+            plugin_dir, staged, staged_sources = np.stage_seam_plugins(session_dir, ctx, explicit_builds=[exp_build])
+
+            self.assertEqual(plugin_dir, session_dir / "runtime" / "plugins")
+            self.assertEqual(staged["control"], ["phosphor.so", "placement.so"])
+            self.assertEqual(staged["placement-engine"], ["autotile.so", "scrolling.so", "snapping.so"])
+            self.assertIn(str(cs_place.resolve()), staged_sources)
+            self.assertIn(str(exp_ph.resolve()), staged_sources)
+            self.assertFalse((stale_dir / "obsolete.so").exists())
+            self.assertEqual(outside_target.read_bytes(), b"untouched")
+
+            # Verify contents respect tier priority: explicit > change set > main.
+            self.assertEqual((plugin_dir / "control" / "phosphor.so").read_bytes(), b"explicit-phosphor")
+            self.assertEqual((plugin_dir / "control" / "placement.so").read_bytes(), b"changeset-placement")
+            self.assertEqual((plugin_dir / "placement-engine" / "scrolling.so").read_bytes(), b"main-scrolling")
+
+            # Verify every staged dir and .so is regular (no symlink), user-owned, and go-w (0o755).
+            for d in (plugin_dir, plugin_dir / "control", plugin_dir / "placement-engine"):
+                st = os.lstat(d)
+                self.assertEqual(st.st_uid, os.getuid())
+                self.assertEqual(st.st_mode & 0o022, 0, f"{d} must be go-w")
+            for seam, names in staged.items():
+                for name in names:
+                    p = plugin_dir / seam / name
+                    st = os.lstat(p)
+                    self.assertFalse(os.path.islink(p), f"{p} must be a copy, never a symlink")
+                    self.assertTrue(os.path.isfile(p))
+                    self.assertEqual(st.st_uid, os.getuid())
+                    self.assertEqual(st.st_mode & 0o777, 0o755)
+
+            # Verify host env scrubbing for new env vars.
+            scrubbed = np.build_private_env(
+                {
+                    "HOME": "/home/real",
+                    "PHOSPHOR_WORKS_PLUGIN_PATH": "/host/plugins",
+                    "PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR": "/host/engine",
+                    "MULLION_SOCKET": "/run/user/1000/mullion.sock",
+                    "XDG_SESSION_TYPE": "x11",
+                    "XCURSOR_PATH": "/home/real/.icons",
+                },
+                session_dir,
+            )
+            for key in (
+                "PHOSPHOR_WORKS_PLUGIN_PATH",
+                "PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR",
+                "MULLION_SOCKET",
+                "XDG_SESSION_TYPE",
+                "XCURSOR_PATH",
+            ):
+                self.assertNotIn(key, scrubbed)
+
+            # Verify export in client env, env.sh, and sandbox PATH_LIST_VARS translation.
+            state = {
+                "session": "p1",
+                "session_dir": str(session_dir),
+                "wayland_display": "wayland-1",
+                "phosphor_socket": str(session_dir / "runtime" / "phosphor-ipc.sock"),
+                "lambent_socket": str(session_dir / "runtime" / "lambent.sock"),
+                "dbus_address": "unix:path=/tmp/fake-bus",
+                "plugin_dir": str(plugin_dir),
+                "identity": {
+                    "user": "demo",
+                    "host": "stage",
+                    "bwrap": "/usr/bin/bwrap",
+                    "suite_root": str(suite),
+                    "account_words": ["someone", "/home/someone"],
+                },
+            }
+            cenv = np.build_client_env(state)
+            self.assertEqual(cenv["PHOSPHOR_WORKS_PLUGIN_PATH"], str(plugin_dir))
+            self.assertEqual(cenv["PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR"], str(plugin_dir / "placement-engine"))
+            env_sh = np.write_env_file(session_dir, state, {"HOME": "/home/real", "XDG_DATA_DIRS": "/usr/share"}).read_text()
+            self.assertIn(f"export PHOSPHOR_WORKS_PLUGIN_PATH={plugin_dir}", env_sh)
+            self.assertIn(f"export PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR={plugin_dir / 'placement-engine'}", env_sh)
+
+            # Sandbox translates suite paths and drops host account entries in the new PATH_LIST_VARS.
+            _cmd, sandbox_env = np.prepare_launch(
+                state,
+                ["/usr/bin/true"],
+                {
+                    "PHOSPHOR_WORKS_PLUGIN_PATH": f"{plugin_dir}:{suite}/p:/home/someone/bad",
+                    "PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR": f"{plugin_dir}/placement-engine:/home/someone/bad",
+                    "XCURSOR_PATH": f"{suite}/cursors:/home/someone/.icons:/usr/share/icons",
+                },
+            )
+            self.assertEqual(sandbox_env["PHOSPHOR_WORKS_PLUGIN_PATH"], f"{plugin_dir}:/opt/phosphor-works/p")
+            self.assertEqual(sandbox_env["PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR"], f"{plugin_dir}/placement-engine")
+            self.assertEqual(sandbox_env["XCURSOR_PATH"], "/opt/phosphor-works/cursors:/usr/share/icons")
+
+    def test_stage_shared_data_qml_imports_desktop_identity_and_sockets(self) -> None:
+        """Shared assets stage cleanly into runtime/share, and desktop identity + sockets export properly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            suite = root / "suite"
+            session_dir = root / "session"
+            (session_dir / "runtime").mkdir(parents=True)
+
+            # Shader packs: main checkout + change-set override for surface pack, plus dotfiles/p_generated.glsl.
+            for sub, fname, content in (
+                ("packs/surface/neon", "shader.frag", "main-surface"),
+                ("packs/surface/neon", "p_generated.glsl", "ignore-me"),
+                ("packs/surface/neon", ".hidden", "ignore-me"),
+                ("packs/animation/fade", "anim.frag", "fade"),
+                ("packs/overlay/glow", "over.frag", "glow"),
+                ("packs/pointer/ring", "ptr.frag", "ring"),
+                ("curves", "ease.json", "{}"),
+            ):
+                p = suite / "phosphor-shader-packs" / sub / fname
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            wt_surface = suite / ".worktrees" / "de" / "phosphor-shader-packs" / "packs" / "surface" / "neon" / "shader.frag"
+            wt_surface.parent.mkdir(parents=True)
+            wt_surface.write_text("worktree-surface", encoding="utf-8")
+
+            # Engine libs data.
+            for sub, fname in (
+                ("data/algorithms", "bsp.luau"),
+                ("data/layouts", "grid.json"),
+                ("data/scrolling-templates", "columns.json"),
+            ):
+                p = suite / "phosphor-engine-libs" / sub / fname
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("data", encoding="utf-8")
+
+            # Phosphor placement host + portal conf.
+            (suite / "Phosphor" / "data" / "placement-hosts").mkdir(parents=True)
+            (suite / "Phosphor" / "data" / "placement-hosts" / "phosphor.json").write_text('{"Id":"phosphor"}', encoding="utf-8")
+            (suite / "Phosphor" / "data" / "session").mkdir(parents=True)
+            (suite / "Phosphor" / "data" / "session" / "phosphor-portals.conf").write_text("[preferred]\n", encoding="utf-8")
+
+            # Lambent portal + desktop.in template.
+            (suite / "Lambent" / "lambent" / "data").mkdir(parents=True)
+            (suite / "Lambent" / "lambent" / "data" / "lambent.portal").write_text("[portal]\n", encoding="utf-8")
+            (suite / "Lambent" / "lambent" / "data" / "org.phosphor_works.Lambent.desktop.in").write_text(
+                "[Desktop Entry]\nName=Lambent\nExec=@KDE_INSTALL_FULL_BINDIR@/lambent\n", encoding="utf-8"
+            )
+
+            # Static .desktop files for the other apps.
+            for rel in (
+                "Afterglow/data/org.phosphor_works.Afterglow.desktop",
+                "Facet/data/org.phosphor_works.Facet.desktop",
+                "Mullion/mullion/data/org.phosphor_works.Mullion.desktop",
+                "Lanthorn/lanthorn/data/org.phosphor_works.Lanthorn.desktop",
+                "Lumen/lumen/data/org.phosphor_works.Lumen.desktop",
+            ):
+                p = suite / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("[Desktop Entry]\nType=Application\n", encoding="utf-8")
+
+            ctx = np.RepoContext(workspace_dir=suite / "workspace", suite_root=suite, change_set="de")
+            share_dir = np.stage_shared_data(session_dir, ctx)
+
+            self.assertEqual(share_dir, session_dir / "runtime" / "share")
+            self.assertEqual(
+                (share_dir / "phosphor-works" / "shaders" / "surface" / "neon" / "shader.frag").read_text(),
+                "worktree-surface",
+            )
+            self.assertFalse((share_dir / "phosphor-works" / "shaders" / "surface" / "neon" / "p_generated.glsl").exists())
+            self.assertFalse((share_dir / "phosphor-works" / "shaders" / "surface" / "neon" / ".hidden").exists())
+            self.assertTrue((share_dir / "phosphor-works" / "shaders" / "animations" / "fade" / "anim.frag").is_file())
+            self.assertTrue((share_dir / "phosphor-works" / "shaders" / "overlays" / "glow" / "over.frag").is_file())
+            self.assertTrue((share_dir / "phosphor-works" / "shaders" / "pointer" / "ring" / "ptr.frag").is_file())
+            self.assertTrue((share_dir / "phosphor-works" / "curves" / "ease.json").is_file())
+            self.assertTrue((share_dir / "phosphor-works" / "algorithms" / "bsp.luau").is_file())
+            self.assertTrue((share_dir / "phosphor-works" / "layouts" / "grid.json").is_file())
+            self.assertTrue((share_dir / "phosphor-works" / "scrolling-templates" / "columns.json").is_file())
+            self.assertTrue((share_dir / "phosphor-works" / "placement-hosts" / "phosphor.json").is_file())
+            self.assertTrue((share_dir / "xdg-desktop-portal" / "phosphor-portals.conf").is_file())
+            self.assertTrue((share_dir / "xdg-desktop-portal" / "portals" / "lambent.portal").is_file())
+
+            # All 6 .desktop files staged, with Lambent.desktop.in converted to Exec=lambent.
+            for app_name in ("Afterglow", "Facet", "Mullion", "Lanthorn", "Lumen", "Lambent"):
+                desktop = share_dir / "applications" / f"org.phosphor_works.{app_name}.desktop"
+                self.assertTrue(desktop.is_file(), desktop)
+                self.assertFalse(desktop.is_symlink(), desktop)
+            lambent_desktop = (share_dir / "applications" / "org.phosphor_works.Lambent.desktop").read_text()
+            self.assertIn("Exec=lambent", lambent_desktop)
+            self.assertNotIn("@KDE_INSTALL_FULL_BINDIR@", lambent_desktop)
+
+            # IPC display socket path matching PhosphorIpc::IpcRouter::displaySocketPath().
+            runtime = session_dir / "runtime"
+            self.assertEqual(
+                np.display_socket_path(runtime, "phosphor-placement", "wayland-99"),
+                str(runtime / "phosphor-placement-wayland-99.sock"),
+            )
+            self.assertEqual(
+                np.display_socket_path(runtime, "phosphor-placement", f"{runtime}/wayland-3"),
+                str(runtime / "phosphor-placement-wayland-3.sock"),
+            )
+            self.assertEqual(
+                np.display_socket_path(runtime, "phosphor-placement", "way/land:1"),
+                str(runtime / "phosphor-placement-way_land_1.sock"),
+            )
+            self.assertEqual(
+                np.display_socket_path(runtime, "phosphor-placement", ""),
+                str(runtime / "phosphor-placement-wayland-0.sock"),
+            )
+            self.assertEqual(np.ipc_display_name("/"), "wayland-0")
+            self.assertEqual(np.ipc_display_name("\u00e9"), "__")
+            self.assertEqual(np.ipc_display_name("a b..c_d"), "a_b..c_d")
+            # 108-byte sockaddr_un::sun_path cap (107 bytes fits, 108 returns "").
+            short_rt = Path("/r")
+            base_len = len("/r/app-.sock")
+            fit_display = "a" * (107 - base_len)
+            too_long_display = "a" * (108 - base_len)
+            self.assertEqual(np.display_socket_path(short_rt, "app", fit_display), f"/r/app-{fit_display}.sock")
+            self.assertEqual(np.display_socket_path(short_rt, "app", too_long_display), "")
+
+            # _copy_data_tree skips symlinked directories and unlinks symlink targets before copying.
+            tree_src = root / "tree-src"
+            tree_dst = root / "tree-dst"
+            outside_dir = root / "outside-dir"
+            outside_dir.mkdir()
+            (outside_dir / "secret.txt").write_text("secret", encoding="utf-8")
+            outside_file = root / "outside-file.txt"
+            outside_file.write_text("untouched", encoding="utf-8")
+            tree_src.mkdir()
+            (tree_src / "good.txt").write_text("fresh", encoding="utf-8")
+            (tree_src / "dir-link").symlink_to(outside_dir)
+            tree_dst.mkdir()
+            (tree_dst / "good.txt").symlink_to(outside_file)
+            np._copy_data_tree(tree_src, tree_dst)
+            self.assertFalse((tree_dst / "dir-link").exists())
+            self.assertFalse((tree_dst / "good.txt").is_symlink())
+            self.assertEqual((tree_dst / "good.txt").read_text(encoding="utf-8"), "fresh")
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "untouched")
+
+            # QML_IMPORT_PATH discovery + client env + env.sh exports.
+            qml_dir = suite / "Facet" / "build" / "qml_install"
+            qml_dir.mkdir(parents=True)
+            facet_bin = write_executable(suite / "Facet" / "build" / "bin" / "facet", "#!/bin/sh\n")
+            qml_paths = np.resolve_qml_import_paths([facet_bin], ctx)
+            self.assertEqual(qml_paths, [str(qml_dir.resolve())])
+
+            # Create a real UNIX socket for phosphor-appearance.sock to test detection.
+            app_sock_path = runtime / "phosphor-appearance.sock"
+            sock = np.socket.socket(np.socket.AF_UNIX, np.socket.SOCK_STREAM)
+            try:
+                sock.bind(str(app_sock_path))
+                state = {
+                    "session": "s1",
+                    "session_dir": str(session_dir),
+                    "wayland_display": "wayland-99",
+                    "phosphor_socket": str(runtime / "phosphor-ipc.sock"),
+                    "placement_socket": str(runtime / "phosphor-placement-wayland-99.sock"),
+                    "lambent_socket": str(runtime / "lambent.sock"),
+                    "dbus_address": "unix:path=/tmp/fake-bus",
+                    "share_dir": str(share_dir),
+                    "qml_import_paths": qml_paths,
+                }
+                cenv = np.build_client_env(state)
+                self.assertEqual(cenv["XDG_CURRENT_DESKTOP"], "Phosphor")
+                self.assertEqual(cenv["XDG_SESSION_TYPE"], "wayland")
+                self.assertEqual(cenv["XDG_DATA_DIRS"].split(":")[0], str(share_dir))
+                self.assertEqual(cenv["QML_IMPORT_PATH"].split(":")[0], str(qml_dir.resolve()))
+                self.assertEqual(cenv["PHOSPHOR_PLACEMENT_SOCKET"], str(runtime / "phosphor-placement-wayland-99.sock"))
+                self.assertEqual(cenv["PHOSPHOR_APPEARANCE_SOCKET"], str(app_sock_path))
+
+                env_sh = np.write_env_file(session_dir, state, {"HOME": "/home/real", "XDG_DATA_DIRS": "/usr/share"}).read_text()
+                self.assertIn("export XDG_CURRENT_DESKTOP=Phosphor", env_sh)
+                self.assertIn("export XDG_SESSION_TYPE=wayland", env_sh)
+                self.assertIn(f"export XDG_DATA_DIRS={share_dir}:/usr/share", env_sh)
+                self.assertIn(f"export QML_IMPORT_PATH={qml_dir.resolve()}", env_sh)
+                self.assertIn(f"export PHOSPHOR_PLACEMENT_SOCKET={runtime / 'phosphor-placement-wayland-99.sock'}", env_sh)
+                self.assertIn(f"export PHOSPHOR_APPEARANCE_SOCKET={app_sock_path}", env_sh)
+            finally:
+                sock.close()
+
+    def test_compositor_kiosk_command_and_portal_discovery(self) -> None:
+        """build_compositor_command formats --kiosk -- <cmd> and find_xdg_desktop_portal checks standard paths."""
+        cmd = np.build_compositor_command(
+            "/b/phosphor", "headless", ["1280x720"], extra_args=["--extra"], kiosk_cmd=["/b/lanthorn"]
+        )
+        self.assertEqual(cmd[-4:], ["--kiosk", "--extra", "--", "/b/lanthorn"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_portal = write_executable(Path(tmp) / "xdg-desktop-portal", "#!/bin/sh\n")
+            with mock.patch.object(np, "PORTAL_SEARCH_PATHS", (str(fake_portal),)):
+                self.assertEqual(np.find_xdg_desktop_portal(), fake_portal)
+            with mock.patch.object(np, "PORTAL_SEARCH_PATHS", ("/nonexistent/portal",)), \
+                    mock.patch.object(np.shutil, "which", return_value=str(fake_portal)):
+                self.assertEqual(np.find_xdg_desktop_portal(), fake_portal)
+            with mock.patch.object(np, "PORTAL_SEARCH_PATHS", ("/nonexistent/portal",)), \
+                    mock.patch.object(np.shutil, "which", return_value=None):
+                self.assertIsNone(np.find_xdg_desktop_portal())
+
+    def test_greeter_portal_and_de_lifecycle(self) -> None:
+        """--greeter, --portal, and --de modes validate flags, propagate env, track PIDs, and clean up cleanly."""
+        if not shutil.which("dbus-daemon"):
+            self.skipTest("dbus-daemon not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bins = root / "bins"
+            mocks = write_mocks(bins)
+            # Mock lambent that also binds phosphor-appearance.sock.
+            mock_lambent_de = write_executable(
+                bins / "lambent-de",
+                textwrap.dedent(
+                    """\
+                    #!/usr/bin/env python3
+                    import json, os, signal, socket, time
+                    from pathlib import Path
+                    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+                    Path(runtime / "lambent.env.json").write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+                    s1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s1.bind(os.environ["LAMBENT_SOCKET"])
+                    s1.listen(5)
+                    s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s2.bind(str(runtime / "phosphor-appearance.sock"))
+                    s2.listen(5)
+                    running = True
+                    def stop(_sig, _frame):
+                        global running
+                        running = False
+                    signal.signal(signal.SIGTERM, stop)
+                    while running:
+                        time.sleep(0.05)
+                    s1.close()
+                    s2.close()
+                    """
+                ),
+            )
+            mock_lanthorn = write_executable(bins / "lanthorn", "#!/bin/sh\nexec sleep 30\n")
+            mock_portal = write_executable(
+                bins / "xdg-desktop-portal",
+                textwrap.dedent(
+                    """\
+                    #!/usr/bin/env python3
+                    import json, os, signal, time
+                    from pathlib import Path
+                    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+                    Path(runtime / "portal.env.json").write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+                    print("portal ready", flush=True)
+                    running = True
+                    def stop(_sig, _frame):
+                        global running
+                        running = False
+                    signal.signal(signal.SIGTERM, stop)
+                    while running:
+                        time.sleep(0.05)
+                    """
+                ),
+            )
+
+            base = [sys.executable, str(TOOL_PATH)]
+
+            # 1. --greeter rejects --shell, --de, and --portal.
+            for conflict in ("--shell", "--de", "--portal"):
+                res = subprocess.run(
+                    [*base, "start", "--session", "gbad", "--dir", str(root / "gbad"),
+                     "--phosphor-bin", str(mocks["phosphor"]), "--lanthorn-bin", str(mock_lanthorn),
+                     "--greeter", conflict],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, conflict)
+                self.assertIn("--greeter cannot be combined", res.stderr)
+
+            # 2. --greeter starts Phosphor with --kiosk -- <lanthorn-bin> and leaves placement_socket empty.
+            g_dir = root / "sessions" / "greeter"
+            g_where = ["--session", "greeter", "--dir", str(g_dir)]
+            g_start = subprocess.run(
+                [*base, "start", *g_where, "--phosphor-bin", str(mocks["phosphor"]),
+                 "--lanthorn-bin", str(mock_lanthorn), "--greeter", "--json"],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if g_start.returncode != 0 and any(m in g_start.stderr for m in ("Operation not permitted", "Permission denied")):
+                self.skipTest(f"sandbox denied dbus-daemon socket bind: {g_start.stderr}")
+            self.assertEqual(g_start.returncode, 0, g_start.stderr)
+            try:
+                g_state = json.loads(g_start.stdout)
+                self.assertTrue(g_state["greeter"])
+                self.assertEqual(g_state["placement_socket"], "")
+                comp_args = json.loads((g_dir / "runtime" / "phosphor.args.json").read_text(encoding="utf-8"))
+                self.assertEqual(comp_args[-3:], ["--kiosk", "--", str(mock_lanthorn.resolve())])
+                g_status = json.loads(
+                    subprocess.run(
+                        [*base, "status", *g_where, "--json"], capture_output=True, text=True, timeout=30, check=True
+                    ).stdout
+                )
+                self.assertTrue(g_status["greeter"])
+            finally:
+                subprocess.run([*base, "stop", *g_where, "--clean"], capture_output=True, timeout=30, check=False)
+
+            # 3. --de with portal starts shell + portal, propagates env, tracks portal PID, logs portal, and cleans up.
+            de_dir = root / "sessions" / "de1"
+            de_where = ["--session", "de1", "--dir", str(de_dir)]
+            real_popen = subprocess.Popen
+            spawned: list[subprocess.Popen[Any]] = []
+
+            def track_popen(*p_args: Any, **p_kwargs: Any) -> subprocess.Popen[Any]:
+                proc = real_popen(*p_args, **p_kwargs)
+                spawned.append(proc)
+                return proc
+
+            with mock.patch.object(np, "find_xdg_desktop_portal", return_value=mock_portal), \
+                    mock.patch.object(np.subprocess, "Popen", side_effect=track_popen):
+                buf = io.StringIO()
+                err_de1 = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err_de1):
+                    code = np.main([
+                        "start", *de_where, "--de",
+                        "--phosphor-bin", str(mocks["phosphor"]),
+                        "--lambent-bin", str(mock_lambent_de),
+                        "--json",
+                    ])
+            self.assertEqual(code, 0, err_de1.getvalue())
+            de_state = json.loads(buf.getvalue())
+            try:
+                self.assertTrue(de_state["de_mode"])
+                self.assertIsNotNone(de_state["portal_pid"])
+                self.assertEqual(de_state["placement_socket"], str(de_dir / "runtime" / "phosphor-placement-wayland-99.sock"))
+                self.assertEqual(de_state["appearance_socket"], str(de_dir / "runtime" / "phosphor-appearance.sock"))
+
+                # Wait briefly for mock portal to write portal.env.json.
+                portal_env_file = de_dir / "runtime" / "portal.env.json"
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not portal_env_file.is_file():
+                    time.sleep(0.05)
+                self.assertTrue(portal_env_file.is_file(), "mock portal did not start")
+                portal_env = json.loads(portal_env_file.read_text(encoding="utf-8"))
+                self.assertEqual(portal_env["XDG_CURRENT_DESKTOP"], "Phosphor")
+                self.assertEqual(portal_env["XDG_SESSION_TYPE"], "wayland")
+                self.assertEqual(portal_env["DBUS_SESSION_BUS_ADDRESS"], de_state["dbus_address"])
+                self.assertEqual(portal_env["XDG_DATA_DIRS"].split(":")[0], de_state["share_dir"])
+
+                # status --json and logs portal both work.
+                st_out = io.StringIO()
+                with contextlib.redirect_stdout(st_out):
+                    self.assertEqual(np.main(["status", *de_where, "--json"]), 0)
+                st_json = json.loads(st_out.getvalue())
+                self.assertTrue(st_json["de_mode"])
+                self.assertTrue(st_json["portal"]["running"])
+                self.assertEqual(st_json["portal_pid"], de_state["portal_pid"])
+                self.assertEqual(st_json["plugin_dir"], de_state["plugin_dir"])
+                self.assertEqual(st_json["share_dir"], de_state["share_dir"])
+
+                log_out = io.StringIO()
+                with contextlib.redirect_stdout(log_out):
+                    self.assertEqual(np.main(["logs", *de_where, "portal"]), 0)
+                self.assertIn("portal ready", log_out.getvalue())
+            finally:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    np.main(["stop", *de_where, "--clean"])
+                for p in spawned:
+                    p.wait(timeout=5)
+                spawned.clear()
+            self.assertFalse(np.process_matches(de_state["portal_pid"], de_state["processes"]["portal"]["pid_start"]))
+
+            # 4. --de warns cleanly when xdg-desktop-portal is absent. Explicit --portal fails cleanly.
+            de2_dir = root / "sessions" / "de2"
+            de2_where = ["--session", "de2", "--dir", str(de2_dir)]
+            with mock.patch.object(np, "find_xdg_desktop_portal", return_value=None), \
+                    mock.patch.object(np.subprocess, "Popen", side_effect=track_popen):
+                err_portal = io.StringIO()
+                with contextlib.redirect_stderr(err_portal):
+                    bad_code = np.main(["start", *de2_where, "--portal", "--phosphor-bin", str(mocks["phosphor"])])
+                self.assertEqual(bad_code, 1)
+                self.assertIn("xdg-desktop-portal not found", err_portal.getvalue())
+
+                out_de2 = io.StringIO()
+                err_de2 = io.StringIO()
+                with contextlib.redirect_stdout(out_de2), contextlib.redirect_stderr(err_de2):
+                    ok_code = np.main([
+                        "start", *de2_where, "--de",
+                        "--phosphor-bin", str(mocks["phosphor"]),
+                        "--lambent-bin", str(mocks["lambent"]),
+                        "--json",
+                    ])
+                try:
+                    self.assertEqual(ok_code, 0, err_de2.getvalue())
+                    self.assertIn("warning: xdg-desktop-portal not found", err_de2.getvalue())
+                    de2_state = json.loads(out_de2.getvalue())
+                    self.assertTrue(de2_state["de_mode"])
+                    self.assertIsNone(de2_state["portal_pid"])
+                    self.assertIsNone(de2_state["processes"]["portal"])
+                finally:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        np.main(["stop", *de2_where, "--clean"])
+                    for p in spawned:
+                        p.wait(timeout=5)
+                    spawned.clear()
+
+            # 5. Early-exiting portal fails explicit --portal with log tail and warns/continues under --de.
+            bad_portal = write_executable(
+                bins / "bad-portal",
+                "#!/bin/sh\necho 'portal exploded on startup'\nexit 7\n",
+            )
+            de3_dir = root / "sessions" / "de3"
+            de3_where = ["--session", "de3", "--dir", str(de3_dir)]
+            with mock.patch.object(np, "find_xdg_desktop_portal", return_value=bad_portal), \
+                    mock.patch.object(np.subprocess, "Popen", side_effect=track_popen):
+                err_p = io.StringIO()
+                with contextlib.redirect_stderr(err_p):
+                    bad_p_code = np.main([
+                        "start", *de3_where, "--portal",
+                        "--phosphor-bin", str(mocks["phosphor"]),
+                    ])
+                for p in spawned:
+                    p.wait(timeout=5)
+                spawned.clear()
+                self.assertEqual(bad_p_code, 1)
+                self.assertIn("xdg-desktop-portal exited early", err_p.getvalue())
+                self.assertIn("portal exploded on startup", err_p.getvalue())
+
+                out_de3 = io.StringIO()
+                err_de3 = io.StringIO()
+                with contextlib.redirect_stdout(out_de3), contextlib.redirect_stderr(err_de3):
+                    ok_de3_code = np.main([
+                        "start", *de3_where, "--de",
+                        "--phosphor-bin", str(mocks["phosphor"]),
+                        "--lambent-bin", str(mocks["lambent"]),
+                        "--json",
+                    ])
+                try:
+                    self.assertEqual(ok_de3_code, 0, err_de3.getvalue())
+                    self.assertIn("xdg-desktop-portal exited early", err_de3.getvalue())
+                    self.assertIn("portal exploded on startup", err_de3.getvalue())
+                    de3_state = json.loads(out_de3.getvalue())
+                    self.assertTrue(de3_state["de_mode"])
+                    self.assertIsNone(de3_state["portal_pid"])
+                    self.assertIsNone(de3_state["processes"]["portal"])
+                finally:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        np.main(["stop", *de3_where, "--clean"])
+                    for p in spawned:
+                        p.wait(timeout=5)
+                    spawned.clear()
+
+    def test_cmd_start_auto_discovered_main_phosphor_does_not_beat_changeset_plugin(self) -> None:
+        """Auto-discovered main-checkout phosphor must not promote main plugins over change-set plugins."""
+        if not shutil.which("dbus-daemon"):
+            self.skipTest("dbus-daemon not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            suite = root / "suite"
+            main_sb = suite / "workspace" / "build"
+            (main_sb / "bin").mkdir(parents=True)
+            (main_sb / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Debug\n", encoding="utf-8")
+            mocks = write_mocks(main_sb / "bin")
+            (main_sb / "plugins" / "control").mkdir(parents=True)
+            main_plugin = main_sb / "plugins" / "control" / "placement.so"
+            main_plugin.write_bytes(b"main-placement")
+
+            cs_build = suite / ".worktrees" / "feat" / "Facet" / "build"
+            (cs_build / "plugins" / "control").mkdir(parents=True)
+            cs_plugin = cs_build / "plugins" / "control" / "placement.so"
+            cs_plugin.write_bytes(b"changeset-placement")
+
+            # Give main plugin a newer mtime so tier priority (not mtime) decides.
+            now = time.time()
+            os.utime(cs_plugin, (now - 500, now - 500))
+            os.utime(main_plugin, (now + 500, now + 500))
+
+            session_dir = root / "sessions" / "tier"
+            ctx = np.RepoContext(workspace_dir=suite / "workspace", suite_root=suite, change_set="feat")
+            real_popen = subprocess.Popen
+            spawned: list[subprocess.Popen[Any]] = []
+
+            def track_popen(*p_args: Any, **p_kwargs: Any) -> subprocess.Popen[Any]:
+                proc = real_popen(*p_args, **p_kwargs)
+                spawned.append(proc)
+                return proc
+
+            with mock.patch.object(np, "detect_repo_context", return_value=ctx), \
+                    mock.patch.object(np.subprocess, "Popen", side_effect=track_popen):
+                out = io.StringIO()
+                err = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = np.main(["start", "--session", "tier", "--dir", str(session_dir), "--json"])
+            try:
+                if code != 0 and any(m in err.getvalue() for m in ("Operation not permitted", "Permission denied")):
+                    self.skipTest(f"sandbox denied dbus-daemon socket bind: {err.getvalue()}")
+                self.assertEqual(code, 0, err.getvalue())
+                st = json.loads(out.getvalue())
+                self.assertEqual(Path(st["binaries"]["phosphor"]).resolve(), mocks["phosphor"].resolve())
+                self.assertEqual(
+                    (session_dir / "runtime" / "plugins" / "control" / "placement.so").read_bytes(),
+                    b"changeset-placement",
+                )
+            finally:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    np.main(["stop", "--session", "tier", "--dir", str(session_dir), "--clean"])
+                for p in spawned:
+                    p.wait(timeout=5)
+                spawned.clear()
+
+    def test_sandbox_staged_plugin_runpath_and_extra_binds(self) -> None:
+        """prepare_launch collects staged ELF plugin DT_RUNPATH dirs and binds allowed out-of-suite dirs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            suite = root / "home" / "someone" / "pw"
+            session_dir = root / "run" / "s1"
+            (session_dir / "runtime").mkdir(parents=True)
+
+            # In-suite staged ELF plugin with DT_RUNPATH pointing to suite build libs.
+            in_libs = suite / "workspace" / "build" / "plugin_libs"
+            write_elf(in_libs / "libSeamIn.so", [], "")
+            in_plugin = write_elf(
+                suite / "workspace" / "build" / "plugins" / "control" / "in_seam.so",
+                ["libSeamIn.so"],
+                "$ORIGIN/../../plugin_libs",
+            )
+
+            # Out-of-suite (allowed) staged ELF plugin with DT_RUNPATH pointing to external build libs.
+            ext_root = root / "ext-build"
+            ext_libs = ext_root / "libs"
+            write_elf(ext_libs / "libSeamExt.so", [], "")
+            ext_plugin = write_elf(
+                ext_root / "plugins" / "placement-engine" / "ext_seam.so",
+                ["libSeamExt.so"],
+                str(ext_libs),
+            )
+
+            # Out-of-suite suite_binary + qml_import_paths + qt_plugin_paths (allowed vs refused).
+            ext_app_libs = root / "ext-app" / "libs"
+            write_elf(ext_app_libs / "libExtApp.so", [], "")
+            ext_app = write_elf(root / "ext-app" / "bin" / "mullion", ["libExtApp.so"], str(ext_app_libs))
+            ext_qml = root / "ext-qml"
+            ext_qml.mkdir()
+            ext_qt = root / "ext-qt"
+            ext_qt.mkdir()
+            refused_qml = root / "home" / "someone" / "other-qml"
+            refused_qml.mkdir(parents=True)
+
+            # Out-of-suite cmd[0] with sibling plugins/ and qml_install/ directories.
+            ext_cmd_root = root / "ext-cmd"
+            ext_cmd = write_executable(ext_cmd_root / "bin" / "custom-app", "#!/bin/sh\n")
+            ext_cmd_plugins = ext_cmd_root / "plugins"
+            ext_cmd_plugins.mkdir()
+            ext_cmd_qml = ext_cmd_root / "qml_install"
+            ext_cmd_qml.mkdir()
+
+            state: dict[str, Any] = {
+                "session": "s1",
+                "session_dir": str(session_dir),
+                "wayland_display": "wayland-1",
+                "phosphor_socket": str(session_dir / "runtime" / "phosphor-ipc.sock"),
+                "lambent_socket": str(session_dir / "runtime" / "lambent.sock"),
+                "dbus_address": "unix:path=/tmp/fake-bus",
+                "staged_plugin_sources": [str(in_plugin.resolve()), str(ext_plugin.resolve())],
+                "binaries": {},
+                "suite_binaries": {"mullion": str(ext_app)},
+                "qml_import_paths": [str(ext_qml), str(refused_qml)],
+                "qt_plugin_paths": [str(ext_qt)],
+                "identity": {
+                    "user": "demo",
+                    "host": "stage",
+                    "bwrap": "/usr/bin/bwrap",
+                    "suite_root": str(suite),
+                    "account_words": ["someone", str(root / "home" / "someone")],
+                },
+            }
+
+            wrapped_cmd, sandbox_env = np.prepare_launch(state, [str(ext_cmd)], {})
+            ld_entries = sandbox_env.get("LD_LIBRARY_PATH", "").split(":")
+            self.assertIn("/opt/phosphor-works/workspace/build/plugin_libs", ld_entries)
+            self.assertIn(str(ext_libs), ld_entries)
+
+            # Out-of-suite allowed dirs are bound in bwrap args. The refused dir is not.
+            bound_paths = {wrapped_cmd[i + 1] for i, tok in enumerate(wrapped_cmd) if tok == "--bind" and i + 1 < len(wrapped_cmd)}
+            self.assertIn(str(ext_libs), bound_paths)
+            self.assertIn(str(ext_app.parent), bound_paths)
+            self.assertIn(str(ext_app_libs), bound_paths)
+            self.assertIn(str(ext_qml), bound_paths)
+            self.assertIn(str(ext_qt), bound_paths)
+            self.assertIn(str(ext_cmd_plugins), bound_paths)
+            self.assertIn(str(ext_cmd_qml), bound_paths)
+            self.assertNotIn(str(refused_qml), bound_paths)
+
+            # Launcher wrapper prepends LD_LIBRARY_PATH rather than overwriting inherited plugin lib dirs.
+            np.write_suite_launchers(state, tools=("mullion",))
+            wrapper_text = (session_dir / "runtime" / "bin" / "mullion").read_text(encoding="utf-8")
+            self.assertIn(
+                f'export LD_LIBRARY_PATH={ext_app_libs}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"',
+                wrapper_text,
+            )
+
+    def test_shell_restart_updates_and_clears_lambentctl_and_appearance_socket(self) -> None:
+        """_launch_lambent updates/unlinks suite_binaries['lambentctl'] and polls late-bound appearance socket."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            suite = root / "suite"
+            session_dir = root / "session"
+            (session_dir / "runtime").mkdir(parents=True)
+            ctx = np.RepoContext(workspace_dir=suite / "workspace", suite_root=suite, change_set=None)
+
+            def make_lambent(folder: Path, *, with_ctl: bool, late_appearance: bool) -> tuple[Path, Path | None]:
+                bin_path = write_executable(
+                    folder / "lambent",
+                    textwrap.dedent(
+                        f"""\
+                        #!/usr/bin/env python3
+                        import os, signal, socket, time
+                        from pathlib import Path
+                        runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+                        s1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        s1.bind(os.environ["LAMBENT_SOCKET"])
+                        s1.listen(5)
+                        s2 = None
+                        if {late_appearance!r}:
+                            time.sleep(0.12)
+                            s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                            s2.bind(str(runtime / "phosphor-appearance.sock"))
+                            s2.listen(5)
+                        running = True
+                        def stop(_sig, _frame):
+                            global running
+                            running = False
+                        signal.signal(signal.SIGTERM, stop)
+                        while running:
+                            time.sleep(0.05)
+                        s1.close()
+                        if s2:
+                            s2.close()
+                        """
+                    ),
+                )
+                ctl_path = write_executable(folder / "lambentctl", "#!/bin/sh\n") if with_ctl else None
+                return bin_path, ctl_path
+
+            build1 = root / "build1" / "bin"
+            build2 = root / "build2" / "bin"
+            build3 = root / "build3" / "bin"
+            l1, ctl1 = make_lambent(build1, with_ctl=True, late_appearance=True)
+            l2, ctl2 = make_lambent(build2, with_ctl=True, late_appearance=False)
+            l3, _ = make_lambent(build3, with_ctl=False, late_appearance=False)
+
+            # Seed a stale phosphor-appearance.sock to confirm _launch_lambent unlinks it before spawning.
+            stale_app = session_dir / "runtime" / "phosphor-appearance.sock"
+            stale_app.write_text("stale-not-a-socket", encoding="utf-8")
+
+            state: dict[str, Any] = {
+                "session": "sh-restart",
+                "session_dir": str(session_dir),
+                "wayland_display": "wayland-1",
+                "phosphor_socket": str(session_dir / "runtime" / "phosphor-ipc.sock"),
+                "lambent_socket": str(session_dir / "runtime" / "lambent.sock"),
+                "appearance_socket": "",
+                "dbus_address": "unix:path=/tmp/fake-bus",
+                "binaries": {"lambent": str(l1), "lambentctl": str(ctl1)},
+                "suite_binaries": {"lambentctl": str(ctl1)},
+                "processes": {"shell": None},
+            }
+
+            procs: list[subprocess.Popen[Any]] = []
+            try:
+                # 1. Start build1 (late-bound appearance socket + ctl1).
+                with contextlib.redirect_stderr(io.StringIO()):
+                    entry1, proc1 = np._launch_lambent(
+                        state, ctx, lambent=np.BinaryChoice("lambent", l1, None, "test"), seed_shell=False, timeout=5.0
+                    )
+                procs.append(proc1)
+                self.assertEqual(state["appearance_socket"], str(stale_app))
+                self.assertEqual(state["suite_binaries"]["lambentctl"], str(ctl1.resolve()))
+                self.assertIn(str(ctl1.resolve()), (session_dir / "runtime" / "bin" / "lambentctl").read_text())
+
+                # 2. Restart onto build2 (new ctl2, no appearance socket). Stale socket must be unlinked.
+                with contextlib.redirect_stderr(io.StringIO()):
+                    entry2, proc2 = np._launch_lambent(
+                        state, ctx, lambent=np.BinaryChoice("lambent", l2, None, "test"), seed_shell=False, timeout=5.0
+                    )
+                procs.append(proc2)
+                self.assertEqual(state["appearance_socket"], "")
+                self.assertEqual(state["suite_binaries"]["lambentctl"], str(ctl2.resolve()))
+                self.assertIn(str(ctl2.resolve()), (session_dir / "runtime" / "bin" / "lambentctl").read_text())
+
+                # 3. Restart onto build3 (no lambentctl). Both suite_binaries entry and launcher must be cleared.
+                with contextlib.redirect_stderr(io.StringIO()), \
+                        mock.patch.object(np.shutil, "which", return_value=None):
+                    entry3, proc3 = np._launch_lambent(
+                        state, ctx, lambent=np.BinaryChoice("lambent", l3, None, "test"), seed_shell=False, timeout=5.0
+                    )
+                procs.append(proc3)
+                self.assertNotIn("lambentctl", state["binaries"])
+                self.assertNotIn("lambentctl", state["suite_binaries"])
+                self.assertFalse((session_dir / "runtime" / "bin" / "lambentctl").exists())
+                np.stop_recorded_process(entry3, proc=proc3)
+            finally:
+                for p in procs:
+                    if p.poll() is None:
+                        p.terminate()
+                    p.wait(timeout=5)
 
 
 if __name__ == "__main__":
