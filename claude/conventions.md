@@ -15,7 +15,7 @@ and resolve any disagreement by updating one file. `tools/sync --check` reports 
 - Each repository builds and runs only its own tests. An app never builds library tests, and the `workspace`
   superbuild builds no tests.
 - Use the `workspace` superbuild to change a library and an app together. Run `cmake --workflow --preset dev` for all
-  repos, or `--preset plasmazones`, `lambent`, `afterglow`, `facet`, `phosphor`, `mullion`, or `lanthorn` (each with `-asan`) for one app.
+  repos, or `--preset plasmazones`, `lambent`, `afterglow`, `facet`, `phosphor`, `lumen`, `mullion`, or `lanthorn` (each with `-asan`) for one app.
 - A cross-repository change is a change set with one branch name per repo. `workspace/tools/change` manages sets
   (`start`, `path`, `push`, `status`, `clean`) using worktrees under `../.worktrees/<set>/<repo>`. Merge libraries
   first. Move pins with `tools/change pin LIBRARY COMMIT`, which updates VERSION, URL, FILE, and SHA256 in

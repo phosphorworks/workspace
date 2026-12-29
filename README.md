@@ -52,11 +52,12 @@ cmake --workflow --preset lambent       # build-lambent/
 cmake --workflow --preset afterglow     # build-afterglow/
 cmake --workflow --preset facet         # build-facet/
 cmake --workflow --preset phosphor      # build-phosphor/
+cmake --workflow --preset lumen         # build-lumen/
 cmake --workflow --preset mullion       # build-mullion/
 cmake --workflow --preset lanthorn      # build-lanthorn/
 ```
 
-Each of these presets has an ASan and UBSan twin: `plasmazones-asan`, `lambent-asan`, `afterglow-asan`, `facet-asan`, `phosphor-asan`, `mullion-asan`, `lanthorn-asan`.
+Each of these presets has an ASan and UBSan twin: `plasmazones-asan`, `lambent-asan`, `afterglow-asan`, `facet-asan`, `phosphor-asan`, `lumen-asan`, `mullion-asan`, `lanthorn-asan`.
 
 | Preset | Build |
 | --- | --- |

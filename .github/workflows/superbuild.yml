@@ -21,8 +21,27 @@ on:
   schedule:
     - cron: "17 4 * * *"
   pull_request:
-    # Plugins, conventions and docs do not change what the superbuild builds.
-    paths-ignore: [".claude/**", ".claude-plugin/**", "plugins/**", "claude/**", "tools/setup", "tools/change", "tools/new-repo", "templates/**", "**.md", ".github/workflows/cpp-ci.yml", ".github/workflows/cpp-ci-test.yml", ".github/workflows/flake-update.yml"]
+    # Plugins, conventions, docs and standalone tooling do not change what the superbuild builds.
+    paths-ignore:
+      - ".agents/**"
+      - ".claude/**"
+      - ".claude-plugin/**"
+      - "plugins/**"
+      - "claude/**"
+      - "tools/setup"
+      - "tools/change"
+      - "tools/new-repo"
+      - "tools/new-package"
+      - "tools/agy-setup"
+      - "tools/nested-phosphor"
+      - "tools/pr-wait"
+      - "tools/run-slot"
+      - "tools/test_*.py"
+      - "templates/**"
+      - "**.md"
+      - ".github/workflows/cpp-ci.yml"
+      - ".github/workflows/cpp-ci-test.yml"
+      - ".github/workflows/flake-update.yml"
   workflow_dispatch:
     inputs:
       change_set:

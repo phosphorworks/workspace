@@ -4,13 +4,15 @@
 """Work on a change set: one branch name in each repository that a change touches.
 
   tools/change start NAME REPO...    make branch NAME from an up-to-date origin/main in each REPO
+  tools/change list                  list active change sets under ../.worktrees
   tools/change status [NAME]         each repository of the set: commits, pull request, checks
   tools/change push [NAME]           push each repository that has commits, open the pull requests
                                      that are missing, and link every pull request of the set
   tools/change build [NAME]          run the workspace superbuild on the set (GitHub Actions)
   tools/change path [NAME]           where each repository of the set is checked out
+  tools/change consumers DEP         list every manifest repository that pins DEP
   tools/change pin DEP COMMIT [NAME] move the pin of DEP to COMMIT in each repository of the set
-  tools/change clean [NAME]          remove the worktrees and local branches of a merged set
+  tools/change clean [NAME|--all]    remove the worktrees and local branches of a merged set (or all merged sets)
 
 NAME defaults to the branch of the current directory's checkout. A repository is in
 the set when it has branch NAME, here or on origin. The set is listed in the order of
@@ -55,28 +57,68 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
-ROOT = HERE.parent
+
+
+def main_workspace_dir(here=HERE):
+    """The main workspace checkout, even when this script runs from a worktree."""
+    here = Path(here).resolve()
+    if (here / '.git').is_file():
+        env = {k: v for k, v in os.environ.items()
+               if k not in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR')}
+        result = subprocess.run(
+            ['git', '-C', str(here), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            capture_output=True, text=True, env=env)
+        if result.returncode == 0 and result.stdout.strip():
+            common = Path(result.stdout.strip()).resolve()
+            if common.name == '.git':
+                return common.parent
+    if here.parent.parent.name == '.worktrees':
+        return here.parent.parent.parent / here.name
+    return here
+
+
+MAIN_WORKSPACE = main_workspace_dir(HERE)
+ROOT = MAIN_WORKSPACE.parent
 BEGIN, END = '<!-- change-set -->', '<!-- /change-set -->'
+
+
+def workspace_file(*parts):
+    """Read path from HERE while it exists, falling back to MAIN_WORKSPACE."""
+    base = HERE if HERE.exists() else MAIN_WORKSPACE
+    return base.joinpath(*parts)
+
+
+def forge():
+    """The forge base URL configured in sync/repos.json."""
+    return json.loads(workspace_file('sync', 'repos.json').read_text())['forge'].rstrip('/')
+
+
+def forge_host():
+    """The host (netloc) of the forge configured in sync/repos.json."""
+    parsed = urllib.parse.urlparse(forge())
+    return parsed.netloc or parsed.path.split('/')[0]
 
 
 def repos():
     """Every repository of workspace.repos, in its order, then workspace."""
-    names = [line.split(':')[0].strip() for line in (HERE / 'workspace.repos').read_text().splitlines()
+    names = [line.split(':')[0].strip() for line in workspace_file('workspace.repos').read_text().splitlines()
              if line.startswith('  ') and not line.startswith('   ') and line.strip().endswith(':')]
     return names + ['workspace']
 
 
 def repo_dir(name):
-    return HERE if name == 'workspace' else ROOT / name
+    return MAIN_WORKSPACE if name == 'workspace' else ROOT / name
 
 
 def worktree_dir(repo, name):
@@ -110,11 +152,12 @@ def git(repo, *args, check=True):
 
 
 def slug(repo):
-    """owner/name on GitHub, from the origin URL."""
+    """owner/name on the configured forge, from the origin URL."""
     url = git(repo, 'remote', 'get-url', 'origin').stdout.strip()
-    match = re.search(r'github\.com[:/](.+?)(?:\.git)?$', url)
+    host = forge_host()
+    match = re.search(rf'{re.escape(host)}[:/](.+?)(?:\.git)?$', url)
     if not match:
-        sys.exit(f'{repo}: origin is not on GitHub: {url}')
+        sys.exit(f'{repo}: origin is not on {host}: {url}')
     return match.group(1)
 
 
@@ -128,12 +171,17 @@ def has_branch(repo, name):
     return local, remote
 
 
-def members(name):
-    """[(repo, has a local branch, has a remote branch)] for every repository of the set."""
+def find_members(name):
+    """[(repo, has a local branch, has a remote branch)] for every repository of the set, or []."""
     names = cloned()
     with ThreadPoolExecutor(max_workers=8) as pool:
         found = list(pool.map(lambda repo: has_branch(repo, name), names))
-    out = [(repo, local, remote) for repo, (local, remote) in zip(names, found) if local or remote]
+    return [(repo, local, remote) for repo, (local, remote) in zip(names, found) if local or remote]
+
+
+def members(name):
+    """[(repo, has a local branch, has a remote branch)] for every repository of the set."""
+    out = find_members(name)
     if not out:
         sys.exit(f'No repository has branch {name}.')
     return out
@@ -214,6 +262,32 @@ def cmd_start(args):
         if agy_setup.is_file():
             run([sys.executable, '-I', str(agy_setup), '--quiet', str(where)])
         print(f'{repo}: {args.name} in {where}, from origin/main')
+    return 0
+
+
+def cmd_list(args):
+    worktrees_root = ROOT / '.worktrees'
+    if not worktrees_root.is_dir():
+        print('No active change sets.')
+        return 0
+    entries = sorted(p for p in worktrees_root.iterdir() if p.is_dir())
+    if not entries:
+        print('No active change sets.')
+        return 0
+    order = {name: idx for idx, name in enumerate(repos())}
+    for folder in entries:
+        children = list(folder.iterdir())
+        if not children:
+            print(f'{folder.name}\t(empty)')
+            continue
+        repo_names = sorted(
+            (child.name for child in children if child.is_dir() and (child / '.git').exists()),
+            key=lambda n: (order.get(n, len(order)), n),
+        )
+        if repo_names:
+            print(f'{folder.name}\t{", ".join(repo_names)}')
+        else:
+            print(f'{folder.name}\t(no worktrees)')
     return 0
 
 
@@ -405,10 +479,18 @@ PIN_VALUE = r'_DEP_{dep}_{kind} "([^"]+)"'
 _archive_sha = {}
 
 
+def archive_url(dep, commit):
+    """The archive URL of DEP at COMMIT on the configured forge."""
+    parsed = urllib.parse.urlparse(forge())
+    if parsed.scheme and parsed.netloc:
+        return f'{parsed.scheme}://{parsed.netloc}/{slug(dep)}/archive/{commit}.tar.gz'
+    return f'{forge()}/{dep}/archive/{commit}.tar.gz'
+
+
 def archive_sha256(dep, commit):
-    """The SHA-256 of DEP's GitHub archive of COMMIT (downloaded once)."""
+    """The SHA-256 of DEP's forge archive of COMMIT (downloaded once)."""
     if (dep, commit) not in _archive_sha:
-        url = f'https://github.com/{slug(dep)}/archive/{commit}.tar.gz'
+        url = archive_url(dep, commit)
         _archive_sha[dep, commit] = hashlib.sha256(urllib.request.urlopen(url, timeout=300).read()).hexdigest()
     return _archive_sha[dep, commit]
 
@@ -436,13 +518,36 @@ def old_pin(where, dep):
     return None, None
 
 
+def consumers(dep):
+    """[(repo, commit)] for every cloned manifest repository that pins DEP."""
+    out = []
+    for repo in cloned():
+        if repo == dep:
+            continue
+        commit, _ = old_pin(repo_dir(repo), dep)
+        if commit is not None:
+            out.append((repo, commit))
+    return out
+
+
+def cmd_consumers(args):
+    found = consumers(args.dep)
+    if not found:
+        print(f'No manifest repository pins {args.dep}.')
+        return 0
+    for repo, commit in found:
+        print(f'{repo}\t{commit[:8]}')
+    return 0
+
+
 def cmd_pin(args):
     name = args.name or default_name()
     git(args.dep, 'fetch', '--quiet', 'origin')
     commit = git(args.dep, 'rev-parse', '--verify', f'{args.commit}^{{commit}}').stdout.strip()
     if git(args.dep, 'merge-base', '--is-ancestor', commit, 'origin/main', check=False).returncode:
         print(f'{args.dep}: {commit[:8]} is not on origin/main yet. A pin names a merged commit.')
-    for repo, local, _ in members(name):
+    set_members = members(name)
+    for repo, local, _ in set_members:
         if repo == args.dep or not local:
             continue
         # Only where the branch is checked out: never the files of another branch (a merged one, say).
@@ -476,26 +581,81 @@ def cmd_pin(args):
         print(f'{repo}: {args.dep} {old[:8]} -> {commit[:8]} in {", ".join(files)}')
         for problem in sync().pin_problems(repo, where, fetch=True):
             print(f'{repo}: {problem}. Move that pin too, and commit it. Until then, push does not push {repo}.')
+    in_set = {repo for repo, _, _ in set_members}
+    other = [repo for repo, _ in consumers(args.dep) if repo not in in_set]
+    if other:
+        print(f'Note: other repositories also pin {args.dep}: {", ".join(other)}')
     return 0
 
 
-def cmd_clean(args):
-    name = args.name or default_name()
-    for repo, local, remote in members(name):
+def fetch_main(repo, fetched=None):
+    """Fetch origin/main for REPO once per clean run."""
+    if fetched is not None and repo in fetched:
+        return
+    git(repo, 'fetch', '--quiet', 'origin', 'main')
+    if fetched is not None:
+        fetched.add(repo)
+
+
+def contains_cwd(path):
+    """Whether the current working directory is PATH or inside PATH."""
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        return False
+    target = Path(path).resolve()
+    return cwd == target or target in cwd.parents
+
+
+def prune_empty_dir(folder):
+    """Remove FOLDER if it is empty and does not contain the current working directory."""
+    if not folder.is_dir() or any(folder.iterdir()):
+        return
+    if contains_cwd(folder):
+        print(f'keeping empty directory {folder}: contains the current directory')
+        return
+    folder.rmdir()
+    print(f'pruned empty directory {folder}')
+
+
+def clean_one(name, fetched=None, missing_ok=False, include_empty=True):
+    if name == 'main':
+        print('Refusing to clean branch main.')
+        return
+    found = find_members(name) if missing_ok else members(name)
+    for repo, local, remote in found:
         if not local:
             continue
         pr = pull_request(repo, name)
-        empty = not pr and ahead(repo, name, local) == 0  # a branch that never got a commit
-        if not empty:
-            if not pr or pr['state'] == 'OPEN':
-                print(f'{repo}: {name} is not merged or closed, kept')
-                continue
-            # A rebase merge gives the commits new SHAs: compare with the pull request's last head, not with main.
+        if pr and pr['state'] == 'MERGED':
+            # A rebase merge gives the commits new SHAs: accept a matching PR head or a branch
+            # whose commits are all on origin/main already.
+            head = git(repo, 'rev-parse', name).stdout.strip()
+            if head != pr['headRefOid']:
+                fetch_main(repo, fetched)
+                if ahead(repo, name, local) != 0:
+                    print(f'{repo}: {name} has commits that its pull request does not have, kept')
+                    continue
+        elif pr and pr['state'] == 'CLOSED':
             if git(repo, 'rev-parse', name).stdout.strip() != pr['headRefOid']:
                 print(f'{repo}: {name} has commits that its pull request does not have, kept')
                 continue
+        elif pr:
+            print(f'{repo}: {name} is not merged or closed, kept')
+            continue
+        else:
+            if not include_empty:
+                print(f'{repo}: {name} has no pull request, kept')
+                continue
+            fetch_main(repo, fetched)
+            if ahead(repo, name, local) != 0:
+                print(f'{repo}: {name} is not merged or closed, kept')
+                continue
         where = checkout(repo, name)
         if where != repo_dir(repo):
+            if contains_cwd(where):
+                print(f'{repo}: the worktree {where} contains the current directory, kept')
+                continue
             if run(['git', 'status', '--porcelain'], cwd=where).stdout.strip():
                 print(f'{repo}: the worktree {where} has uncommitted changes, kept')
                 continue
@@ -507,14 +667,48 @@ def cmd_clean(args):
             if git(repo, 'status', '--porcelain').stdout.strip():
                 print(f'{repo}: {name} is checked out in {repo_dir(repo)} with changes, kept the branch')
                 continue
-            git(repo, 'fetch', '--quiet', 'origin', 'main')
+            fetch_main(repo, fetched)
             git(repo, 'switch', '--quiet', '-C', 'main', 'origin/main')
             print(f'{repo}: {repo_dir(repo)} is on main again, at origin/main')
         git(repo, 'branch', '--quiet', '-D', name)
         print(f'{repo}: deleted the local branch {name}')
     folder = ROOT / '.worktrees' / name.replace('/', '-')
-    if folder.is_dir() and not any(folder.iterdir()):
-        folder.rmdir()
+    prune_empty_dir(folder)
+
+
+def worktree_branches(folder):
+    """Distinct non-main branch names checked out in worktrees under FOLDER."""
+    branches = []
+    for child in sorted(folder.iterdir()):
+        if not child.is_dir() or not (child / '.git').exists():
+            continue
+        res = run(['git', 'branch', '--show-current'], cwd=child, check=False)
+        branch = res.stdout.strip() if res.returncode == 0 else ''
+        if branch and branch != 'main' and branch not in branches:
+            branches.append(branch)
+    return branches
+
+
+def cmd_clean(args):
+    if getattr(args, 'all', False):
+        if args.name:
+            sys.exit('Give either a change set NAME or --all, not both.')
+        worktrees_root = ROOT / '.worktrees'
+        if not worktrees_root.is_dir():
+            print('No worktrees directory to clean.')
+            return 0
+        fetched = set()
+        include_empty = getattr(args, 'include_empty', False)
+        for folder in sorted(p for p in worktrees_root.iterdir() if p.is_dir()):
+            if not any(folder.iterdir()):
+                prune_empty_dir(folder)
+                continue
+            for branch in worktree_branches(folder):
+                clean_one(branch, fetched=fetched, missing_ok=True, include_empty=include_empty)
+            prune_empty_dir(folder)
+        return 0
+    name = args.name or default_name()
+    clean_one(name, include_empty=True)
     return 0
 
 
@@ -527,6 +721,8 @@ def main():
     start.add_argument('name')
     start.add_argument('repos', nargs='+', metavar='REPO')
     start.set_defaults(func=cmd_start)
+    list_cmd = sub.add_parser('list', help='list active change sets under ../.worktrees')
+    list_cmd.set_defaults(func=cmd_list)
     status = sub.add_parser('status', help='show each repository of the set')
     status.add_argument('name', nargs='?')
     status.set_defaults(func=cmd_status)
@@ -544,6 +740,9 @@ def main():
     path = sub.add_parser('path', help='where each repository of the set is checked out')
     path.add_argument('name', nargs='?')
     path.set_defaults(func=cmd_path)
+    consumers_cmd = sub.add_parser('consumers', help='list every manifest repository that pins DEP')
+    consumers_cmd.add_argument('dep', metavar='DEP')
+    consumers_cmd.set_defaults(func=cmd_consumers)
     pin = sub.add_parser('pin', help='move the pin of DEP to COMMIT in each repository of the set')
     pin.add_argument('dep', metavar='DEP')
     pin.add_argument('commit', metavar='COMMIT')
@@ -551,6 +750,10 @@ def main():
     pin.set_defaults(func=cmd_pin)
     clean = sub.add_parser('clean', help='remove the worktrees and local branches of a merged set')
     clean.add_argument('name', nargs='?')
+    clean.add_argument('--all', '--merged', dest='all', action='store_true',
+                       help='clean every merged change set under ../.worktrees and prune empty directories')
+    clean.add_argument('--include-empty', action='store_true',
+                       help='with --all or --merged, also clean 0-commit branches with no pull request')
     clean.set_defaults(func=cmd_clean)
     args = parser.parse_args()
     return args.func(args)

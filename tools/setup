@@ -6,12 +6,14 @@
 # already done.
 #
 #   tools/setup
+#   tools/setup --update-only
 #
 # 1. Clones every repo in workspace.repos that is not there yet, beside this
 #    one. Then it fast-forwards each main checkout that is on main with no
-#    change to origin/main. Every session shares these checkouts, and works in
-#    worktrees of its own (tools/change start). A checkout that is on another
-#    branch, has changes or cannot fast-forward is named and left as it is.
+#    change to its upstream branch. Every session shares these checkouts, and
+#    works in worktrees of its own (tools/change start). A checkout that is on
+#    another branch, has changes or cannot fast-forward is named and skipped.
+#    With --update-only, only this fast-forward step runs.
 # 2. Registers this checkout as the "phosphor-works" Claude Code plugin
 #    marketplace, at user scope. Each repo's .claude/settings.json names the
 #    GitHub marketplace of the same name. The local one takes its place, so the
@@ -36,8 +38,112 @@
 #    65 MB, downloaded once) and the index of the lesson files.
 set -euo pipefail
 
-here=$(cd "$(dirname "$0")/.." && pwd)
-root=$(dirname "$here")
+usage() {
+    cat <<'EOF'
+Usage: tools/setup [--update-only]
+
+Sets up the dev workspace. Clones missing repositories from workspace.repos and
+fast-forwards clean main checkouts. Installs Claude Code plugins, configures
+Antigravity (.agents/), installs git hooks, and builds the lesson index.
+
+Options:
+  --update-only  Fast-forward every clean main checkout on main
+                 (git fetch --prune and git merge --ff-only @{u}) and print a
+                 summary. Skips cloning, plugins, agy-setup, lefthook and the
+                 lesson index.
+  -h, --help     Show this help text and exit.
+EOF
+}
+
+update_only=false
+for arg in "$@"; do
+    case "$arg" in
+        --update-only) update_only=true ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            echo "Run tools/setup --help for usage." >&2
+            exit 1
+            ;;
+    esac
+done
+
+here=$(cd "$(dirname "$0")/.." && pwd -P)
+main_workspace=$here
+if [ -f "$here/.git" ]; then
+    common=$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR \
+        git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+    if [ -n "$common" ] && [ -d "$common" ]; then
+        common=$(cd "$common" && pwd -P)
+        if [ "$(basename "$common")" = ".git" ]; then
+            main_workspace=$(dirname "$common")
+        fi
+    fi
+fi
+if [ "$main_workspace" = "$here" ] && [ "$(basename "$(dirname "$(dirname "$here")")")" = ".worktrees" ]; then
+    main_workspace="$(dirname "$(dirname "$(dirname "$here")")")/$(basename "$here")"
+fi
+root=$(dirname "$main_workspace")
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
+
+if [ ! -r "$here/workspace.repos" ]; then
+    echo "Cannot read $here/workspace.repos." >&2
+    exit 1
+fi
+repos_text=$(awk '/^  [^[:space:]#][^:]*:[[:space:]]*$/ { sub(/^  /, ""); sub(/:[[:space:]]*$/, ""); print }' "$here/workspace.repos")
+manifest_repos=()
+while IFS= read -r name; do
+    if [ -n "$name" ]; then
+        manifest_repos+=("$name")
+    fi
+done <<< "$repos_text"
+manifest_repos+=("$(basename "$main_workspace")")
+
+update_main_checkouts() {
+    echo "== Bringing the main checkouts up to date"
+    local updated=0 up_to_date=0 skipped=0
+    local name repo branch before after
+    for name in "${manifest_repos[@]}"; do
+        repo="$root/$name"
+        if [ ! -d "$repo/.git" ]; then
+            echo "$name: not cloned (skipped)."
+            skipped=$((skipped + 1))
+            continue
+        fi
+        branch=$(git -C "$repo" branch --show-current)
+        if [ "$branch" != main ]; then
+            echo "$name: on ${branch:-detached HEAD}, not main (skipped). Work belongs in a worktree: move it there, then git switch main."
+            skipped=$((skipped + 1))
+        elif [ -n "$(git -C "$repo" status --porcelain)" ]; then
+            echo "$name: has uncommitted changes (skipped)."
+            skipped=$((skipped + 1))
+        else
+            before=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || true)
+            if git -C "$repo" fetch --quiet --prune && git -C "$repo" merge --quiet --ff-only '@{u}' 2>/dev/null; then
+                after=$(git -C "$repo" rev-parse --short HEAD)
+                if [ "$before" != "$after" ]; then
+                    echo "$name: updated $before -> $after"
+                    updated=$((updated + 1))
+                else
+                    echo "$name: up to date at $after"
+                    up_to_date=$((up_to_date + 1))
+                fi
+            else
+                echo "$name: main cannot fast-forward to upstream (skipped)."
+                skipped=$((skipped + 1))
+            fi
+        fi
+    done
+    echo "Summary: $updated updated, $up_to_date up to date, $skipped skipped."
+}
+
+if [ "$update_only" = true ]; then
+    update_main_checkouts
+    exit 0
+fi
 
 if ! command -v vcs >/dev/null 2>&1; then
     echo "vcstool is missing. Install it with pip, or from the AUR as python-vcstool." >&2
@@ -46,22 +152,7 @@ fi
 echo "== Cloning the repos that are missing"
 vcs import --skip-existing --input "$here/workspace.repos" "$root"
 
-echo "== Bringing the main checkouts up to date"
-for git_dir in "$root"/*/.git; do
-    [ -d "$git_dir" ] || continue  # a linked worktree has a .git file
-    repo=$(dirname "$git_dir")
-    name=$(basename "$repo")
-    branch=$(git -C "$repo" branch --show-current)
-    if [ "$branch" != main ]; then
-        echo "$name: on $branch, not main. Work belongs in a worktree: move it there, then git switch main."
-    elif [ -n "$(git -C "$repo" status --porcelain)" ]; then
-        echo "$name: has changes, left as it is."
-    elif git -C "$repo" fetch --quiet origin main && git -C "$repo" merge --quiet --ff-only origin/main 2>/dev/null; then
-        echo "$name: main at $(git -C "$repo" rev-parse --short HEAD)"
-    else
-        echo "$name: main cannot fast-forward to origin/main, left as it is."
-    fi
-done
+update_main_checkouts
 
 # Steps 2 and 3 for one Claude Code configuration directory: the directory of the argument, or the
 # default directory of Claude Code with no argument. Call it in a subshell: it changes the environment.
@@ -72,16 +163,18 @@ claude_plugins() {
     else
         unset CLAUDE_CONFIG_DIR
     fi
-    echo "== Registering $here as the phosphor-works plugin marketplace"
-    if claude plugin marketplace list 2>/dev/null | grep -qF "Folder ($here)"; then
+    echo "== Registering $main_workspace as the phosphor-works plugin marketplace"
+    if claude plugin marketplace list 2>/dev/null | grep -qF "Folder ($main_workspace)"; then
         echo "already registered"
     else
-        claude plugin marketplace add "$here"
+        claude plugin marketplace add "$main_workspace"
     fi
 
     echo "== Installing the plugins each repo enables"
-    for settings in "$root"/*/.claude/settings.json; do
-        repo=$(dirname "$(dirname "$settings")")
+    for name in "${manifest_repos[@]}"; do
+        repo="$root/$name"
+        settings="$repo/.claude/settings.json"
+        [ -f "$settings" ] || continue
         plugins=$(python3 -I -c '
 import json, sys
 enabled = json.load(open(sys.argv[1])).get("enabledPlugins", {})
@@ -89,7 +182,7 @@ print(" ".join(p for p, on in enabled.items() if on and p.endswith("@phosphor-wo
 ' "$settings")
         for plugin in $plugins; do
             if (cd "$repo" && claude plugin install "$plugin" --scope project >/dev/null); then
-                echo "$(basename "$repo"): $plugin"
+                echo "$name: $plugin"
             fi
         done
     done
@@ -124,16 +217,17 @@ python3 -I "$here/tools/agy-setup"
 
 echo "== Installing the git hooks"
 if command -v lefthook >/dev/null 2>&1; then
-    for hook in "$root"/*/lefthook.yml; do
-        repo=$(dirname "$hook")
-        (cd "$repo" && lefthook install >/dev/null) && echo "$(basename "$repo")"
+    for name in "${manifest_repos[@]}"; do
+        repo="$root/$name"
+        [ -f "$repo/lefthook.yml" ] || continue
+        (cd "$repo" && lefthook install >/dev/null) && echo "$name"
     done
 else
     echo "lefthook is missing: skipping the hooks. Install it from your distribution (lefthook) or its releases."
 fi
 
 echo "== Setting up the lesson index"
-lessons="$here/plugins/phosphor-works/hooks/lessons"
+lessons="$main_workspace/plugins/phosphor-works/hooks/lessons"
 data="${PHOSPHOR_LESSONS_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/phosphor-works/lessons}"
 if [ ! -x "$data/venv/bin/python" ]; then
     mkdir -p "$data"
