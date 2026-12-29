@@ -12,13 +12,41 @@
 # skips the first and records the second as it is, with a comment.
 set -euo pipefail
 
-root=$(cd "$(dirname "$0")/../.." && pwd)
+here=$(cd "$(dirname "$0")/.." && pwd -P)
+main_workspace=$here
+if [ -f "$here/.git" ]; then
+    common=$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR \
+        git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+    if [ -n "$common" ] && [ -d "$common" ]; then
+        common=$(cd "$common" && pwd -P)
+        if [ "$(basename "$common")" = ".git" ]; then
+            main_workspace=$(dirname "$common")
+        fi
+    fi
+fi
+if [ "$main_workspace" = "$here" ] && [ "$(basename "$(dirname "$(dirname "$here")")")" = ".worktrees" ]; then
+    main_workspace="$(dirname "$(dirname "$(dirname "$here")")")/$(basename "$here")"
+fi
+root=$(dirname "$main_workspace")
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
+
+if [ ! -r "$here/workspace.repos" ]; then
+    echo "Cannot read $here/workspace.repos." >&2
+    exit 1
+fi
+repos_text=$(awk '/^  [^[:space:]#][^:]*:[[:space:]]*$/ { sub(/^  /, ""); sub(/:[[:space:]]*$/, ""); print }' "$here/workspace.repos")
+manifest_repos=()
+while IFS= read -r name; do
+    if [ -n "$name" ]; then
+        manifest_repos+=("$name")
+    fi
+done <<< "$repos_text"
+manifest_repos+=("$(basename "$main_workspace")")
 
 echo "repositories:"
-for dir in "$root"/*/; do
-    dir=${dir%/}
+for name in "${manifest_repos[@]}"; do
+    dir="$root/$name"
     [ -d "$dir/.git" ] || continue
-    name=$(basename "$dir")
     commit=$(git -C "$dir" rev-parse -q --verify HEAD) || continue
     url=$(git -C "$dir" remote get-url origin 2>/dev/null) || continue
     echo "  $name:"

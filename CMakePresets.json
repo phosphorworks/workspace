@@ -117,6 +117,17 @@
             "inherits": ["phosphor", "sanitizers"]
         },
         {
+            "name": "lumen",
+            "displayName": "Lumen alone, against the sibling libraries: Debug",
+            "inherits": "one-app",
+            "cacheVariables": { "WORKSPACE_BUILD_Lumen": "ON" }
+        },
+        {
+            "name": "lumen-asan",
+            "displayName": "Lumen alone: ASan and UBSan",
+            "inherits": ["lumen", "sanitizers"]
+        },
+        {
             "name": "mullion",
             "displayName": "Mullion alone, against the sibling libraries: Debug",
             "inherits": "one-app",
@@ -155,6 +166,8 @@
         { "name": "facet-asan", "inherits": "base", "configurePreset": "facet-asan" },
         { "name": "phosphor", "inherits": "base", "configurePreset": "phosphor" },
         { "name": "phosphor-asan", "inherits": "base", "configurePreset": "phosphor-asan" },
+        { "name": "lumen", "inherits": "base", "configurePreset": "lumen" },
+        { "name": "lumen-asan", "inherits": "base", "configurePreset": "lumen-asan" },
         { "name": "mullion", "inherits": "base", "configurePreset": "mullion" },
         { "name": "mullion-asan", "inherits": "base", "configurePreset": "mullion-asan" },
         { "name": "lanthorn", "inherits": "base", "configurePreset": "lanthorn" },
@@ -173,6 +186,13 @@
             "steps": [
                 { "type": "configure", "name": "release" },
                 { "type": "build", "name": "release" }
+            ]
+        },
+        {
+            "name": "relwithdebinfo",
+            "steps": [
+                { "type": "configure", "name": "relwithdebinfo" },
+                { "type": "build", "name": "relwithdebinfo" }
             ]
         },
         {
@@ -250,6 +270,20 @@
             "steps": [
                 { "type": "configure", "name": "phosphor-asan" },
                 { "type": "build", "name": "phosphor-asan" }
+            ]
+        },
+        {
+            "name": "lumen",
+            "steps": [
+                { "type": "configure", "name": "lumen" },
+                { "type": "build", "name": "lumen" }
+            ]
+        },
+        {
+            "name": "lumen-asan",
+            "steps": [
+                { "type": "configure", "name": "lumen-asan" },
+                { "type": "build", "name": "lumen-asan" }
             ]
         },
         {

@@ -200,5 +200,58 @@ class Pins(unittest.TestCase):
         self.assertIn('no such pin file', result.stdout)
 
 
+class WorktreeRoot(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.main_ws = self.tmp / 'workspace'
+        self.main_ws.mkdir()
+        git_in(self.main_ws, 'init', '--quiet', '-b', 'main')
+        commit(self.main_ws, {'README.md': 'ws\n'})
+
+    def test_main_checkout_returns_itself(self):
+        self.assertEqual(sync.main_workspace_dir(self.main_ws), self.main_ws)
+
+    def test_git_worktree_under_dot_worktrees_resolves_to_main(self):
+        wt = self.tmp / '.worktrees' / 'feat-x' / 'workspace'
+        wt.parent.mkdir(parents=True)
+        git_in(self.main_ws, 'worktree', 'add', '--quiet', '-b', 'feat-x', str(wt))
+        self.assertEqual(sync.main_workspace_dir(wt), self.main_ws)
+        self.assertEqual(sync.main_workspace_dir(wt).parent, self.tmp)
+
+    def test_claude_worktree_resolves_to_main(self):
+        wt = self.main_ws / '.claude' / 'worktrees' / 'agent-1'
+        wt.parent.mkdir(parents=True)
+        git_in(self.main_ws, 'worktree', 'add', '--quiet', '-b', 'agent-1', str(wt))
+        self.assertEqual(sync.main_workspace_dir(wt), self.main_ws)
+
+    def test_synthetic_dot_worktrees_path_resolves_to_main(self):
+        wt = self.tmp / '.worktrees' / 'synthetic' / 'workspace'
+        wt.mkdir(parents=True)
+        self.assertEqual(sync.main_workspace_dir(wt), self.main_ws)
+
+    def test_git_worktree_ignores_inherited_git_dir_env(self):
+        wt = self.tmp / '.worktrees' / 'env-test' / 'workspace'
+        wt.parent.mkdir(parents=True)
+        git_in(self.main_ws, 'worktree', 'add', '--quiet', '-b', 'env-test', str(wt))
+        poisoned = {**GIT_ENV, 'GIT_DIR': str(self.tmp / 'bogus.git'), 'GIT_WORK_TREE': str(self.tmp / 'bogus'),
+                    'GIT_COMMON_DIR': str(self.tmp / 'bogus.git')}
+        with unittest.mock.patch.dict(os.environ, poisoned, clear=True):
+            self.assertEqual(sync.main_workspace_dir(wt), self.main_ws)
+
+    def test_repo_dir_prefers_same_change_set_worktree_then_main_sibling(self):
+        wt_ws = self.tmp / '.worktrees' / 'feat-x' / 'workspace'
+        wt_lib = self.tmp / '.worktrees' / 'feat-x' / 'phosphor-libs'
+        main_app = self.tmp / 'PlasmaZones'
+        wt_ws.mkdir(parents=True)
+        (wt_lib / '.git').mkdir(parents=True)
+        (main_app / '.git').mkdir(parents=True)
+        with unittest.mock.patch.object(sync, 'HERE', wt_ws), \
+                unittest.mock.patch.object(sync, 'ROOT', self.tmp):
+            self.assertEqual(sync.repo_dir('workspace'), wt_ws)
+            self.assertEqual(sync.repo_dir('phosphor-libs'), wt_lib)
+            self.assertEqual(sync.repo_dir('PlasmaZones'), main_app)
+
+
 if __name__ == '__main__':
     unittest.main()

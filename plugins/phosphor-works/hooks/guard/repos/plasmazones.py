@@ -10,6 +10,8 @@ Claude drives a PlasmaZones session.
 import os
 import re
 
+from repos import phosphor
+
 DBUS_TOOLS = {'qdbus', 'qdbus6', 'qdbus-qt6', 'qdbus-qt5', 'busctl', 'dbus-send', 'gdbus'}
 # The root of every PlasmaZones bus name: the daemon's placement API, the settings app and the editor.
 PROTECTED_BUS_PREFIXES = ('org.phosphor_works',)
@@ -111,4 +113,4 @@ def check(cmd, guard, scope):
         return MSG_HOST_DBUS
     if disrupts_desktop(word, args) and not elsewhere:
         return MSG_DESKTOP
-    return None
+    return phosphor.check(cmd, guard, scope)

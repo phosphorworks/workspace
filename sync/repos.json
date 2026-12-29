@@ -70,9 +70,12 @@
     "Phosphor": "app",
     "afterglow-packages": "other",
     "afterglow-agent-fleet": "other",
+    "Lumen": "app",
     "Stria": "app",
     "Mullion": "app",
-    "Lanthorn": "app"
+    "Lanthorn": "app",
+    "design-language": "other",
+    "packaging": "other"
   },
   "contributing": {
     "common": [["The configuration files, such as `.editorconfig` and `lefthook.yml`", "CC0-1.0"]],

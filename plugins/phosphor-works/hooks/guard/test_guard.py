@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import core  # noqa: E402
 import guard  # noqa: E402
-from repos import afterglow, default, plasmazones, workspace  # noqa: E402
+from repos import afterglow, default, lambent, phosphor, plasmazones, workspace  # noqa: E402
 
 UID = os.getuid()
 RUN = f'/run/user/{UID}'
@@ -378,8 +378,9 @@ class FailClosed(unittest.TestCase):
 class Selection(unittest.TestCase):
     def test_repositories(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for name, module in (('PlasmaZones', plasmazones), ('Afterglow', afterglow), ('workspace', workspace),
-                                 ('phosphor-libs', default), ('Lambent', default)):
+            for name, module in (('PlasmaZones', plasmazones), ('Afterglow', afterglow), ('Phosphor', phosphor),
+                                 ('Lambent', lambent), ('workspace', workspace), ('phosphor-libs', default),
+                                 ('Facet', default)):
                 path = git_repo(os.path.join(tmp, name))
                 self.assertIs(guard.repository_module(guard.repository_name(path)), module, name)
                 sub = os.path.join(path, 'src', 'deep')
@@ -460,6 +461,13 @@ class PlasmaZones(Case):
                     'cmake/PlasmaZonesDependencies.cmake', '.claude/worktrees/pr1165/plasmazones/src/x.cpp'):
             self.assertIsNone(g.edit(os.path.join(self.root, rel)), rel)
         self.assertIsNone(g.edit('/tmp/build/x'))
+
+    def test_phosphor_and_lambent_session_protection(self):
+        with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': RUN}, clear=True):
+            self.blocked('systemctl --user stop phosphor.service', phosphor.MSG_SESSION_UNIT)
+            self.blocked('phosphorctl windows list', phosphor.MSG_HOST_IPC)
+            self.blocked('lambentctl bar list', phosphor.MSG_HOST_IPC)
+            self.allowed('PHOSPHOR_SOCKET=/tmp/nested/phosphor.sock phosphorctl windows list')
 
 
 # The user's session as the Afterglow rules see it: a pane of the user's Afterglow on wayland-0
@@ -742,6 +750,125 @@ class SharedMainCheckouts(unittest.TestCase):
         self.assertIsNone(self.g.bash('git commit -m "feat: create Fresh"', self.new))
 
 
+class PhosphorAndLambent(Case):
+    repo = phosphor
+
+    def setUp(self):
+        env = {
+            'XDG_RUNTIME_DIR': RUN,
+            'WAYLAND_DISPLAY': 'wayland-0',
+            'PHOSPHOR_SOCKET': f'{RUN}/phosphor-wayland-0.sock',
+            'LAMBENT_SOCKET': f'{RUN}/lambent.sock',
+        }
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_systemctl_session_units(self):
+        M = phosphor.MSG_SESSION_UNIT
+        for c in ('systemctl --user restart phosphor-session.target',
+                  'systemctl --user stop phosphor-session.target',
+                  'systemctl --user start phosphor-session.target',
+                  'systemctl --user restart phosphor.service',
+                  'systemctl --user stop phosphor.service',
+                  'systemctl --user start phosphor.service',
+                  'systemctl --user stop phosphor',
+                  'systemctl --user restart lambent.service',
+                  'systemctl --user stop lambent.service',
+                  'systemctl --user start lambent.service',
+                  'systemctl --user kill lambent',
+                  'systemctl --user mask phosphor-session.target'):
+            self.blocked(c, M)
+        for c in ('systemctl --user status phosphor-session.target',
+                  'systemctl --user status phosphor.service',
+                  'systemctl --user status lambent.service',
+                  'systemctl --user is-active phosphor.service',
+                  'journalctl --user -u phosphor.service -n 50',
+                  'systemctl --user restart unrelated.service'):
+            self.allowed(c)
+
+    def test_pkill_and_killall(self):
+        for c in ('pkill phosphor', 'pkill -f lambent', 'killall phosphor', 'killall lambent'):
+            self.blocked(c, phosphor.CONFIG['messages']['pkill'])
+        for c in ('kill $(pgrep phosphor)', 'kill $(pgrep -f lambent)'):
+            self.blocked(c, phosphor.CONFIG['messages']['pgrep_kill'])
+
+    def test_host_ipc_blocked_and_nested_allowed(self):
+        M = phosphor.MSG_HOST_IPC
+        for c in ('phosphorctl windows list',
+                  'lambentctl bar list',
+                  './build/src/ctl/phosphorctl session quit',
+                  './build/lambent/cli/lambentctl/lambentctl shell quit',
+                  'bash -c "phosphorctl windows list"',
+                  'bash -c "lambentctl bar list"',
+                  f'PHOSPHOR_SOCKET={RUN}/phosphor-wayland-0.sock phosphorctl windows list',
+                  f'LAMBENT_SOCKET={RUN}/lambent.sock lambentctl bar list',
+                  f'phosphorctl --socket {RUN}/phosphor-wayland-0.sock windows list',
+                  f'lambentctl --socket={RUN}/lambent.sock bar list',
+                  'XDG_RUNTIME_DIR=/tmp/nested phosphorctl windows list',
+                  'XDG_RUNTIME_DIR=/tmp/nested lambentctl bar list',
+                  'PHOSPHOR_SOCKET=/tmp/nested/phosphor.sock; phosphorctl windows list',
+                  'PHOSPHOR_SOCKET="$SOCK" phosphorctl windows list'):
+            self.blocked(c, M)
+        for c in ('tools/nested-phosphor ctl phosphor windows list',
+                  'workspace/tools/nested-phosphor ctl lambent bar list',
+                  'PHOSPHOR_SOCKET=/tmp/nested/phosphor.sock phosphorctl windows list',
+                  'LAMBENT_SOCKET=/tmp/nested/lambent.sock lambentctl bar list',
+                  f'PHOSPHOR_SOCKET={RUN}/phosphor-nested-a/runtime/phosphor.sock phosphorctl windows list',
+                  f'LAMBENT_SOCKET={RUN}/lambent-nested/runtime/lambent.sock lambentctl bar list',
+                  'export PHOSPHOR_SOCKET=/tmp/nested/phosphor.sock; phosphorctl windows list',
+                  'export LAMBENT_SOCKET=/tmp/nested/lambent.sock; lambentctl bar list',
+                  'env -u PHOSPHOR_SOCKET XDG_RUNTIME_DIR=/tmp/nested phosphorctl windows list',
+                  'PHOSPHOR_SOCKET= XDG_RUNTIME_DIR=/tmp/nested phosphorctl windows list',
+                  'LAMBENT_SOCKET= XDG_RUNTIME_DIR=/tmp/nested lambentctl bar list',
+                  'phosphorctl --socket /tmp/nested/phosphor.sock windows list',
+                  'phosphorctl --socket=/tmp/nested/phosphor.sock windows list',
+                  'phosphorctl -s /tmp/nested/phosphor.sock windows list',
+                  'lambentctl --socket /tmp/nested/lambent.sock bar list',
+                  '. "$XDG_RUNTIME_DIR/phosphor-nested-default/env.sh"; phosphorctl windows list',
+                  'source "$XDG_RUNTIME_DIR/lambent-nested/env.sh" && lambentctl bar list',
+                  'PHOSPHOR_SOCKET=/tmp/nested/p.sock bash -c "phosphorctl windows list"',
+                  'phosphorctl', 'phosphorctl --help', 'phosphorctl -h', 'phosphorctl --version', 'phosphorctl help',
+                  'lambentctl', 'lambentctl --help', 'lambentctl --version', 'lambentctl help'):
+            self.allowed(c)
+
+    def test_host_ipc_blocked_when_socket_env_unset(self):
+        with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': RUN}, clear=True):
+            self.blocked('phosphorctl windows list', phosphor.MSG_HOST_IPC)
+            self.blocked('lambentctl bar list', phosphor.MSG_HOST_IPC)
+            self.allowed('XDG_RUNTIME_DIR=/tmp/nested phosphorctl windows list')
+            self.allowed('XDG_RUNTIME_DIR=/tmp/nested lambentctl bar list')
+
+    def test_nested_subshell_exports_do_not_mutate_outer_scope(self):
+        M = phosphor.MSG_HOST_IPC
+        self.blocked('bash -c "export PHOSPHOR_SOCKET=/tmp/nested/p.sock && phosphorctl windows list"; '
+                     'phosphorctl windows list', M)
+        self.blocked(f'export PHOSPHOR_SOCKET={RUN}/phosphor-wayland-0.sock; '
+                     'bash -c "export PHOSPHOR_SOCKET=/tmp/nested/p.sock && phosphorctl windows list"; '
+                     'phosphorctl windows list', M)
+        self.allowed('export PHOSPHOR_SOCKET=/tmp/nested/p.sock; '
+                     'bash -c "unset PHOSPHOR_SOCKET"; '
+                     'phosphorctl windows list')
+
+
+class Lambent(Case):
+    repo = lambent
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': RUN, 'LAMBENT_SOCKET': f'{RUN}/lambent.sock'})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_lambent_rules(self):
+        self.blocked('systemctl --user restart lambent.service', phosphor.MSG_SESSION_UNIT)
+        self.blocked('systemctl --user stop phosphor-session.target', phosphor.MSG_SESSION_UNIT)
+        self.blocked('lambentctl bar list', phosphor.MSG_HOST_IPC)
+        self.blocked('phosphorctl windows list', phosphor.MSG_HOST_IPC)
+        self.blocked('pkill lambent', lambent.CONFIG['messages']['pkill'])
+        self.allowed('LAMBENT_SOCKET=/tmp/nested/lambent.sock lambentctl bar list')
+        self.allowed('tools/nested-phosphor ctl lambent bar list')
+
+
 class Workspace(Case):
     repo = workspace
 
@@ -753,6 +880,12 @@ class Workspace(Case):
     def test_union(self):
         self.blocked('qdbus6 org.phosphor_works.Placement /X', plasmazones.MSG_HOST_DBUS)
         self.blocked('kwin_wayland --replace', plasmazones.MSG_DESKTOP)
+        self.blocked('systemctl --user restart phosphor-session.target', phosphor.MSG_SESSION_UNIT)
+        self.blocked('systemctl --user stop lambent.service', phosphor.MSG_SESSION_UNIT)
+        self.blocked('phosphorctl windows list', phosphor.MSG_HOST_IPC)
+        self.blocked('lambentctl bar list', phosphor.MSG_HOST_IPC)
+        self.allowed('tools/nested-phosphor ctl phosphor windows list')
+        self.allowed('PHOSPHOR_SOCKET=/tmp/nested/phosphor.sock phosphorctl windows list')
         self.blocked('make post-install', self.msg('install'))
         self.blocked('afterglow ctl list-panes', afterglow.MSG_CTL)
         self.allowed('aglow run agent-fleet report working "Checking workspace"')

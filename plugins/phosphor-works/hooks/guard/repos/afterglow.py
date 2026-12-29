@@ -37,7 +37,7 @@ CONFIG = {
         ),
         'sibling': (
             '{path} is in {name}, which changes only through its own branch and pull request. Afterglow builds the '
-            'Phosphor libraries from phosphor-libs. Tell the user what Phosphor needs and why.'
+            'shared libraries from phosphor-libs. Tell the user what {name} needs and why.'
         ),
     },
     # Generated files: run the generator instead

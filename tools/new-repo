@@ -31,6 +31,7 @@ import datetime
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -40,7 +41,27 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
-ROOT = HERE.parent
+
+
+def main_workspace_dir(here=HERE):
+    """The main workspace checkout, even when this script runs from a worktree."""
+    here = Path(here).resolve()
+    if (here / '.git').is_file():
+        env = {k: v for k, v in os.environ.items()
+               if k not in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR')}
+        result = subprocess.run(
+            ['git', '-C', str(here), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            capture_output=True, text=True, env=env)
+        if result.returncode == 0 and result.stdout.strip():
+            common = Path(result.stdout.strip()).resolve()
+            if common.name == '.git':
+                return common.parent
+    if here.parent.parent.name == '.worktrees':
+        return here.parent.parent.parent / here.name
+    return here
+
+
+ROOT = main_workspace_dir(HERE).parent
 TEMPLATES = HERE / 'templates'
 LICENSE_SOURCE = HERE / 'LICENSES'
 # The address that serves the phosphor-works repositories, which tools/sync also writes into each pin file.
@@ -155,6 +176,10 @@ def register(name, kind):
     presets = text.index('"presets": {')
     close = text.index('\n  }', presets)
     text = text[:close] + f',\n    "{name}": {{}}' + text[close:]
+    documents = text.index('"documents": {')
+    close = text.index('\n  }', documents)
+    doc_kind = 'collection' if kind == 'library' else 'app'
+    text = text[:close] + f',\n    "{name}": "{doc_kind}"' + text[close:]
     # CONTRIBUTING.md, with the license table of its kind.
     contributing = text.index('"repos": {', text.index('"contributing": {'))
     close = text.index('\n    }', contributing)
@@ -166,6 +191,65 @@ def register(name, kind):
     text = superbuild.read_text()
     text = insert_into_list(text, 'set(WORKSPACE_LIBRARIES' if kind == 'library' else 'set(WORKSPACE_APPS', name)
     superbuild.write_text(text)
+
+    if kind == 'app':
+        lower = name.lower()
+        presets_path = HERE / 'CMakePresets.json'
+        text = presets_path.read_text()
+        one_app = text.index('"name": "one-app"')
+        cache_vars = text.index('"cacheVariables": {', one_app)
+        close = text.index('\n            }', cache_vars)
+        text = text[:close] + f',\n                "WORKSPACE_BUILD_{name}": "OFF"' + text[close:]
+
+        configure_entry = (
+            ',\n'
+            '        {\n'
+            f'            "name": "{lower}",\n'
+            f'            "displayName": "{name} alone, against the sibling libraries: Debug",\n'
+            '            "inherits": "one-app",\n'
+            f'            "cacheVariables": {{ "WORKSPACE_BUILD_{name}": "ON" }}\n'
+            '        },\n'
+            '        {\n'
+            f'            "name": "{lower}-asan",\n'
+            f'            "displayName": "{name} alone: ASan and UBSan",\n'
+            f'            "inherits": ["{lower}", "sanitizers"]\n'
+            '        }'
+        )
+        build_marker = '\n    ],\n    "buildPresets":'
+        pos = text.index(build_marker)
+        text = text[:pos] + configure_entry + text[pos:]
+
+        build_entry = (
+            ',\n'
+            f'        {{ "name": "{lower}", "inherits": "base", "configurePreset": "{lower}" }},\n'
+            f'        {{ "name": "{lower}-asan", "inherits": "base", "configurePreset": "{lower}-asan" }}'
+        )
+        workflow_marker = '\n    ],\n    "workflowPresets":'
+        pos = text.index(workflow_marker)
+        text = text[:pos] + build_entry + text[pos:]
+
+        workflow_entry = (
+            ',\n'
+            '        {\n'
+            f'            "name": "{lower}",\n'
+            '            "steps": [\n'
+            f'                {{ "type": "configure", "name": "{lower}" }},\n'
+            f'                {{ "type": "build", "name": "{lower}" }}\n'
+            '            ]\n'
+            '        },\n'
+            '        {\n'
+            f'            "name": "{lower}-asan",\n'
+            '            "steps": [\n'
+            f'                {{ "type": "configure", "name": "{lower}-asan" }},\n'
+            f'                {{ "type": "build", "name": "{lower}-asan" }}\n'
+            '            ]\n'
+            '        }'
+        )
+        end_pos = text.rindex('\n    ]\n}')
+        text = text[:end_pos] + workflow_entry + text[end_pos:]
+
+        json.loads(text)
+        presets_path.write_text(text)
 
 
 def main():
@@ -243,7 +327,10 @@ def main():
     print(f'\nCreated {dest} ({args.kind}), phosphor-libs pinned at {commit[:12]}:')
     for rel in written:
         print(f'  {rel}')
-    print('Registered in workspace.repos, sync/repos.json and the superbuild (CMakeLists.txt).')
+    if args.kind == 'app':
+        print('Registered in workspace.repos, sync/repos.json and the superbuild (CMakeLists.txt, CMakePresets.json).')
+    else:
+        print('Registered in workspace.repos, sync/repos.json and the superbuild (CMakeLists.txt).')
     return 0
 
 

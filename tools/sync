@@ -84,7 +84,27 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
-ROOT = HERE.parent
+
+
+def main_workspace_dir(here=HERE):
+    """The main workspace checkout, even when this script runs from a worktree."""
+    here = Path(here).resolve()
+    if (here / '.git').is_file():
+        env = {k: v for k, v in os.environ.items()
+               if k not in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR')}
+        result = subprocess.run(
+            ['git', '-C', str(here), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            capture_output=True, text=True, env=env)
+        if result.returncode == 0 and result.stdout.strip():
+            common = Path(result.stdout.strip()).resolve()
+            if common.name == '.git':
+                return common.parent
+    if here.parent.parent.name == '.worktrees':
+        return here.parent.parent.parent / here.name
+    return here
+
+
+ROOT = main_workspace_dir(HERE).parent
 MANIFEST = json.loads((HERE / 'sync/repos.json').read_text())
 
 FORGE = MANIFEST['forge']
@@ -151,15 +171,24 @@ def repos_of(spec):
 
 
 def repo_dir(name):
-    return HERE if name == 'workspace' else ROOT / name
+    if name == 'workspace':
+        return HERE
+    if HERE.parent.parent == ROOT / '.worktrees':
+        worktree = HERE.parent / name
+        if (worktree / '.git').exists():
+            return worktree
+    return ROOT / name
 
 
 def history_dir(name):
     """A checkout of @p name to read commits from, or None: the sibling checkout, else the main checkout when this
     workspace is the worktree of a change set (../.worktrees/SET/workspace) and the set has no worktree of
     @p name. A worktree shares its commits with the main checkout."""
-    for root in (repo_dir(name), ROOT.parent.parent / name if ROOT.parent.name == '.worktrees' else None):
-        if root is not None and (root / '.git').exists():
+    candidates = [repo_dir(name), ROOT / name]
+    if ROOT.parent.name == '.worktrees':
+        candidates.append(ROOT.parent.parent / name)
+    for root in candidates:
+        if (root / '.git').exists():
             return root
     return None
 
