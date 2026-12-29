@@ -72,6 +72,7 @@
     "afterglow-agent-fleet": "other",
     "Lumen": "app",
     "Stria": "app",
+    "stria-pkgs": "collection",
     "Mullion": "app",
     "Lanthorn": "app",
     "design-language": "other",
@@ -173,6 +174,13 @@
       "Lumen": "app",
       "Stria": {
         "parts": [["The compiler, its tests, its tools and its documentation", "GPL-3.0-or-later"]],
+        "texts": "`LICENSES/`"
+      },
+      "stria-pkgs": {
+        "parts": [["The library packages, their tests and the scanner in `stria-wayland/tools/scanner/`", "LGPL-2.1-or-later"],
+                  ["The generated Wayland protocol bindings in `stria-wayland/src/protocol/`",
+                   "LGPL-2.1-or-later AND MIT, or LGPL-2.1-or-later AND HPND-sell-variant"],
+                  ["The example programs in `*/examples/` and `.github/workflows/ci.yml`", "GPL-3.0-or-later"]],
         "texts": "`LICENSES/`"
       },
       "Mullion": "app",

@@ -95,3 +95,7 @@ repositories:
     type: git
     url: git@github.com:phosphorworks/Stria.git
     version: main
+  stria-pkgs:
+    type: git
+    url: git@github.com:phosphorworks/stria-pkgs.git
+    version: main
