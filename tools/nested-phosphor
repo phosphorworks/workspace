@@ -3,14 +3,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run an isolated nested Phosphor compositor session for any phosphor-works app.
 
-  tools/nested-phosphor start [options]          start isolated D-Bus + Phosphor (+ --shell, --app ...)
+  tools/nested-phosphor start [options]          start isolated D-Bus + Phosphor (+ --de, --shell, --portal, --greeter, --app ...)
   tools/nested-phosphor shell [options]          start or restart Lambent inside the session
   tools/nested-phosphor run [--bg] -- CMD...     run a command inside the session environment
-  tools/nested-phosphor ctl phosphor|lambent ... invoke phosphorctl or lambentctl on the session
+  tools/nested-phosphor ctl TARGET ...           invoke phosphorctl, lambentctl, or afterglow ctl on the session
   tools/nested-phosphor capture PNG [OUTPUT]     capture one output framebuffer to PNG
   tools/nested-phosphor dump                     dump outputs, views, surfaces, and stats
   tools/nested-phosphor status [--json]          report session and managed process status
-  tools/nested-phosphor logs [NAME] [-n N]       show logs for compositor, shell, dbus, or an app
+  tools/nested-phosphor logs [NAME] [-n N]       show logs for compositor, shell, portal, dbus, or an app
   tools/nested-phosphor stop [--clean]           stop all managed processes by verified PID
 
 Every process runs in a private HOME, XDG_RUNTIME_DIR, XDG_*_HOME, private D-Bus session bus and
@@ -24,7 +24,8 @@ Phosphor runs with --test-mode (capture and dump) unless start gets --no-test-mo
 --no-session-bus omits that option, for a Phosphor that does not have it. Phosphor loads the Vulkan validation
 layers only when start gets --vulkan-validation.
 
-Which binary runs (phosphor, lambent, afterglow, lumen, facet, and their control tools):
+Which binary runs (phosphor, lambent, afterglow, aglow, aglow-mux, lumen, facet, mullion, lanthorn, and
+their control tools):
   1. --*-bin, then --*-build (no usable binary there is an error), then --build-dir.
   2. The change set: the build directories of the app's worktree and of the set's workspace.
   3. Every other build directory: the app's main checkout and the workspace superbuilds.
@@ -86,9 +87,12 @@ SCRUBBED_ENV_VARS = frozenset(
         "PIPEWIRE_RUNTIME_DIR",
         "SWAYSOCK",
         "LAMBENT_SOCKET",
+        "MULLION_SOCKET",
         "PHOSPHOR_SOCKET",
         "PHOSPHOR_PLACEMENT_SOCKET",
         "PHOSPHOR_APPEARANCE_SOCKET",
+        "PHOSPHOR_WORKS_PLUGIN_PATH",
+        "PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR",
         "PHOSPHOR_PRIVATE_SESSION_BUS",
         "PHOSPHOR_VULKAN_VALIDATION",
         "QT_QPA_PLATFORM",
@@ -96,10 +100,12 @@ SCRUBBED_ENV_VARS = frozenset(
         "QT_WAYLAND_RECONNECT",
         "XDG_CURRENT_DESKTOP",
         "XDG_SESSION_DESKTOP",
+        "XDG_SESSION_TYPE",
         "DESKTOP_SESSION",
         "KDE_FULL_SESSION",
         "KDE_SESSION_VERSION",
         "XDG_SESSION_ID",
+        "XCURSOR_PATH",
     }
 )
 
@@ -118,6 +124,7 @@ SANDBOX_SUITE = "/opt/phosphor-works"
 PATH_LIST_VARS = (
     "PATH", "QT_PLUGIN_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS",
     "XDG_CONFIG_DIRS", "VK_LAYER_PATH", "VK_ADD_LAYER_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES",
+    "PHOSPHOR_WORKS_PLUGIN_PATH", "PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR", "XCURSOR_PATH",
 )
 
 
@@ -133,7 +140,10 @@ SUITE_APP_LAYOUTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "lambentctl": ("Lambent", ("bin/lambentctl", "lambent/bin/lambentctl", "lambentctl")),
     "afterglow": ("Afterglow", ("afterglow/afterglow", "bin/afterglow", "afterglow")),
     "aglow": ("Afterglow", ("afterglow/aglow", "bin/aglow", "aglow")),
+    "aglow-mux": ("Afterglow", ("afterglow/aglow-mux", "bin/aglow-mux", "aglow-mux")),
     "facet": ("Facet", ("bin/facet", "facet")),
+    "mullion": ("Mullion", ("bin/mullion", "mullion/mullion", "mullion")),
+    "lanthorn": ("Lanthorn", ("bin/lanthorn", "lanthorn/lanthorn", "lanthorn")),
     "lumen": ("Lumen", ("bin/lumen", "lumen")),
 }
 
@@ -143,6 +153,62 @@ REQUIRED_COMPANIONS: dict[str, tuple[str, ...]] = {
     "lambent": ("lambentctl",),
     "afterglow": ("aglow",),
 }
+
+# Suite binaries exposed as wrapper scripts in <session_dir>/runtime/bin for cross-app PATH lookup.
+SUITE_LAUNCHER_TOOLS: tuple[str, ...] = (
+    "phosphorctl",
+    "lambentctl",
+    "facet",
+    "mullion",
+    "afterglow",
+    "aglow",
+    "aglow-mux",
+    "lumen",
+    "lanthorn",
+)
+
+# Repositories whose build trees can hold control or placement-engine seam plugins.
+SEAM_PLUGIN_REPOS: tuple[str, ...] = (
+    "Phosphor",
+    "Facet",
+    "Lambent",
+    "Afterglow",
+    "Mullion",
+    "Lanthorn",
+    "phosphor-engine-libs",
+)
+
+# Desktop entries staged into <session_dir>/runtime/share/applications/ for app launcher and matching.
+SUITE_DESKTOP_FILES: tuple[tuple[str, str], ...] = (
+    ("Afterglow", "data/org.phosphor_works.Afterglow.desktop"),
+    ("Facet", "data/org.phosphor_works.Facet.desktop"),
+    ("Mullion", "mullion/data/org.phosphor_works.Mullion.desktop"),
+    ("Lanthorn", "lanthorn/data/org.phosphor_works.Lanthorn.desktop"),
+    ("Lumen", "lumen/data/org.phosphor_works.Lumen.desktop"),
+    ("Lambent", "lambent/data/org.phosphor_works.Lambent.desktop.in"),
+)
+
+# Shader pack directories staged from phosphor-shader-packs into <session_dir>/runtime/share/.
+SHADER_PACK_MAPPINGS: tuple[tuple[str, str], ...] = (
+    ("packs/surface", "phosphor-works/shaders/surface"),
+    ("packs/animation", "phosphor-works/shaders/animations"),
+    ("packs/overlay", "phosphor-works/shaders/overlays"),
+    ("packs/pointer", "phosphor-works/shaders/pointer"),
+    ("curves", "phosphor-works/curves"),
+)
+
+# Placement engine data directories staged from phosphor-engine-libs/data into <session_dir>/runtime/share/.
+ENGINE_DATA_MAPPINGS: tuple[tuple[str, str], ...] = (
+    ("data/algorithms", "phosphor-works/algorithms"),
+    ("data/layouts", "phosphor-works/layouts"),
+    ("data/scrolling-templates", "phosphor-works/scrolling-templates"),
+)
+
+# Standard locations for xdg-desktop-portal on Linux distributions.
+PORTAL_SEARCH_PATHS: tuple[str, ...] = (
+    "/usr/libexec/xdg-desktop-portal",
+    "/usr/lib/xdg-desktop-portal",
+)
 
 
 class HarnessError(RuntimeError):
@@ -1247,12 +1313,13 @@ def sandbox_cwd(cwd: str, state: dict[str, Any], home: str) -> str:
 # DBUS_SYSTEM_BUS_ADDRESS, libdbus falls back to the host's system bus.
 SESSION_ENV_KEYS = frozenset(
     {"HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-     "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "PHOSPHOR_SOCKET", "LAMBENT_SOCKET", "WAYLAND_DISPLAY",
+     "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "PHOSPHOR_SOCKET", "LAMBENT_SOCKET",
+     "PHOSPHOR_PLACEMENT_SOCKET", "PHOSPHOR_APPEARANCE_SOCKET", "WAYLAND_DISPLAY",
      "PHOSPHOR_NESTED_DIR", "PHOSPHOR_NESTED_SESSION", "PIPEWIRE_RUNTIME_DIR"}
 )
 
 
-# The folder of the session directory that the compositor's PATH starts with (see write_lambentctl_launcher)
+# The folder of the session directory that PATH starts with (see write_suite_launchers)
 LAUNCHER_DIR = "runtime/bin"
 
 
@@ -1288,18 +1355,61 @@ def prepare_launch(state: dict[str, Any], cmd: list[str], env: dict[str, str]) -
     programs += [p for p in (state.get("binaries") or {}).values() if p and p not in programs]
     libs: list[str] = []
     binds: list[str] = []
+    shows = lambda folder: sandbox_shows(str(folder), state)  # noqa: E731
+    refused = lambda folder: bind_refused(str(folder), state["identity"], state["session_dir"])  # noqa: E731
     for program in programs:  # the program's own libraries first, then those of the session's other binaries
-        shows = lambda folder: sandbox_shows(str(folder), state)  # noqa: E731
-        refused = lambda folder: bind_refused(str(folder), state["identity"], state["session_dir"])  # noqa: E731
         for d in library_dirs(Path(program), Path(suite_root), shows, refused):
             if not d.is_relative_to(suite_root):
                 binds.append(str(d))  # outside the suite, so it shows at its own path
             if (moved_dir := to_sandbox_path(str(d), suite_root)) not in libs:
                 libs.append(moved_dir)
         # A session process can start the session's other binaries by name, so their folders show too.
-        folder = Path(os.path.realpath(program)).parent
+        real_program = Path(os.path.realpath(program))
+        folder = real_program.parent
         if program != cmd[0] and not (folder.is_relative_to(suite_root) or shows(folder) or refused(folder)):
             binds.append(str(folder))
+        if os.path.isabs(program) and os.path.exists(program):
+            for extra_dir in (*plugin_dirs_near(real_program), *qml_import_dirs_near(real_program, Path(suite_root))):
+                d = Path(os.path.realpath(extra_dir))
+                if d.is_dir() and not (d.is_relative_to(suite_root) or shows(d) or refused(d)):
+                    binds.append(str(d))
+    # Staged seam plugins are copied into runtime/plugins/, so their source DT_RUNPATH dirs must be in LD_LIBRARY_PATH.
+    for plugin_src in state.get("staged_plugin_sources") or []:
+        if not plugin_src or not os.path.isabs(plugin_src) or not os.path.isfile(plugin_src):
+            continue
+        try:
+            plugin_libs = library_dirs(Path(plugin_src), Path(suite_root), shows, refused)
+        except HarnessError:
+            continue
+        for d in plugin_libs:
+            if not d.is_relative_to(suite_root):
+                binds.append(str(d))
+            if (moved_dir := to_sandbox_path(str(d), suite_root)) not in libs:
+                libs.append(moved_dir)
+    # Out-of-suite suite_binaries, their libraries, and QML/Qt plugin dirs must be bound when allowed.
+    for prog in (state.get("suite_binaries") or {}).values():
+        if not prog or prog in programs or not os.path.isabs(prog) or not os.path.exists(prog):
+            continue
+        real_prog = Path(os.path.realpath(prog))
+        folder = real_prog.parent
+        if not (folder.is_relative_to(suite_root) or shows(folder) or refused(folder)):
+            binds.append(str(folder))
+        try:
+            for d in library_dirs(real_prog, Path(suite_root), shows, refused):
+                if not d.is_relative_to(suite_root) and not refused(d):
+                    binds.append(str(d))
+        except HarnessError:
+            pass
+        for extra_dir in (*plugin_dirs_near(real_prog), *qml_import_dirs_near(real_prog, Path(suite_root))):
+            d = Path(os.path.realpath(extra_dir))
+            if d.is_dir() and not (d.is_relative_to(suite_root) or shows(d) or refused(d)):
+                binds.append(str(d))
+    for raw_dir in (*(state.get("qml_import_paths") or []), *(state.get("qt_plugin_paths") or [])):
+        if not raw_dir:
+            continue
+        d = Path(os.path.realpath(raw_dir))
+        if d.is_dir() and not (d.is_relative_to(suite_root) or shows(d) or refused(d)):
+            binds.append(str(d))
     if libs:
         out["LD_LIBRARY_PATH"] = ":".join(libs + ([out["LD_LIBRARY_PATH"]] if out.get("LD_LIBRARY_PATH") else []))
     display = out.get("WAYLAND_DISPLAY", "")
@@ -1321,12 +1431,14 @@ def build_compositor_command(
     xwayland: bool = False,
     vulkan_validation: bool = False,
     extra_args: list[str] | None = None,
+    kiosk_cmd: list[str] | None = None,
 ) -> list[str]:
     """The Phosphor command line of a session.
 
     Test mode gives the capture and dump IPC only. With session_bus, a screen reader on its session bus can
     also read Phosphor in test mode. The Vulkan validation layers cost a large part of the compositor's CPU time, so
-    they load only when vulkan_validation is set.
+    they load only when vulkan_validation is set. With kiosk_cmd, Phosphor runs in --kiosk mode with the given
+    single client command after '--' (for example --greeter with lanthorn).
     """
     cmd = [str(phosphor_bin), f"--backend={backend}", "--print-socket", "--print-ipc-socket"]
     if test_mode:
@@ -1339,7 +1451,12 @@ def build_compositor_command(
         cmd.append("--no-xwayland")
     for spec in outputs:
         cmd.extend(["--output", spec])
+    if kiosk_cmd:
+        cmd.append("--kiosk")
     cmd.extend(extra_args or [])
+    if kiosk_cmd:
+        cmd.append("--")
+        cmd.extend(kiosk_cmd)
     return cmd
 
 
@@ -1639,6 +1756,381 @@ def cache_value(build: Path, key: str) -> str:
         return ""
     match = re.search(rf"^{re.escape(key)}:[A-Z]+=(.*)$", text, re.M)
     return match.group(1).strip() if match else ""
+
+
+_IPC_PLAIN_BYTES = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+_UNIX_SOCKET_PATH_LIMIT = 108  # sizeof(sockaddr_un::sun_path) on Linux
+
+
+def ipc_display_name(wayland_display: str, runtime_dir: str = "") -> str:
+    """Sanitize WAYLAND_DISPLAY the same way as PhosphorIpc::IpcRouter::displayName()."""
+    display = wayland_display
+    if runtime_dir:
+        prefix = runtime_dir if runtime_dir.endswith("/") else runtime_dir + "/"
+        if display.startswith(prefix):
+            display = display[len(prefix) :]
+    raw = display.encode("utf-8")
+    if raw.startswith(b"/"):
+        raw = raw[1:]
+    if not raw:
+        return "wayland-0"
+    return "".join(chr(b) if b in _IPC_PLAIN_BYTES else "_" for b in raw)
+
+
+def display_socket_path(runtime_dir: Path, app_name: str, wayland_display: str) -> str:
+    """Compute the display-scoped IPC socket path matching PhosphorIpc::IpcRouter::displaySocketPath()."""
+    clean_runtime = os.path.normpath(str(runtime_dir))
+    safe_display = ipc_display_name(wayland_display, clean_runtime)
+    path = os.path.join(clean_runtime, f"{app_name}-{safe_display}.sock")
+    if len(path.encode("utf-8")) >= _UNIX_SOCKET_PATH_LIMIT:
+        return ""
+    return path
+
+
+def appearance_socket_path(runtime_dir: Path) -> Path:
+    """Compute Lambent's appearance IPC socket path matching AppearanceIpcTarget::socketPath()."""
+    return runtime_dir / "phosphor-appearance.sock"
+
+
+def qml_import_dirs_near(binary: Path | None, suite_root: Path | None = None) -> list[str]:
+    """The build-tree qml_install directories near binary."""
+    found: list[str] = []
+    if binary is None:
+        return found
+    candidates: list[Path] = []
+    tree = build_tree_of(binary.resolve(), suite_root.resolve() if suite_root else None)
+    if tree is not None:
+        candidates.append(tree / "qml_install")
+    for parent in (binary.parent, binary.parent.parent, binary.parent.parent.parent):
+        candidates.append(parent / "qml_install")
+    for qml_dir in candidates:
+        if qml_dir.is_dir():
+            resolved = str(qml_dir.resolve())
+            if resolved not in found:
+                found.append(resolved)
+    return found
+
+
+def _plugin_build_tiers(
+    ctx: RepoContext,
+    *,
+    explicit_builds: list[Path] | None = None,
+    superbuild_dir: str | None = None,
+) -> list[list[Path]]:
+    """Build directory tiers in priority order for seam plugins and build-tree QML modules.
+
+    1. Explicit build directories (--phosphor-build, --lambent-build, --lanthorn-build, and build trees of explicit --*-bin flags).
+    2. --build-dir (explicit superbuild directory).
+    3. Change set builds (worktree workspace and repo builds).
+    4. Main suite builds (workspace and repo builds).
+    """
+    raw_tiers: list[list[Path]] = []
+    if explicit_builds:
+        raw_tiers.append([p.expanduser().resolve() for p in explicit_builds if p])
+    if superbuild_dir:
+        raw_tiers.append([Path(superbuild_dir).expanduser().resolve()])
+    if ctx.change_set:
+        set_root = ctx.suite_root / ".worktrees" / ctx.change_set
+        cs_builds = _build_dirs(set_root / "workspace")
+        for repo in SEAM_PLUGIN_REPOS:
+            cs_builds += _build_dirs(set_root / repo)
+        raw_tiers.append(cs_builds)
+    main_builds = _build_dirs(ctx.workspace_dir) + _build_dirs(ctx.suite_root / "workspace")
+    for repo in SEAM_PLUGIN_REPOS:
+        main_builds += _build_dirs(ctx.suite_root / repo)
+    raw_tiers.append(main_builds)
+
+    seen: set[Path] = set()
+    tiers: list[list[Path]] = []
+    for tier in raw_tiers:
+        kept: list[Path] = []
+        for b in tier:
+            if not b.is_dir():
+                continue
+            resolved = b.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                kept.append(resolved)
+        if kept:
+            tiers.append(kept)
+    return tiers
+
+
+def resolve_qml_import_paths(
+    binaries: list[Path],
+    ctx: RepoContext,
+    *,
+    explicit_builds: list[Path] | None = None,
+    superbuild_dir: str | None = None,
+) -> list[str]:
+    """Discover build-tree qml_install directories from chosen binaries, explicit builds, and --build-dir."""
+    found: list[str] = []
+
+    def add_dir(path: Path) -> None:
+        if path.is_dir():
+            resolved = str(path.resolve())
+            if resolved not in found:
+                found.append(resolved)
+
+    for build in explicit_builds or []:
+        add_dir(build / "qml_install")
+        for repo in SEAM_PLUGIN_REPOS:
+            add_dir(build / repo / "qml_install")
+    for binary in binaries:
+        for qml_dir in qml_import_dirs_near(binary, ctx.suite_root):
+            if qml_dir not in found:
+                found.append(qml_dir)
+    if superbuild_dir:
+        sb = Path(superbuild_dir).expanduser().resolve()
+        add_dir(sb / "qml_install")
+        for repo in SEAM_PLUGIN_REPOS:
+            add_dir(sb / repo / "qml_install")
+    if not found and ctx.change_set:
+        set_root = ctx.suite_root / ".worktrees" / ctx.change_set
+        candidates = [
+            b / "qml_install"
+            for b in (_build_dirs(set_root / "workspace") + [d for r in SEAM_PLUGIN_REPOS for d in _build_dirs(set_root / r)])
+            if (b / "qml_install").is_dir()
+        ]
+        for qml_dir in sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True):
+            add_dir(qml_dir)
+    return found
+
+
+def _seam_plugin_candidates(build: Path, seam: str) -> list[Path]:
+    """Find candidate .so files for a seam inside one build directory."""
+    candidates: list[Path] = []
+    search_dirs: list[Path] = [build / "plugins" / seam]
+    if seam == "control":
+        for repo in SEAM_PLUGIN_REPOS:
+            search_dirs.append(build / repo / "plugins" / "control")
+        for direct in (
+            build / "settings" / "modules" / "phosphor" / "phosphor.so",
+            build / "Phosphor" / "settings" / "modules" / "phosphor" / "phosphor.so",
+        ):
+            if direct.is_file():
+                candidates.append(direct)
+    elif seam == "placement-engine":
+        for repo in ("Phosphor", "phosphor-engine-libs", "Facet"):
+            search_dirs.append(build / repo / "plugins" / "placement-engine")
+    for folder in search_dirs:
+        if not folder.is_dir():
+            continue
+        for entry in sorted(folder.glob("*.so")):
+            if entry.is_file():
+                candidates.append(entry)
+    return candidates
+
+
+def stage_seam_plugins(
+    session_dir: Path,
+    ctx: RepoContext,
+    *,
+    explicit_builds: list[Path] | None = None,
+    superbuild_dir: str | None = None,
+) -> tuple[Path, dict[str, list[str]], list[str]]:
+    """Copy discovered control and placement-engine .so plugins into <session_dir>/runtime/plugins/.
+
+    Every file is copied (never symlinked) with mode 0o755 (user-owned, go-w) so PluginCatalog accepts it
+    inside hide_lights and bubblewrap user namespaces where root-owned system files appear as nobody (65534).
+    Higher-priority tiers win. Within one tier, the newest modification time wins.
+    """
+    plugins_root = session_dir / "runtime" / "plugins"
+    if plugins_root.is_symlink():
+        plugins_root.unlink()
+    plugins_root.mkdir(parents=True, exist_ok=True)
+    os.chmod(plugins_root, 0o755)
+
+    tiers = _plugin_build_tiers(ctx, explicit_builds=explicit_builds, superbuild_dir=superbuild_dir)
+    staged: dict[str, list[str]] = {}
+    staged_sources: list[str] = []
+    for seam in ("control", "placement-engine"):
+        seam_dir = plugins_root / seam
+        if seam_dir.is_symlink():
+            seam_dir.unlink()
+        seam_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(seam_dir, 0o755)
+        chosen: dict[str, Path] = {}
+        for tier in tiers:
+            tier_best: dict[str, tuple[float, Path]] = {}
+            for build in tier:
+                for cand in _seam_plugin_candidates(build, seam):
+                    name = cand.name
+                    if name in chosen:
+                        continue
+                    try:
+                        mtime = cand.stat().st_mtime
+                    except OSError:
+                        continue
+                    prev = tier_best.get(name)
+                    if prev is None or mtime > prev[0]:
+                        tier_best[name] = (mtime, cand)
+            for name, (_mtime, src) in tier_best.items():
+                chosen[name] = src
+        names: list[str] = []
+        expected: set[str] = set()
+        for name in sorted(chosen):
+            src = chosen[name]
+            dst = seam_dir / name
+            tmp_dst = seam_dir / f".{name}.tmp"
+            tmp_dst.unlink(missing_ok=True)
+            shutil.copyfile(src, tmp_dst)
+            os.chmod(tmp_dst, 0o755)
+            if dst.is_dir() and not dst.is_symlink():
+                shutil.rmtree(dst)
+            os.replace(tmp_dst, dst)
+            names.append(name)
+            expected.add(name)
+            staged_sources.append(str(src.resolve()))
+        for stale in list(seam_dir.iterdir()):
+            if stale.name not in expected:
+                if stale.is_dir() and not stale.is_symlink():
+                    shutil.rmtree(stale)
+                else:
+                    stale.unlink(missing_ok=True)
+        staged[seam] = names
+    return plugins_root, staged, staged_sources
+
+
+def _copy_data_tree(
+    src: Path,
+    dst: Path,
+    *,
+    exclude_dotfiles: bool = False,
+    exclude_names: frozenset[str] = frozenset(),
+) -> None:
+    """Copy a data directory tree as plain files (no symlinks) for host and bwrap compatibility."""
+    if dst.is_symlink():
+        dst.unlink()
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src.iterdir()):
+        if exclude_dotfiles and item.name.startswith("."):
+            continue
+        if item.name in exclude_names:
+            continue
+        if item.is_symlink() and item.is_dir():
+            continue
+        target = dst / item.name
+        if item.is_dir():
+            _copy_data_tree(item, target, exclude_dotfiles=exclude_dotfiles, exclude_names=exclude_names)
+        elif item.is_file():
+            if target.is_symlink():
+                target.unlink()
+            shutil.copyfile(item, target)
+
+
+def _find_repo_path(ctx: RepoContext, repo_name: str, rel_path: str) -> Path | None:
+    """Locate rel_path in the change set worktree of repo_name first, else its main checkout."""
+    for root in _candidate_repo_roots(ctx, repo_name):
+        candidate = root / rel_path
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def stage_shared_data(session_dir: Path, ctx: RepoContext) -> Path:
+    """Stage full-DE shared assets into <session_dir>/runtime/share/ for XDG_DATA_DIRS.
+
+    Stages shader packs, placement engine data, placement host descriptors, suite .desktop entries,
+    and xdg-desktop-portal configuration files, preferring change-set worktrees over main checkouts.
+    """
+    share_root = session_dir / "runtime" / "share"
+    share_root.mkdir(parents=True, exist_ok=True)
+    os.chmod(share_root, 0o755)
+
+    # 1. Shader packs and curves from phosphor-shader-packs.
+    for src_rel, dst_rel in SHADER_PACK_MAPPINGS:
+        src = _find_repo_path(ctx, "phosphor-shader-packs", src_rel)
+        if src is not None and src.is_dir():
+            _copy_data_tree(
+                src,
+                share_root / dst_rel,
+                exclude_dotfiles=True,
+                exclude_names=frozenset({"p_generated.glsl"}),
+            )
+
+    # 2. Algorithms, layouts, and scrolling templates from phosphor-engine-libs/data.
+    for src_rel, dst_rel in ENGINE_DATA_MAPPINGS:
+        src = _find_repo_path(ctx, "phosphor-engine-libs", src_rel)
+        if src is not None and src.is_dir():
+            _copy_data_tree(src, share_root / dst_rel, exclude_dotfiles=True)
+
+    # 3. Phosphor placement host descriptor (so Facet's placement.so detects Phosphor).
+    host_desc = _find_repo_path(ctx, "Phosphor", "data/placement-hosts/phosphor.json")
+    if host_desc is not None and host_desc.is_file():
+        dst = share_root / "phosphor-works" / "placement-hosts" / "phosphor.json"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(host_desc, dst)
+
+    # 4. Suite .desktop entries (substituting build/install bindir tokens in .desktop.in templates).
+    apps_dir = share_root / "applications"
+    for repo_name, rel_path in SUITE_DESKTOP_FILES:
+        src = _find_repo_path(ctx, repo_name, rel_path)
+        if src is None or not src.is_file():
+            continue
+        apps_dir.mkdir(parents=True, exist_ok=True)
+        if src.name.endswith(".desktop.in"):
+            text = src.read_text(encoding="utf-8")
+            text = re.sub(r"@[A-Z0-9_]*BINDIR@/", "", text)
+            (apps_dir / src.name.removesuffix(".in")).write_text(text, encoding="utf-8")
+        else:
+            shutil.copyfile(src, apps_dir / src.name)
+
+    # 5. Portal configuration (Phosphor preference file + Lambent portal backend descriptor).
+    portals_conf = _find_repo_path(ctx, "Phosphor", "data/session/phosphor-portals.conf")
+    if portals_conf is not None and portals_conf.is_file():
+        dst = share_root / "xdg-desktop-portal" / "phosphor-portals.conf"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(portals_conf, dst)
+
+    lambent_portal = _find_repo_path(ctx, "Lambent", "lambent/data/lambent.portal")
+    if lambent_portal is not None and lambent_portal.is_file():
+        dst = share_root / "xdg-desktop-portal" / "portals" / "lambent.portal"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(lambent_portal, dst)
+
+    return share_root
+
+
+def discover_suite_binaries(
+    ctx: RepoContext,
+    *,
+    superbuild_dir: str | None = None,
+    existing: dict[str, str] | None = None,
+    include_lambent: bool = False,
+) -> dict[str, str]:
+    """Discover available suite binaries for runtime/bin launchers using the standard priority rule."""
+    found: dict[str, str] = {}
+    recorded = existing or {}
+    afterglow_choice: BinaryChoice | None = None
+
+    for tool in SUITE_LAUNCHER_TOOLS:
+        if recorded.get(tool):
+            found[tool] = recorded[tool]
+            continue
+        if tool == "lambentctl" and not include_lambent:
+            continue
+        try:
+            if tool in ("aglow", "aglow-mux") and afterglow_choice is not None:
+                choice = companion_binary(tool, afterglow_choice, ctx, superbuild_dir=superbuild_dir)
+            else:
+                choice = choose_suite_binary(tool, ctx, superbuild_dir=superbuild_dir)
+        except HarnessError:
+            choice = None
+        if choice is not None:
+            found[tool] = str(choice.path)
+            if tool == "afterglow":
+                afterglow_choice = choice
+    return found
+
+
+def find_xdg_desktop_portal() -> Path | None:
+    """Locate the host xdg-desktop-portal executable, or None if not installed."""
+    for candidate in PORTAL_SEARCH_PATHS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return Path(candidate)
+    which = shutil.which("xdg-desktop-portal")
+    return Path(which) if which else None
 
 
 def resolve_lambent_shell_tree(ctx: RepoContext, lambent_bin: Path | None = None) -> tuple[Path, str] | None:
@@ -2076,6 +2568,9 @@ def write_env_file(session_dir: Path, state: dict[str, Any], host_env: dict[str,
     host_home = host_env.get("HOME", "")
     data_dirs = drop_home_dirs(host_env.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share"), host_home)
     config_dirs = drop_home_dirs(host_env.get("XDG_CONFIG_DIRS", "/etc/xdg"), host_home)
+    effective_data_dirs = data_dirs or "/usr/local/share:/usr/share"
+    if state.get("share_dir"):
+        effective_data_dirs = f"{state['share_dir']}:{effective_data_dirs}"
 
     keep_system_bus = bool(state.get("keep_system_bus", False))
     keep_pipewire = bool(state.get("keep_pipewire", False))
@@ -2087,8 +2582,10 @@ def write_env_file(session_dir: Path, state: dict[str, Any], host_env: dict[str,
         "XDG_DATA_HOME": str(home_dir / "data"),
         "XDG_CACHE_HOME": str(home_dir / "cache"),
         "XDG_STATE_HOME": str(home_dir / "state"),
-        "XDG_DATA_DIRS": data_dirs or "/usr/local/share:/usr/share",
+        "XDG_DATA_DIRS": effective_data_dirs,
         "XDG_CONFIG_DIRS": config_dirs or "/etc/xdg",
+        "XDG_CURRENT_DESKTOP": "Phosphor",
+        "XDG_SESSION_TYPE": "wayland",
         "WAYLAND_DISPLAY": state["wayland_display"],
         "PHOSPHOR_SOCKET": state["phosphor_socket"],
         "LAMBENT_SOCKET": state["lambent_socket"],
@@ -2099,6 +2596,18 @@ def write_env_file(session_dir: Path, state: dict[str, Any], host_env: dict[str,
         "PHOSPHOR_NESTED_DIR": str(session_dir),
         "PHOSPHOR_NESTED_SESSION": state["session"],
     }
+
+    if state.get("placement_socket"):
+        curated["PHOSPHOR_PLACEMENT_SOCKET"] = state["placement_socket"]
+    appearance_sock = state.get("appearance_socket") or (
+        str(appearance_socket_path(runtime_dir)) if is_unix_socket(appearance_socket_path(runtime_dir)) else ""
+    )
+    if appearance_sock:
+        curated["PHOSPHOR_APPEARANCE_SOCKET"] = appearance_sock
+    if state.get("plugin_dir"):
+        plugin_dir = state["plugin_dir"]
+        curated["PHOSPHOR_WORKS_PLUGIN_PATH"] = plugin_dir
+        curated["PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR"] = str(Path(plugin_dir) / "placement-engine")
 
     binaries = state.get("binaries", {})
     if binaries.get("phosphorctl"):
@@ -2146,7 +2655,13 @@ def write_env_file(session_dir: Path, state: dict[str, Any], host_env: dict[str,
         joined_plugins = shlex.quote(":".join(plugin_paths))
         lines.append(f'export QT_PLUGIN_PATH={joined_plugins}"${{QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}}"')
 
-    path_prepend: list[str] = list(state.get("path_prepend", []))
+    qml_paths: list[str] = list(state.get("qml_import_paths", []))
+    if qml_paths:
+        joined_qml = shlex.quote(":".join(qml_paths))
+        lines.append(f'export QML_IMPORT_PATH={joined_qml}"${{QML_IMPORT_PATH:+:$QML_IMPORT_PATH}}"')
+
+    launcher_dir = str(session_dir / LAUNCHER_DIR)
+    path_prepend: list[str] = [launcher_dir] + [d for d in state.get("path_prepend", []) if d != launcher_dir]
     if path_prepend:
         joined_path = shlex.quote(":".join(path_prepend))
         lines.append(f'export PATH={joined_path}"${{PATH:+:$PATH}}"')
@@ -2188,11 +2703,18 @@ def _tail_file(path: Path, lines: int = 40) -> str:
     return "\n".join(content[-lines:])
 
 
-def build_client_env(state: dict[str, Any], extra_plugin_paths: list[str] | None = None) -> dict[str, str]:
-    """Build the clean client environment for launching apps, shells, and ctl against an active session.
-    extra_plugin_paths (the plugin directories of an app's own build) come before the session's."""
+def build_client_env(
+    state: dict[str, Any],
+    extra_plugin_paths: list[str] | None = None,
+    extra_qml_import_paths: list[str] | None = None,
+) -> dict[str, str]:
+    """Build the clean client environment for launching apps, shells, portals, and ctl against an active session.
+    extra_plugin_paths and extra_qml_import_paths (of an app's own build) come before the session's."""
     session_dir = Path(state["session_dir"])
+    runtime_dir = session_dir / "runtime"
     env = build_private_env(os.environ.copy(), session_dir, **env_options(state))
+    env["XDG_CURRENT_DESKTOP"] = "Phosphor"
+    env["XDG_SESSION_TYPE"] = "wayland"
     env["WAYLAND_DISPLAY"] = state["wayland_display"]
     env["PHOSPHOR_SOCKET"] = state["phosphor_socket"]
     env["LAMBENT_SOCKET"] = state["lambent_socket"]
@@ -2200,6 +2722,23 @@ def build_client_env(state: dict[str, Any], extra_plugin_paths: list[str] | None
     env["QT_QPA_PLATFORM"] = "wayland"
     env["PHOSPHOR_NESTED_DIR"] = str(session_dir)
     env["PHOSPHOR_NESTED_SESSION"] = state["session"]
+
+    if state.get("placement_socket"):
+        env["PHOSPHOR_PLACEMENT_SOCKET"] = state["placement_socket"]
+    appearance_sock = state.get("appearance_socket") or (
+        str(appearance_socket_path(runtime_dir)) if is_unix_socket(appearance_socket_path(runtime_dir)) else ""
+    )
+    if appearance_sock:
+        env["PHOSPHOR_APPEARANCE_SOCKET"] = appearance_sock
+    if state.get("plugin_dir"):
+        plugin_dir = state["plugin_dir"]
+        env["PHOSPHOR_WORKS_PLUGIN_PATH"] = plugin_dir
+        env["PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR"] = str(Path(plugin_dir) / "placement-engine")
+    if state.get("share_dir"):
+        share_dir = state["share_dir"]
+        existing_data = env.get("XDG_DATA_DIRS", "")
+        if share_dir not in existing_data.split(":"):
+            env["XDG_DATA_DIRS"] = f"{share_dir}:{existing_data}" if existing_data else share_dir
 
     plugin_paths: list[str] = list(extra_plugin_paths or [])
     plugin_paths += [p for p in state.get("qt_plugin_paths", []) if p not in plugin_paths]
@@ -2209,7 +2748,16 @@ def build_client_env(state: dict[str, Any], extra_plugin_paths: list[str] | None
     if plugin_paths:
         env["QT_PLUGIN_PATH"] = ":".join(plugin_paths)
 
-    extra_path_dirs: list[str] = list(state.get("path_prepend", []))
+    qml_paths: list[str] = list(extra_qml_import_paths or [])
+    qml_paths += [p for p in state.get("qml_import_paths", []) if p not in qml_paths]
+    existing_qml = env.get("QML_IMPORT_PATH", "")
+    if existing_qml:
+        qml_paths.append(existing_qml)
+    if qml_paths:
+        env["QML_IMPORT_PATH"] = ":".join(qml_paths)
+
+    launcher_dir = str(session_dir / LAUNCHER_DIR)
+    extra_path_dirs: list[str] = [launcher_dir] + [d for d in state.get("path_prepend", []) if d != launcher_dir]
     if extra_path_dirs:
         env["PATH"] = ":".join(extra_path_dirs + ([env["PATH"]] if env.get("PATH") else []))
 
@@ -2264,38 +2812,106 @@ def _sweep_dbus_activated(dbus_address: str) -> None:
         stop_recorded_process({"pid": pid, "pid_start": start}, timeout=2.0)
 
 
-def write_lambentctl_launcher(state: dict[str, Any]) -> None:
-    """Write LAUNCHER_DIR/lambentctl in the session directory, which starts the lambentctl of the session.
+def _launcher_sandbox_libs(state: dict[str, Any], program: str) -> str:
+    """Compute the sandbox-translated LD_LIBRARY_PATH entries needed by program."""
+    suite_root = state["identity"]["suite_root"]
+    shows = lambda folder: sandbox_shows(str(folder), state)  # noqa: E731
+    refused = lambda folder: bind_refused(str(folder), state["identity"], state["session_dir"])  # noqa: E731
+    libs = [to_sandbox_path(str(d), suite_root) for d in library_dirs(Path(program), Path(suite_root), shows, refused)]
+    return ":".join(dict.fromkeys(libs))
 
-    The PATH of the running compositor cannot change, but the shell command can choose another Lambent build.
-    So the compositor's PATH has this folder, and each start of a shell writes the launcher again. Without a
-    lambentctl in the session, or with one that the sandbox must not show, there is no launcher."""
-    launcher = Path(state["session_dir"]) / LAUNCHER_DIR / "lambentctl"
-    launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    program = (state.get("binaries") or {}).get("lambentctl", "")
-    if not program:
-        launcher.unlink(missing_ok=True)
-        return
-    if _sandboxed(state):
-        folder = os.path.dirname(os.path.realpath(program))
-        inside = Path(folder).is_relative_to(state["identity"]["suite_root"]) or sandbox_shows(folder, state)
-        if not inside and bind_refused(folder, state["identity"], state["session_dir"]):
-            print(f"nested-phosphor: warning: the sandbox cannot show {program}, so a lock screen does not come back "
-                  "after the shell restarts", file=sys.stderr)
+
+def _launcher_path_list(dirs: list[str], state: dict[str, Any]) -> str:
+    """Translate and filter a list of build-tree directories for a launcher wrapper."""
+    if not dirs:
+        return ""
+    if not _sandboxed(state):
+        return ":".join(dict.fromkeys(dirs))
+    suite_root = state["identity"]["suite_root"]
+    leaks = state["identity"].get("account_words") or host_identity_words(dict(os.environ))
+    kept: list[str] = []
+    for d in dirs:
+        moved = to_sandbox_path(d, suite_root)
+        if not text_names_account(suite_free(moved, suite_root), leaks) and moved not in kept:
+            kept.append(moved)
+    return ":".join(kept)
+
+
+def write_suite_launchers(
+    state: dict[str, Any], tools: tuple[str, ...] | list[str] | None = None
+) -> dict[str, str]:
+    """Write executable wrapper scripts in LAUNCHER_DIR for discovered suite binaries.
+
+    The PATH of the running compositor and clients starts with LAUNCHER_DIR so cross-app launches
+    (compositor keybinds, PhosphorApps::openSettings/openEditor, Lambent launcher, lock command) resolve
+    to the session's chosen builds with matching LD_LIBRARY_PATH, QT_PLUGIN_PATH, and QML_IMPORT_PATH.
+    """
+    launcher_dir = Path(state["session_dir"]) / LAUNCHER_DIR
+    launcher_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    binary_map: dict[str, str] = {
+        **(state.get("suite_binaries") or {}),
+        **{k: v for k, v in (state.get("binaries") or {}).items() if v},
+    }
+    target_tools = list(tools) if tools is not None else list(SUITE_LAUNCHER_TOOLS)
+    written: dict[str, str] = {}
+
+    for tool in target_tools:
+        launcher = launcher_dir / tool
+        program = binary_map.get(tool, "")
+        if not program:
             launcher.unlink(missing_ok=True)
-            return
-    lines = ["#!/bin/sh"]
-    if _sandboxed(state):
-        # The compositor's sandbox has the library folders of the build that the session started with
-        libs = prepare_launch(state, [program], {})[1].get("LD_LIBRARY_PATH", "")
-        program = to_sandbox_path(os.path.realpath(program), state["identity"]["suite_root"])
-        if libs:
-            lines.append(f"export LD_LIBRARY_PATH={shlex.quote(libs)}")
-    lines.append(f'exec {shlex.quote(program)} "$@"')
-    new = launcher.with_suffix(".new")
-    new.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    new.chmod(0o700)
-    os.replace(new, launcher)
+            continue
+        real = os.path.realpath(program)
+        lines = ["#!/bin/sh"]
+        if _sandboxed(state):
+            suite_root = state["identity"]["suite_root"]
+            folder = os.path.dirname(real)
+            inside = Path(folder).is_relative_to(suite_root) or sandbox_shows(folder, state)
+            if not inside and bind_refused(folder, state["identity"], state["session_dir"]):
+                if tool == "lambentctl":
+                    print(
+                        f"nested-phosphor: warning: the sandbox cannot show {program}, so a lock screen does not "
+                        "come back after the shell restarts",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"nested-phosphor: warning: the sandbox cannot show {program}, skipping launcher {tool}",
+                        file=sys.stderr,
+                    )
+                launcher.unlink(missing_ok=True)
+                continue
+            try:
+                libs = _launcher_sandbox_libs(state, program)
+            except HarnessError as exc:
+                print(f"nested-phosphor: warning: skipping launcher {tool}: {exc}", file=sys.stderr)
+                launcher.unlink(missing_ok=True)
+                continue
+            exec_program = to_sandbox_path(real, suite_root)
+            if libs:
+                lines.append(f'export LD_LIBRARY_PATH={shlex.quote(libs)}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"')
+        else:
+            exec_program = program
+
+        qt_plugins = _launcher_path_list(plugin_dirs_near(Path(real)), state)
+        if qt_plugins:
+            lines.append(f'export QT_PLUGIN_PATH={shlex.quote(qt_plugins)}"${{QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}}"')
+        qml_imports = _launcher_path_list(qml_import_dirs_near(Path(real)), state)
+        if qml_imports:
+            lines.append(f'export QML_IMPORT_PATH={shlex.quote(qml_imports)}"${{QML_IMPORT_PATH:+:$QML_IMPORT_PATH}}"')
+        lines.append(f'exec {shlex.quote(exec_program)} "$@"')
+
+        new = launcher.with_suffix(".new")
+        new.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        new.chmod(0o700)
+        os.replace(new, launcher)
+        written[tool] = str(launcher)
+    return written
+
+
+def write_lambentctl_launcher(state: dict[str, Any]) -> None:
+    """Write LAUNCHER_DIR/lambentctl in the session directory, which starts the lambentctl of the session."""
+    write_suite_launchers(state, tools=("lambentctl",))
 
 
 def _launch_lambent(
@@ -2320,15 +2936,21 @@ def _launch_lambent(
         print(f"nested-phosphor: lambent shell QML: {shell_src} ({origin})", file=sys.stderr)
         seed_shell_tree(shell_src, session_dir / "home" / "config" / "phosphor-works" / "lambent")
 
-    # Refresh plugin paths, lambentctl, and PATH prepend for this lambent binary.
+    # Refresh plugin paths, QML import paths, lambentctl, and PATH prepend for this lambent binary.
     plugin_paths = resolve_plugin_paths(lambent_bin, state.get("superbuild_dir") or None)
     state["qt_plugin_paths"] = plugin_paths
+    lambent_qml = qml_import_dirs_near(lambent_bin, ctx.suite_root)
+    existing_qml = list(state.get("qml_import_paths", []))
+    state["qml_import_paths"] = lambent_qml + [p for p in existing_qml if p not in lambent_qml]
     previous = [state["binaries"].pop(k, "") for k in ("lambent", "lambentctl")]
+    suite_binaries = state.setdefault("suite_binaries", {})
+    suite_binaries.pop("lambentctl", None)
     state["binaries"]["lambent"] = str(lambent_bin)
     lambentctl = companion_binary("lambentctl", lambent, ctx, state.get("superbuild_dir") or None)
     report_choice(lambentctl)
     if lambentctl is not None:
         state["binaries"]["lambentctl"] = str(lambentctl.path)
+        suite_binaries["lambentctl"] = str(lambentctl.path)
 
     # The folder of the previous lambent leaves PATH, unless another binary of the session is there too. The
     # new folder comes first, so that a bare lambent or lambentctl is this build's.
@@ -2340,9 +2962,10 @@ def _launch_lambent(
     write_lambentctl_launcher(state)
 
     lambent_sock = Path(state["lambent_socket"])
-    if lambent_sock.exists():
+    app_sock = appearance_socket_path(session_dir / "runtime")
+    for stale_sock in (lambent_sock, app_sock):
         try:
-            lambent_sock.unlink()
+            stale_sock.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -2362,7 +2985,114 @@ def _launch_lambent(
         stop_recorded_process(entry, proc=proc)
         tail = _tail_file(shell_log, 40)
         raise HarnessError(f"lambent did not bind {lambent_sock} within {timeout:.1f}s:\n{tail}")
+    app_deadline = time.monotonic() + min(max(timeout, 0.0), 0.5)
+    while not is_unix_socket(app_sock) and proc.poll() is None and time.monotonic() < app_deadline:
+        time.sleep(0.05)
+    state["appearance_socket"] = str(app_sock) if is_unix_socket(app_sock) else ""
     state["processes"]["shell"] = entry
+    return entry, proc
+
+
+def _dbus_name_has_owner(dbus_address: str, bus_name: str, timeout: float = 0.5) -> bool:
+    """Check whether bus_name currently has an owner on the private D-Bus session bus at dbus_address."""
+    if not dbus_address:
+        return False
+    env = {"DBUS_SESSION_BUS_ADDRESS": dbus_address, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    dbus_send = shutil.which("dbus-send")
+    if dbus_send:
+        cmd = [
+            dbus_send,
+            "--session",
+            "--dest=org.freedesktop.DBus",
+            "--type=method_call",
+            "--print-reply",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.NameHasOwner",
+            f"string:{bus_name}",
+        ]
+        needle = "boolean true"
+    else:
+        busctl = shutil.which("busctl")
+        if not busctl:
+            return False
+        cmd = [
+            busctl,
+            "--user",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            "s",
+            bus_name,
+        ]
+        needle = "b true"
+    try:
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return res.returncode == 0 and needle in res.stdout
+
+
+def _launch_portal(
+    state: dict[str, Any],
+    portal_bin: Path,
+    *,
+    timeout: float = 2.0,
+    required: bool = True,
+) -> tuple[dict[str, Any], subprocess.Popen[Any]] | None:
+    """Start xdg-desktop-portal on the private session bus with staged Phosphor/Lambent portal configs.
+
+    Waits briefly (bounded by timeout) for org.freedesktop.portal.Desktop on the private bus or early exit.
+    On early exit, raises HarnessError when required (explicit --portal) or warns and returns None under --de.
+    """
+    session_dir = Path(state["session_dir"])
+    portal_log = session_dir / "portal.log"
+    portal_env = build_client_env(state)
+    cmd, env = prepare_launch(state, [str(portal_bin)], portal_env)
+    with portal_log.open("wb") as log_file:
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    entry = record_process(proc, name="portal", cmd=cmd, log=portal_log, group=_sandboxed(state))
+
+    wait_window = min(max(timeout, 0.0), 0.5)
+    deadline = time.monotonic() + wait_window
+    dbus_address = state.get("dbus_address", "")
+    rc: int | None = None
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            break
+        if dbus_address and _dbus_name_has_owner(dbus_address, "org.freedesktop.portal.Desktop", timeout=0.2):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            rc = proc.poll()
+            break
+        time.sleep(min(0.05, remaining))
+
+    if rc is not None:
+        stop_recorded_process(entry, proc=proc)
+        tail = _tail_file(portal_log, 40)
+        msg = f"xdg-desktop-portal exited early with status {rc}"
+        if tail:
+            msg = f"{msg}:\n{tail}"
+        if required:
+            raise HarnessError(msg)
+        print(f"nested-phosphor: warning: {msg}", file=sys.stderr)
+        print("nested-phosphor: warning: continuing --de without portal", file=sys.stderr)
+        state["processes"]["portal"] = None
+        state["portal_pid"] = None
+        return None
+
+    state["processes"]["portal"] = entry
+    state["portal_pid"] = entry["pid"]
     return entry, proc
 
 
@@ -2410,6 +3140,11 @@ def _app_plugin_paths(cmd: list[str]) -> list[str]:
     return plugin_dirs_near(Path(cmd[0]).resolve()) if os.path.isabs(cmd[0]) else []
 
 
+def _app_qml_import_paths(cmd: list[str]) -> list[str]:
+    """The QML import directories of the build that holds the program of cmd, when it is a path."""
+    return qml_import_dirs_near(Path(cmd[0]).resolve()) if os.path.isabs(cmd[0]) else []
+
+
 def _launch_app_bg(
     state: dict[str, Any],
     name: str,
@@ -2426,7 +3161,7 @@ def _launch_app_bg(
         suffix += 1
 
     log_path = session_dir / f"app-{unique_name}.log"
-    app_env = build_client_env(state, _app_plugin_paths(cmd))
+    app_env = build_client_env(state, _app_plugin_paths(cmd), _app_qml_import_paths(cmd))
     if not _sandboxed(state) and not shutil.which(cmd[0], path=app_env.get("PATH")):
         raise HarnessError(f"cannot run {cmd[0]}: no such program")  # hide_lights can only write that to the log
     wrapped, client_env = prepare_launch(state, cmd, app_env)
@@ -2546,6 +3281,14 @@ def seed_home(home_dir: Path, seed: Path) -> None:
 
 
 def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
+    want_de = bool(getattr(args, "de", False))
+    want_greeter = bool(getattr(args, "greeter", False))
+    want_portal_explicit = bool(getattr(args, "portal", False))
+    want_shell = bool(args.shell or want_de)
+    want_portal = bool(want_portal_explicit or want_de)
+    if want_greeter and (args.shell or want_de or want_portal_explicit):
+        raise HarnessError("--greeter cannot be combined with --shell, --de, or --portal")
+
     session_dir = resolve_session_dir(args.session, args.dir, os.environ, ctx)
     outputs = args.output or ["1280x720"]
     for spec in outputs:
@@ -2565,6 +3308,20 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             )
     system_bus = args.system_bus
 
+    portal_bin: Path | None = None
+    if want_portal:
+        portal_bin = find_xdg_desktop_portal()
+        if portal_bin is None:
+            if want_portal_explicit:
+                raise HarnessError(
+                    "xdg-desktop-portal not found (checked /usr/libexec/xdg-desktop-portal, "
+                    "/usr/lib/xdg-desktop-portal, and PATH)"
+                )
+            print(
+                "nested-phosphor: warning: xdg-desktop-portal not found, starting --de without portal",
+                file=sys.stderr,
+            )
+
     phosphor = choose_suite_binary(
         "phosphor",
         ctx,
@@ -2582,7 +3339,7 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
     report_choice(phosphorctl)
 
     lambent: BinaryChoice | None = None
-    if args.shell or args.lambent_bin or args.lambent_build:
+    if want_shell or args.lambent_bin or args.lambent_build:
         lambent = choose_suite_binary(
             "lambent",
             ctx,
@@ -2590,14 +3347,33 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             explicit_build=args.lambent_build,
             superbuild_dir=args.build_dir,
         )
-        if args.shell and lambent is None:
+        if want_shell and lambent is None:
             raise HarnessError(
                 "lambent binary not found. Build Lambent first, pass --lambent-bin / --lambent-build, or use --set."
             )
     lambent_bin = lambent.path if lambent else None
     lambentctl = companion_binary("lambentctl", lambent, ctx, args.build_dir) if lambent else None
-    if lambent is not None and not args.shell:
+    if lambent is not None and not want_shell:
         report_choice(lambent)
+
+    lanthorn: BinaryChoice | None = None
+    lanthorn_bin_arg = getattr(args, "lanthorn_bin", None)
+    lanthorn_build_arg = getattr(args, "lanthorn_build", None)
+    if want_greeter or lanthorn_bin_arg or lanthorn_build_arg:
+        lanthorn = choose_suite_binary(
+            "lanthorn",
+            ctx,
+            explicit_bin=lanthorn_bin_arg,
+            explicit_build=lanthorn_build_arg,
+            superbuild_dir=args.build_dir,
+        )
+        if want_greeter and lanthorn is None:
+            raise HarnessError(
+                "lanthorn binary not found. Build Lanthorn first, pass --lanthorn-bin / --lanthorn-build, or use --set."
+            )
+        if lanthorn is not None:
+            report_choice(lanthorn)
+    lanthorn_bin = lanthorn.path if lanthorn else None
 
     host_wayland = resolve_host_wayland_socket(os.environ) if args.visible else ""
 
@@ -2634,6 +3410,51 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             write_identity_files(session_dir, identity["user"], identity["host"])
 
         runtime_dir = session_dir / "runtime"
+        explicit_builds: list[Path] = []
+        for raw_build in (args.phosphor_build, args.lambent_build, lanthorn_build_arg):
+            if raw_build:
+                explicit_builds.append(Path(raw_build).expanduser().resolve())
+        for explicit_flag, chosen_bin in (
+            (args.phosphor_bin, phosphor_bin),
+            (args.lambent_bin, lambent_bin),
+            (lanthorn_bin_arg, lanthorn_bin),
+        ):
+            if explicit_flag and chosen_bin is not None:
+                tree = build_tree_of(chosen_bin.resolve(), ctx.suite_root.resolve())
+                if tree is not None:
+                    explicit_builds.append(tree)
+
+        plugin_dir, staged_plugins, staged_plugin_sources = stage_seam_plugins(
+            session_dir,
+            ctx,
+            explicit_builds=explicit_builds,
+            superbuild_dir=args.build_dir,
+        )
+        share_dir = stage_shared_data(session_dir, ctx)
+
+        session_binaries: dict[str, str] = {
+            "phosphor": str(phosphor_bin),
+            "phosphorctl": str(phosphorctl.path) if phosphorctl else "",
+            "lambent": str(lambent_bin) if lambent_bin else "",
+            "lambentctl": str(lambentctl.path) if lambentctl else "",
+        }
+        if lanthorn_bin is not None:
+            session_binaries["lanthorn"] = str(lanthorn_bin)
+
+        suite_binaries = discover_suite_binaries(
+            ctx,
+            superbuild_dir=args.build_dir,
+            existing=session_binaries,
+            include_lambent=want_shell or bool(lambent_bin),
+        )
+        qml_binaries = [Path(p) for p in [*session_binaries.values(), *suite_binaries.values()] if p]
+        qml_import_paths = resolve_qml_import_paths(
+            qml_binaries,
+            ctx,
+            explicit_builds=explicit_builds,
+            superbuild_dir=args.build_dir,
+        )
+
         state: dict[str, Any] = {
             "version": 2,
             "session": args.session,
@@ -2644,6 +3465,8 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             "outputs": outputs,
             "wayland_display": "",
             "phosphor_socket": "",
+            "placement_socket": "",
+            "appearance_socket": "",
             "lambent_socket": str(runtime_dir / "lambent.sock"),
             "dbus_address": "",
             "system_bus": system_bus,
@@ -2651,17 +3474,28 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             "keep_system_bus": system_bus == "host",
             "keep_pipewire": bool(args.keep_pipewire),
             "allow_service_activation": bool(args.allow_service_activation),
+            "de_mode": want_de,
+            "greeter": want_greeter,
+            "portal_pid": None,
             "identity": identity or {},
             "tz": tz,
+            "plugin_dir": str(plugin_dir),
+            "staged_plugins": staged_plugins,
+            "staged_plugin_sources": staged_plugin_sources,
+            "share_dir": str(share_dir),
             "qt_plugin_paths": resolve_plugin_paths(lambent_bin, args.build_dir),
+            "qml_import_paths": qml_import_paths,
             "path_prepend": [],
-            "binaries": {
-                "phosphor": str(phosphor_bin),
-                "phosphorctl": str(phosphorctl.path) if phosphorctl else "",
-                "lambent": str(lambent_bin) if lambent_bin else "",
-                "lambentctl": str(lambentctl.path) if lambentctl else "",
+            "binaries": session_binaries,
+            "suite_binaries": suite_binaries,
+            "processes": {
+                "dbus": None,
+                "system_dbus": None,
+                "compositor": None,
+                "shell": None,
+                "portal": None,
+                "apps": [],
             },
-            "processes": {"dbus": None, "system_dbus": None, "compositor": None, "shell": None, "apps": []},
         }
         host_env = os.environ.copy()
 
@@ -2706,15 +3540,29 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             xwayland=args.xwayland,
             vulkan_validation=args.vulkan_validation,
             extra_args=args.compositor_arg or [],
+            kiosk_cmd=[str(lanthorn_bin)] if want_greeter and lanthorn_bin else None,
         )
         comp_env = dict(base_env)
+        comp_env["XDG_CURRENT_DESKTOP"] = "Phosphor"
+        comp_env["XDG_SESSION_TYPE"] = "wayland"
         comp_env["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
         # Phosphor refuses a bus below /tmp/dbus-* unless the harness says that it is private.
         comp_env["PHOSPHOR_PRIVATE_SESSION_BUS"] = dbus_address
         comp_env["PHOSPHOR_SOCKET"] = str(ipc_socket)
-        # The compositor starts its lock command by name (lambentctl), also to bring the lock screen back after the
-        # shell restarts. The launcher in this folder follows the Lambent build of the session.
-        write_lambentctl_launcher(state)
+        comp_env["PHOSPHOR_WORKS_PLUGIN_PATH"] = str(plugin_dir)
+        comp_env["PHOSPHOR_PLACEMENT_ENGINE_PLUGIN_DIR"] = str(plugin_dir / "placement-engine")
+        existing_data = comp_env.get("XDG_DATA_DIRS", "")
+        comp_env["XDG_DATA_DIRS"] = f"{share_dir}:{existing_data}" if existing_data else str(share_dir)
+        if qml_import_paths:
+            existing_qml = comp_env.get("QML_IMPORT_PATH", "")
+            comp_env["QML_IMPORT_PATH"] = ":".join(qml_import_paths + ([existing_qml] if existing_qml else []))
+        if want_greeter and lanthorn_bin is not None:
+            greeter_plugins = plugin_dirs_near(lanthorn_bin)
+            if greeter_plugins:
+                existing_qt = comp_env.get("QT_PLUGIN_PATH", "")
+                comp_env["QT_PLUGIN_PATH"] = ":".join(greeter_plugins + ([existing_qt] if existing_qt else []))
+        # The compositor starts keybind commands and its lock command (lambentctl) by name from runtime/bin.
+        write_suite_launchers(state)
         comp_env["LAMBENT_SOCKET"] = state["lambent_socket"]
         comp_env["PATH"] = ":".join([str(session_dir / LAUNCHER_DIR), *filter(None, [comp_env.get("PATH")])])
         comp_env.pop("QT_QPA_PLATFORM", None)
@@ -2749,6 +3597,8 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             )
         state["wayland_display"] = wayland_display
         state["phosphor_socket"] = effective_ipc
+        if not want_greeter:
+            state["placement_socket"] = display_socket_path(runtime_dir, "phosphor-placement", wayland_display)
 
         path_prepend: list[str] = []
         for bin_path in (phosphor_bin, lambent_bin):
@@ -2762,7 +3612,7 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
         save_state(session_dir, state)
 
         # 3. Optional Lambent shell.
-        if args.shell:
+        if want_shell:
             if lambent is None:
                 raise HarnessError("lambent binary was not resolved for --shell")
             report_choice(lambent)
@@ -2777,7 +3627,20 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             write_env_file(session_dir, state, host_env)
             save_state(session_dir, state)
 
-        # 4. Optional suite apps or arbitrary commands.
+        # 4. Optional xdg-desktop-portal on the private session bus (after shell so lambent.portal is ready).
+        if portal_bin is not None:
+            portal_started = _launch_portal(
+                state,
+                portal_bin,
+                timeout=args.timeout,
+                required=want_portal_explicit,
+            )
+            if portal_started is not None:
+                portal_entry, portal_proc = portal_started
+                started_records.append((portal_entry, portal_proc))
+            save_state(session_dir, state)
+
+        # 5. Optional suite apps or arbitrary commands.
         for app_spec in args.app or []:
             app_name, app_cmd = _resolve_app_command(app_spec, ctx, args.build_dir, state["binaries"])
             app_entry, app_proc = _launch_app_bg(state, app_name, app_cmd)
@@ -2787,18 +3650,26 @@ def cmd_start(args: argparse.Namespace, ctx: RepoContext) -> int:
         if args.json:
             print(json.dumps(state, indent=2, sort_keys=True))
         else:
-            print(f"session:         {args.session}")
-            print(f"session_dir:     {session_dir}")
-            print(f"env:             {session_dir / 'env.sh'}")
-            print(f"wayland_display: {wayland_display}")
-            print(f"phosphor_socket: {effective_ipc}")
+            print(f"session:          {args.session}")
+            print(f"session_dir:      {session_dir}")
+            print(f"env:              {session_dir / 'env.sh'}")
+            print(f"wayland_display:  {wayland_display}")
+            print(f"phosphor_socket:  {effective_ipc}")
+            if state["placement_socket"]:
+                print(f"placement_socket: {state['placement_socket']}")
             if state["processes"]["shell"]:
-                print(f"lambent_socket:  {state['lambent_socket']}")
-            print(f"dbus_address:    {dbus_address}")
-            print(f"system_bus:      {system_bus} {state['system_dbus_address']}".rstrip())
+                print(f"lambent_socket:   {state['lambent_socket']}")
+            if state["appearance_socket"]:
+                print(f"appearance_socket: {state['appearance_socket']}")
+            if state["processes"]["portal"]:
+                print(f"portal_pid:       {state['portal_pid']}")
+            print(f"plugin_dir:       {state['plugin_dir']}")
+            print(f"share_dir:        {state['share_dir']}")
+            print(f"dbus_address:     {dbus_address}")
+            print(f"system_bus:       {system_bus} {state['system_dbus_address']}".rstrip())
             if identity:
                 sandbox = "bwrap" if identity["bwrap"] else "environment only"
-                print(f"identity:        {identity['user']}@{identity['host']} ({sandbox}), TZ={tz}")
+                print(f"identity:         {identity['user']}@{identity['host']} ({sandbox}), TZ={tz}")
         return 0
     except BaseException:  # also Ctrl-C, so that nothing of the session stays
         stop_started(started_records)
@@ -2879,7 +3750,9 @@ def cmd_run(args: argparse.Namespace, ctx: RepoContext) -> int:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
 
-    run_cmd, client_env = prepare_launch(state, raw_cmd, build_client_env(state, _app_plugin_paths(raw_cmd)))
+    run_cmd, client_env = prepare_launch(
+        state, raw_cmd, build_client_env(state, _app_plugin_paths(raw_cmd), _app_qml_import_paths(raw_cmd))
+    )
     proc = subprocess.run(run_cmd, env=client_env, check=False)
     return proc.returncode
 
@@ -2887,7 +3760,7 @@ def cmd_run(args: argparse.Namespace, ctx: RepoContext) -> int:
 def _run_ctl(
     state: dict[str, Any], ctx: RepoContext, target: str, ctl_args: list[str], *, replace: tuple[str, str] | None = None
 ) -> int:
-    """Run phosphorctl or lambentctl against the session. replace=(old, new) rewrites old to new in its output."""
+    """Run phosphorctl, lambentctl, or afterglow ctl against the session. replace=(old, new) rewrites output."""
     if target == "phosphor":
         ctl_bin_str = state.get("binaries", {}).get("phosphorctl", "")
         ctl_bin = Path(ctl_bin_str) if ctl_bin_str and Path(ctl_bin_str).is_file() else resolve_suite_binary(
@@ -2904,8 +3777,18 @@ def _run_ctl(
         if ctl_bin is None:
             raise HarnessError("lambentctl binary not found")
         cmd = [str(ctl_bin), "--socket", state["lambent_socket"], *ctl_args]
+    elif target == "afterglow":
+        ctl_bin_str = (state.get("binaries") or {}).get("afterglow", "") or (state.get("suite_binaries") or {}).get(
+            "afterglow", ""
+        )
+        ctl_bin = Path(ctl_bin_str) if ctl_bin_str and Path(ctl_bin_str).is_file() else resolve_suite_binary(
+            "afterglow", ctx, superbuild_dir=state.get("superbuild_dir") or None
+        )
+        if ctl_bin is None:
+            raise HarnessError("afterglow binary not found")
+        cmd = [str(ctl_bin), "ctl", *ctl_args]
     else:
-        raise HarnessError(f"unknown ctl target {target!r}. Expected 'phosphor' or 'lambent'")
+        raise HarnessError(f"unknown ctl target {target!r}. Expected 'phosphor', 'lambent', or 'afterglow'")
 
     client_env = build_client_env(state)
     if replace is None:
@@ -2982,6 +3865,7 @@ def cmd_status(args: argparse.Namespace, ctx: RepoContext) -> int:
     procs = state.get("processes", {})
     comp_st = _process_status(procs.get("compositor"))
     shell_st = _process_status(procs.get("shell"))
+    portal_st = _process_status(procs.get("portal"))
     dbus_st = _process_status(procs.get("dbus"))
     system_dbus_st = _process_status(procs.get("system_dbus"))
     apps_st = [_process_status(a) for a in procs.get("apps", [])]
@@ -2991,9 +3875,17 @@ def cmd_status(args: argparse.Namespace, ctx: RepoContext) -> int:
         "running": comp_st["running"],
         "backend": state.get("backend", ""),
         "outputs": state.get("outputs", []),
+        "de_mode": bool(state.get("de_mode", False)),
+        "greeter": bool(state.get("greeter", False)),
         "wayland_display": state.get("wayland_display", ""),
         "phosphor_socket": state.get("phosphor_socket", ""),
+        "placement_socket": state.get("placement_socket", ""),
+        "appearance_socket": state.get("appearance_socket", ""),
         "lambent_socket": state.get("lambent_socket", ""),
+        "plugin_dir": state.get("plugin_dir", ""),
+        "staged_plugins": state.get("staged_plugins", {}),
+        "share_dir": state.get("share_dir", ""),
+        "qml_import_paths": state.get("qml_import_paths", []),
         "dbus_address": state.get("dbus_address", ""),
         # A session of the first state version left the system bus unset, which libdbus reads as the host's.
         "system_bus": state.get("system_bus", "host"),
@@ -3001,8 +3893,10 @@ def cmd_status(args: argparse.Namespace, ctx: RepoContext) -> int:
         "identity": state.get("identity") or {},
         "tz": state.get("tz", ""),
         "binaries": state.get("binaries", {}),
+        "portal_pid": portal_st.get("pid") if procs.get("portal") else None,
         "compositor": comp_st,
         "shell": shell_st,
+        "portal": portal_st,
         "dbus": dbus_st,
         "system_dbus": system_dbus_st,
         "apps": apps_st,
@@ -3012,6 +3906,10 @@ def cmd_status(args: argparse.Namespace, ctx: RepoContext) -> int:
     else:
         status_word = "running" if report["running"] else "stopped"
         print(f"session {report['session']}: {status_word} ({report['session_dir']})")
+        if report["de_mode"]:
+            print("  mode:       de")
+        elif report["greeter"]:
+            print("  mode:       greeter")
         print(f"  compositor: {'up' if comp_st['running'] else 'down'} (pid {comp_st.get('pid')})")
         print(f"  dbus:       {'up' if dbus_st['running'] else 'down'} (pid {dbus_st.get('pid')})")
         if procs.get("system_dbus"):
@@ -3023,10 +3921,20 @@ def cmd_status(args: argparse.Namespace, ctx: RepoContext) -> int:
             print(f"  identity:   {ident['user']}@{ident['host']} ({'bwrap' if ident.get('bwrap') else 'environment only'})")
         if procs.get("shell"):
             print(f"  shell:      {'up' if shell_st['running'] else 'down'} (pid {shell_st.get('pid')})")
+        if procs.get("portal"):
+            print(f"  portal:     {'up' if portal_st['running'] else 'down'} (pid {portal_st.get('pid')})")
         for app in apps_st:
             print(f"  app/{app['name']}: {'up' if app['running'] else 'down'} (pid {app.get('pid')})")
         print(f"  wayland:    {report['wayland_display']}")
         print(f"  phosphor:   {report['phosphor_socket']}")
+        if report["placement_socket"]:
+            print(f"  placement:  {report['placement_socket']}")
+        if report["appearance_socket"]:
+            print(f"  appearance: {report['appearance_socket']}")
+        if report["plugin_dir"]:
+            print(f"  plugins:    {report['plugin_dir']}")
+        if report["share_dir"]:
+            print(f"  share:      {report['share_dir']}")
     return 0
 
 
@@ -3041,9 +3949,7 @@ def cmd_logs(args: argparse.Namespace, ctx: RepoContext) -> int:
         log_path = session_dir / "compositor.stderr"
     elif target == "compositor-stdout":
         log_path = session_dir / "compositor.stdout"
-    elif target == "shell":
-        log_path = session_dir / "shell.log"
-    elif target in ("dbus", "system-dbus"):
+    elif target in ("shell", "portal", "dbus", "system-dbus"):
         log_path = session_dir / f"{target}.log"
     else:
         log_path = session_dir / f"app-{target}.log"
@@ -3058,13 +3964,13 @@ def cmd_logs(args: argparse.Namespace, ctx: RepoContext) -> int:
 
 
 def stop_state_processes(state: dict[str, Any]) -> None:
-    """Stop the recorded processes of a session in reverse start order. The order is apps, shell, compositor,
-    the processes that the bus started, the buses, and last the holder of the sandbox's namespaces. When the
-    holder ends, the kernel ends what still runs in its namespaces."""
+    """Stop the recorded processes of a session in reverse start order. The order is apps, portal, shell,
+    compositor, the processes that the bus started, the buses, and last the holder of the sandbox's namespaces.
+    When the holder ends, the kernel ends what still runs in its namespaces."""
     procs = state.get("processes", {})
     for app in reversed(procs.get("apps", [])):
         stop_recorded_process(app)
-    for name in ("shell", "compositor"):
+    for name in ("portal", "shell", "compositor"):
         if isinstance(procs.get(name), dict):
             stop_recorded_process(procs[name])
     _sweep_dbus_activated(state.get("dbus_address", ""))
@@ -3202,13 +4108,32 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="load the Vulkan validation layers in Phosphor (off by default: they distort CPU measurements)",
     )
+    p_start.add_argument(
+        "--de",
+        "--full-de",
+        dest="de",
+        action="store_true",
+        help="start the full Phosphor DE (Lambent shell, xdg-desktop-portal when installed, and full suite staging)",
+    )
     p_start.add_argument("--shell", "--lambent", dest="shell", action="store_true", help="launch Lambent shell")
+    p_start.add_argument(
+        "--portal",
+        action="store_true",
+        help="start xdg-desktop-portal on the private session bus with staged Phosphor/Lambent portal configs",
+    )
+    p_start.add_argument(
+        "--greeter",
+        action="store_true",
+        help="start Phosphor in kiosk greeter mode (--kiosk -- lanthorn). Mutually exclusive with --shell/--de/--portal",
+    )
     p_start.add_argument("--seed-shell", action="store_true", help="seed editable lambent/shell QML into nested config")
     p_start.add_argument("--app", action="append", help="suite app name or command to start inside the session (repeatable)")
     p_start.add_argument("--phosphor-bin", default=None, help="explicit path to phosphor binary")
     p_start.add_argument("--phosphor-build", default=None, help="explicit Phosphor build directory")
     p_start.add_argument("--lambent-bin", default=None, help="explicit path to lambent binary")
     p_start.add_argument("--lambent-build", default=None, help="explicit Lambent build directory")
+    p_start.add_argument("--lanthorn-bin", default=None, help="explicit path to lanthorn binary (for --greeter)")
+    p_start.add_argument("--lanthorn-build", default=None, help="explicit Lanthorn build directory (for --greeter)")
     p_start.add_argument(
         "--system-bus",
         choices=("private", "none", "host"),
@@ -3268,8 +4193,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="command to run (prefix with '--')")
     p_run.set_defaults(func=cmd_run)
 
-    p_ctl = sub.add_parser("ctl", parents=[common], help="run phosphorctl or lambentctl against the session")
-    p_ctl.add_argument("target", choices=("phosphor", "lambent"), help="control target")
+    p_ctl = sub.add_parser("ctl", parents=[common], help="run phosphorctl, lambentctl, or afterglow ctl on the session")
+    p_ctl.add_argument("target", choices=("phosphor", "lambent", "afterglow"), help="control target")
     p_ctl.add_argument("args", nargs=argparse.REMAINDER, help="arguments passed to the control tool")
     p_ctl.set_defaults(func=cmd_ctl)
 
@@ -3287,7 +4212,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_logs = sub.add_parser("logs", parents=[common], help="print session log output")
     p_logs.add_argument(
-        "name", nargs="?", default="compositor", help="compositor, shell, dbus, system-dbus, or app name"
+        "name", nargs="?", default="compositor", help="compositor, shell, portal, dbus, system-dbus, or app name"
     )
     p_logs.add_argument("-n", "--lines", type=int, default=80, help="number of trailing lines (default: 80)")
     p_logs.set_defaults(func=cmd_logs)
