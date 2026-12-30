@@ -73,6 +73,7 @@
     "Lumen": "app",
     "Stria": "app",
     "stria-pkgs": "collection",
+    "stria-rw": "app",
     "Mullion": "app",
     "Lanthorn": "app",
     "design-language": "other",
@@ -181,6 +182,10 @@
                   ["The generated Wayland protocol bindings in `stria-wayland/src/protocol/`",
                    "LGPL-2.1-or-later AND MIT, or LGPL-2.1-or-later AND HPND-sell-variant"],
                   ["The example programs in `*/examples/` and `.github/workflows/ci.yml`", "GPL-3.0-or-later"]],
+        "texts": "`LICENSES/`"
+      },
+      "stria-rw": {
+        "parts": [["The engine, its tools, its tests and its documentation", "GPL-3.0-or-later"]],
         "texts": "`LICENSES/`"
       },
       "Mullion": "app",
