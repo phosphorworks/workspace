@@ -780,15 +780,18 @@ jobs:
       contents: read
     env:
       COMPILER_CACHE: /var/cache/nix-ccache
-      # Stops the Nix daemon and waits until no daemon process runs (see
+      # Stops the Nix daemon and waits until none of its processes runs (see
       # "Stop the Nix daemon before the restore").
       STOP_NIX_DAEMON: |
+        cgroup=/sys/fs/cgroup$(systemctl show -P ControlGroup nix-daemon.service)
+        echo "Control group: $cgroup"
         sudo systemctl stop nix-daemon.socket nix-daemon.service
         for _ in $(seq 120); do
-          pgrep -a -x nix-daemon || exit 0
+          grep -qs '^populated 1$' "$cgroup/cgroup.events" || exit 0
           sleep 0.5
         done
-        echo "::error::a nix-daemon process still runs 60 s after the stop"
+        systemd-cgls --no-pager "$cgroup" || true
+        echo "::error::a process of the Nix daemon still runs 60 s after the stop"
         exit 1
     steps:
       # A branch that is neither main nor a release branch restores the caches of
@@ -917,7 +920,9 @@ jobs:
       # service again, and only the socket starts after the restore.
       # nix-daemon.service has KillMode=process: its stop ends the main
       # daemon only, and the worker of each client connection runs until it
-      # is done. So the step also waits until no nix-daemon process runs.
+      # is done. So the step also waits until the control group of the service
+      # has no process. A search by name does not find the workers: since Nix
+      # 2.36 each one starts through /proc/self/exe, and its name is "exe".
       - name: Stop the Nix daemon before the restore
         if: steps.deps.outputs.key != ''
         shell: bash
