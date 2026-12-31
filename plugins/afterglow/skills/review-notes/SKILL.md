@@ -16,8 +16,6 @@ code, and applies it on top of its general checks.
 
 | Domain | File |
 | --- | --- |
-| C++ and Qt: object lifetimes, signals, threads, the terminal core, the mux and the renderer | `cpp-qt.md` |
-| QML: the window chrome, popups and the overview | `qml.md` |
 | Build: CMake, presets, tests, `aglow` and packaging | `build.md` |
 | Config: settings, the schema and the generated reference | `config.md` |
 | Shaders: GLSL packs, their metadata and the contract headers | `shader.md` |
