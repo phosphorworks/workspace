@@ -73,7 +73,7 @@ What a test asserts about its subject goes to that subject's owner. The CMakeLis
 
 - `afterglow/**`, `mux/**` and example scripts are GPL-3.0-or-later. `libs/**` including their `tests/` are LGPL-2.1-or-later.
 - A tool follows what it links. VT-only tools such as `vtbench.cpp`, `tools/conformance`, the rest of `tools/fuzz` and `gen_unicode_tables.py` are LGPL. App tools are GPL, and so is `tools/fuzz/muxfuzz.cpp`, which compiles `mux/`.
-- New shader packs are LGPL-2.1-or-later, but Feedback Glow, Depth Trails and Mesh Reactor are GPL-3.0-or-later. Check the existing header before you flag a license.
+- New shader packs are LGPL-2.1-or-later, but Feedback glow, Depth trails and Mesh reactor are GPL-3.0-or-later. Check the existing header before you flag a license.
 - **CHANGELOG.md**: one `## Unreleased` section, written as the first release. No migration guides, and no "now", "previously" or "renamed from" wording. The project is unreleased, so docs never describe an upgrade path.
 
 ## Known past-bug shapes
