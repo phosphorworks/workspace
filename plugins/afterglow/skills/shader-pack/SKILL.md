@@ -39,6 +39,10 @@ stages) and an optional `README.md`.
 - `metadata.json` has `id`, `name`, `category`, `description`, `author`, `version`, `fragmentShader`, and optional
   `parameters` and `presets`. `description` and parameter names are user-facing prose
   (`workspace/claude/writing-and-docs.md`). Metadata files carry no SPDX header. `REUSE.toml` licenses them.
+- `places` in `metadata.json` lists the `Shaders` keys that the pack is made for, such as `["pane", "window"]`. The
+  settings app can then offer the pack in the correct lists. Each pack of the repository names one or more
+  (`ShaderControlsTest` checks it). Leave it out only for a pack that draws nothing without its script. An unknown key
+  rejects the pack.
 - Each GLSL file starts with the SPDX header. New packs are `LGPL-2.1-or-later`. Keep the license of an existing file.
 - A stage defines `vec4 pTerminal(vec2 uv)` and returns premultiplied color. Afterglow adds `main()`, the
   parameters as `p_<id>`, and `terminal_lib.glsl`. It looks for `pTerminal` in the stage's own file, before it
