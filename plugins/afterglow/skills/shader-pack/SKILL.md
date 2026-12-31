@@ -17,8 +17,8 @@ chains. Read the sections that apply before you write GLSL. This skill gives the
 
 | Directory | Packs | Installs |
 | --- | --- | --- |
-| `data/shaders/` | The Phosphor packs (the defaults of the event chains, and Phosphor Depths), and the neutral packs: Plain Overview, Plain Tabs, Plain Panes, Overlay Fade, Bloom and Cursor Trail | Yes |
-| `examples/shaders/` | Packs that show the API or another look (CRT Curve, Tilt, Pane Deck, Tab Switch) | No |
+| `data/shaders/` | The Phosphor packs (the defaults of the event chains, and Phosphor depths), and the neutral packs: Plain overview, Plain tabs, Plain panes, Overlay fade, Bloom and Cursor trail | Yes |
+| `examples/shaders/` | Packs that show the API or another look (CRT curve, Tilt, Pane deck, Tab switch) | No |
 | `examples/packages/*/shaders/` | The packs of an example script package | No |
 
 A Phosphor pack follows the Phosphor design language. A position moves on the host's spring, and a color
