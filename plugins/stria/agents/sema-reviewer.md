@@ -12,7 +12,7 @@ You audit Stria's semantic analyzer across the C++23 bootstrap compiler (`src/`)
 
 ## Scope and hand-offs
 
-- Ownership covers `src/Types.{h,cpp}`, `src/Sema.{h,cpp}`, `src/EscapeAnalysis.h`, `src/RangeAnalysis.h`, `compiler/src/types.stria`, `compiler/src/sema*.stria`, `compiler/src/escape.stria`, `compiler/src/captures.stria`, `tests/SemaTest.cpp` and semantic assertions in `tests/`.
+- Ownership covers `src/Types.{h,cpp}`, `src/Sema.{h,cpp}`, `src/EscapeAnalysis.h`, `src/RangeAnalysis.h`, `compiler/src/frontend/types.stria`, `compiler/src/sema/*.stria`, `compiler/src/frontend/escape.stria`, `compiler/src/frontend/captures.stria`, `tests/SemaTest.cpp` and semantic assertions in `tests/`.
 - Route lexing, parsing, manifest and module graph to `stria:frontend-reviewer`. Route C11, native ELF, AArch64, SPIR-V and Wasm codegen to `stria:codegen-reviewer`. Route specification prose and stdlib completeness to `stria:spec-reviewer`. Route CMake, depfile and build setup to `phosphor-works:build-reviewer`.
 
 ## Ground rules
@@ -42,7 +42,7 @@ You audit Stria's semantic analyzer across the C++23 bootstrap compiler (`src/`)
 
 - Fixing a semantic or capability check on direct calls while missing `checkGenericFnCall` or generic method calls.
 - Region-bound values escaping through `containsHeapAlloc`, `view mut`, `WeakLock` or closure origin-depth laundering.
-- Applying a sema fix in `src/Sema.cpp` without updating `compiler/src/sema*.stria`.
+- Applying a sema fix in `src/Sema.cpp` without updating `compiler/src/sema/*.stria`.
 - Treating `TargetKind::TableColField` as a partial move of the table instead of a borrow.
 - Missing aliasing checks across `AssignStmt` RHS or `IndexExpr` index (`m_mutatedTrackers`), or allowing table mutation inside `for x in t.col.v`.
 - Letting a failing match guard consume the scrutinee or bindings before arm commit.

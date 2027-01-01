@@ -27,7 +27,7 @@ You audit Stria's language specification (`docs/SPEC.llm.md`), architecture desi
 
 - Keep every keyword, primitive type name, operator, attribute, manifest key and CLI command aligned across `docs/`, `README.md`, `src/` and `compiler/src/`. Mark unimplemented features clearly without roadmap jargon.
 - Ship complete standard library modules. Each `std/` module covers every standard variant of an algorithm or a complete OS subsystem lifecycle, never a partial subset.
-- Check `std` dogfooding across sibling `std/` modules, CLI tools and `compiler/src/`. Reuse `std/collections/stable_vec`, `StrMap.with_seed(0u64)`, `U64Map.with_seed(0u64)`, `std/regex`, `std/mem` with `with Alloc`, `std/hash`, `std/json`, `std/toml` and `std/compress`. Bypass `std` only when a hot compiler or low-level path documents a specialized layout for measured speed, memory or determinism.
+- Check `std` dogfooding across sibling `std/` modules, CLI tools and `compiler/src/`. Reuse `std/collections/stable_vec`, `StrMap.with_seed(0u64)`, `U64Map.with_seed(0u64)`, `std/regex`, `std/mem` with `with Alloc`, `std/hash`, `std/json`, `std/encoding/toml` and `std/compress`. Bypass `std` only when a hot compiler or low-level path documents a specialized layout for measured speed, memory or determinism.
 - Enforce naming invariants across docs, `std/` and examples:
   - Explicit endian integers are `u16_le`, `u32_le`, `u64_le`, `u16_be`, `u32_be`, `u64_be`, `i16_le`, `i32_le`, `i64_le`, `i16_be`, `i32_be`, `i64_be` (never `le16` or `be32`).
   - Wildcard discard statements use `let _ = expr` (never `_ = expr`).
