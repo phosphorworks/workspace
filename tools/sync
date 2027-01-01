@@ -510,8 +510,9 @@ def local_pin_reader(fetch):
 REMOTE_TIMEOUT = 60
 REMOTE_TRIES = 3
 REMOTE_PAUSE = 10
-# What git prints for a fault of the network or the server. A 4xx answer is a real error, except 408 and 429.
-NETWORK_FAULT = re.compile(r'unable to access (?!.*returned error: 4(?!08|29))|RPC failed|early EOF|hung up|'
+# What git prints for a fault of the network or the server. A 4xx answer is a real error, except 408, 429 and 403:
+# GitHub answers 403 when it refuses for a moment, and 404 for a repository that it does not serve.
+NETWORK_FAULT = re.compile(r'unable to access (?!.*returned error: 4(?!03|08|29))|RPC failed|early EOF|hung up|'
                            r'unexpected disconnect')
 
 

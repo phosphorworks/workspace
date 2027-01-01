@@ -174,7 +174,8 @@ class Pins(unittest.TestCase):
     def test_a_network_fault_is_tried_again(self):
         url = "fatal: unable to access 'https://forge/phosphor-components/': "
         for fault in (None, url + 'Could not resolve host: forge', url + 'The requested URL returned error: 503',
-                      url + 'The requested URL returned error: 429', 'error: RPC failed; curl 56 reset'):
+                      url + 'The requested URL returned error: 429', url + 'The requested URL returned error: 403',
+                      'error: RPC failed; curl 56 reset'):
             with self.subTest(fault=fault):
                 text, fetches = self.read_after(fault)
                 self.assertIn(self.OLD, text)
