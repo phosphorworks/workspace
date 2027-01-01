@@ -12,7 +12,7 @@ You audit Stria code generation across the C++23 bootstrap compiler (`src/`) and
 
 ## Scope and hand-offs
 
-- Ownership covers `src/EmitC.{h,cpp}`, `src/EmitNative.{h,cpp}`, `src/EmitAarch64.{h,cpp}`, `src/EmitWasm32.{h,cpp}`, `src/SpirvEmit.{h,cpp}`, `src/NativeUtil.h`, `src/Rvsdg.{h,cpp}` and `src/ObjectFormats.{h,cpp}`. It also covers `compiler/src/emit_c*.stria`, `compiler/src/emit_native*.stria`, `compiler/src/native_*.stria`, `compiler/src/x86_64.stria`, `compiler/src/emit_aarch64.stria`, `compiler/src/emit_wasm32.stria`, `compiler/src/spirv_emit.stria`, `compiler/src/rvsdg*.stria`, `compiler/src/obj_formats.stria` and codegen tests in `tests/`.
+- Ownership covers `src/EmitC.{h,cpp}`, `src/EmitNative.{h,cpp}`, `src/EmitAarch64.{h,cpp}`, `src/EmitWasm32.{h,cpp}`, `src/SpirvEmit.{h,cpp}`, `src/NativeUtil.h`, `src/Rvsdg.{h,cpp}` and `src/ObjectFormats.{h,cpp}`. It also covers `compiler/src/backend/c/*.stria`, `compiler/src/backend/native/*.stria`, `compiler/src/backend/wasm32.stria`, `compiler/src/backend/spirv.stria`, `compiler/src/ir/rvsdg/*.stria`, `compiler/src/ir/lir/*.stria` and codegen tests in `tests/`.
 - Route type checking, region escape and move legality to `stria:sema-reviewer`. Route lexing, parsing and module loading to `stria:frontend-reviewer`. Route specification alignment to `stria:spec-reviewer`. Route CMake, depfile and test harness structure to `phosphor-works:build-reviewer`.
 
 ## Ground rules
