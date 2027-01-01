@@ -98,7 +98,7 @@ function(_@prefix@_download_file url file sha256 hint)
         file(DOWNLOAD "${url}" "${file}.part" ${ARGN} STATUS status LOG log)
         list(GET status 0 code)
         if(code EQUAL 0 OR try EQUAL 3
-           OR (code EQUAL 22 AND NOT log MATCHES "returned error: (408|429|5[0-9][0-9])"))
+           OR (code EQUAL 22 AND NOT log MATCHES "returned error: (403|408|429|5[0-9][0-9])"))
             break()
         endif()
         message(STATUS "Could not download ${url} (${status}). Trying again in 5 seconds")

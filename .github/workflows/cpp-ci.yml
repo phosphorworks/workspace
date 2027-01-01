@@ -471,7 +471,7 @@ jobs:
                 echo "Downloaded CPM.cmake $version."
                 exit 0 ;;
               # The server is busy or has a fault.
-              22:408|22:429|22:5??) ;;
+              22:403|22:408|22:429|22:5??) ;;
               # No address, no connection, a timeout or a connection that broke.
               5:*|6:*|7:*|16:*|18:*|28:*|35:*|52:*|55:*|56:*|92:*) ;;
               *)
@@ -500,7 +500,7 @@ jobs:
         run: |
           set -euo pipefail
           log=$RUNNER_TEMP/configure.log
-          fault='status_code: (5|6|7|16|18|28|35|52|55|56|92)$|returned error: (408|429|5[0-9][0-9])'
+          fault='status_code: (5|6|7|16|18|28|35|52|55|56|92)$|returned error: (403|408|429|5[0-9][0-9])'
           for try in 1 2 3; do
             code=0
             timeout --kill-after=10 300 cmake --fresh --preset "$PRESET" -DCMAKE_LINKER_TYPE=MOLD ${CONFIGURE_ARGS:-} \

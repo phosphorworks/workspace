@@ -157,6 +157,10 @@ class DownloadCpm(Steps):
     def test_a_server_fault_is_tried_again(self):
         self.check_recovers(503)
 
+    def test_it_recovers_from_a_403(self):
+        # GitHub refuses for a moment.
+        self.check_recovers(403)
+
     def test_a_refused_connection_is_tried_five_times(self):
         server = Server([CPM])
         server.server_close()
@@ -230,6 +234,9 @@ endif()
 
     def test_a_server_fault_configures_again(self):
         self.check_recovers(503, 'archive')
+
+    def test_an_archive_recovers_from_a_403(self):
+        self.check_recovers(403, 'archive')
 
     def test_a_broken_transfer_configures_again(self):
         self.check_recovers('cut', 'archive')
@@ -311,7 +318,7 @@ class PinFile(Steps):
 
     def test_a_network_fault_is_tried_again(self):
         for download, success in self.downloads():
-            for fault in ('stall', 'cut', 503):
+            for fault in ('stall', 'cut', 403, 503):
                 with self.subTest(download=download.__name__, fault=fault):
                     _, result = download(fault, 'good')
                     self.assertEqual(result.returncode, 0, result.stdout)
