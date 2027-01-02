@@ -29,6 +29,10 @@ repositories:
     type: git
     url: git@github.com:phosphorworks/phosphor-shader-packs.git
     version: main
+  phosphor-mode-scrolling:
+    type: git
+    url: git@github.com:phosphorworks/phosphor-mode-scrolling.git
+    version: main
   # Apps
   PlasmaZones:
     type: git

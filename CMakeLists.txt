@@ -68,7 +68,8 @@ set(WORKSPACE_LIBRARIES
     phosphor-engine-libs
     phosphor-shell-libs
     phosphor-components
-    phosphor-shader-packs)
+    phosphor-shader-packs
+    phosphor-mode-scrolling)
 foreach(lib IN LISTS WORKSPACE_LIBRARIES)
     workspace_repo_dir(lib_dir ${lib})
     if(NOT EXISTS "${lib_dir}/CMakeLists.txt")
