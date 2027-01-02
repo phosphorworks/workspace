@@ -34,7 +34,8 @@ workspace/tools/new-repo <Name> --kind app --description "<sentence>."
 
 It pins phosphor-libs at the commit `main` has now (archive and SHA-256) and CPM at that tree's pin, writes the files,
 runs `tools/sync` for `.clang-format`, `.editorconfig`, `CMakePresets.json` and `lefthook.yml`, adds the repository to
-`workspace.repos`, `sync/repos.json` and the superbuild's lists in `workspace/CMakeLists.txt`, and runs `git init`.
+`workspace.repos`, `sync/repos.json`, the issue forms in `.github/ISSUE_TEMPLATE/` and the superbuild's lists in
+`workspace/CMakeLists.txt`, and runs `git init`.
 
 ## 3. Build and test it
 
@@ -66,20 +67,27 @@ git commit -m "feat: create <repo> from the workspace template"
 Creating a repository publishes it. Ask the user: public or private, and confirm the name and the description. Then:
 
 ```sh
-gh repo create phosphor-works/<repo> --public --description "<sentence>" --source . --push
+gh repo create phosphorworks/<repo> --public --description "<sentence>" --source . --push
 gh api -X PATCH repos/phosphorworks/<repo> -F allow_merge_commit=false -F allow_squash_merge=false \
   -F allow_rebase_merge=true -F delete_branch_on_merge=true
 ```
 
 The second command makes rebase the only merge method, as in every phosphor-works repository.
 
+Create the label for its issues. The label workflow drops the choice of an issue form that has no label. The color is
+`5319e7` for a library repository and `1d76db` for an app:
+
+```sh
+gh label create "repo: <repo>" -R phosphorworks/workspace --color <color> --description "Work in the <repo> repository"
+```
+
 The first commit goes straight to `main`: there is nothing to open a pull request against yet. Every later change
 goes through a pull request, from a worktree that `workspace/tools/change start` makes.
 
 ## 6. Land the workspace change
 
-The registration in `workspace` is a pull request like any other: commit `workspace.repos`, `sync/repos.json` and
-`CMakeLists.txt` in a worktree from `workspace/tools/change start`, open it, and merge it when every check passes. Then run `workspace/tools/setup`, which
+The registration in `workspace` is a pull request like any other: commit `workspace.repos`, `sync/repos.json`,
+`.github/ISSUE_TEMPLATE/` and `CMakeLists.txt` in a worktree from `workspace/tools/change start`, open it, and merge it when every check passes. Then run `workspace/tools/setup`, which
 installs the Claude Code plugins and the git hooks in the new checkout.
 
 ## What it does not set up

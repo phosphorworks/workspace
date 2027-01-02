@@ -16,8 +16,8 @@ repository, the program's name (CamelCase) for an app.
 Both build on phosphor-libs, pinned at the commit main has now, and get the shared
 CI (cpp-ci.yml), presets, .clang-format, .editorconfig, CONTRIBUTING.md and git hooks (tools/sync),
 the Claude Code settings, a CLAUDE.md that imports the conventions, REUSE licensing
-and a test. The repository is added to workspace.repos, sync/repos.json and the
-superbuild in this checkout, and git init runs in the new one.
+and a test. The repository is added to workspace.repos, sync/repos.json, the
+superbuild and the issue forms in this checkout, and git init runs in the new one.
 
 It writes files only. Building, the first commit, the GitHub repository and the
 workspace pull request are the phosphor-works:new-repo skill's steps.
@@ -153,6 +153,12 @@ def insert_into_list(text, start_marker, entry):
     return text[:end] + f' {entry}' + text[end:]
 
 
+def issue_forms():
+    """The issue forms that ask which repositories the work changes."""
+    forms = sorted((HERE / '.github' / 'ISSUE_TEMPLATE').glob('*.yml'))
+    return [form for form in forms if '    id: repositories\n' in form.read_text()]
+
+
 def register(name, kind):
     repos = HERE / 'workspace.repos'
     text = repos.read_text()
@@ -186,6 +192,13 @@ def register(name, kind):
     text = text[:close] + f',\n      "{name}": "{kind}"' + text[close:]
     json.loads(text)
     manifest.write_text(text)
+
+    # The choice in each issue form: an app before the libraries, a library after the others.
+    for form in issue_forms():
+        text = form.read_text()
+        marker = '        - phosphor-shader-packs\n' if kind == 'library' else '        - phosphor-libs\n'
+        place = text.index(marker, text.index('    id: repositories\n'))
+        form.write_text(text[:place] + f'        - {name}\n' + text[place:])
 
     superbuild = HERE / 'CMakeLists.txt'
     text = superbuild.read_text()
@@ -328,9 +341,11 @@ def main():
     for rel in written:
         print(f'  {rel}')
     if args.kind == 'app':
-        print('Registered in workspace.repos, sync/repos.json and the superbuild (CMakeLists.txt, CMakePresets.json).')
+        print('Registered in workspace.repos, sync/repos.json, the issue forms and the superbuild '
+              '(CMakeLists.txt, CMakePresets.json).')
     else:
-        print('Registered in workspace.repos, sync/repos.json and the superbuild (CMakeLists.txt).')
+        print('Registered in workspace.repos, sync/repos.json, the issue forms and the superbuild (CMakeLists.txt).')
+    print(f'The workspace repository needs the label "repo: {name}" too: the phosphor-works:new-repo skill makes it.')
     return 0
 
 
