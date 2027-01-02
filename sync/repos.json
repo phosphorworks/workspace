@@ -8,7 +8,8 @@
                 "Lumen", "Stria",
                 "Mullion",
                 "Lanthorn",
-                "phosphor-mode-scrolling"]
+                "phosphor-mode-scrolling",
+                "phosphor-mode-tiling"]
     },
     {
       "path": ".editorconfig",
@@ -33,7 +34,7 @@
     {
       "path": "tools/check-app-names.py",
       "source": "sync/check-app-names.py",
-      "repos": ["phosphor-libs", "phosphor-engine-libs", "phosphor-shell-libs", "phosphor-components", "phosphor-mode-scrolling"]
+      "repos": ["phosphor-libs", "phosphor-engine-libs", "phosphor-shell-libs", "phosphor-components", "phosphor-mode-scrolling", "phosphor-mode-tiling"]
     }
   ],
   "presets": {
@@ -51,7 +52,8 @@
     "Stria": {},
     "Mullion": {},
     "Lanthorn": {},
-    "phosphor-mode-scrolling": {}
+    "phosphor-mode-scrolling": {},
+    "phosphor-mode-tiling": {}
   },
   "lefthook": "all",
   "claude": "all",
@@ -80,7 +82,8 @@
     "Lanthorn": "app",
     "design-language": "other",
     "packaging": "other",
-    "phosphor-mode-scrolling": "collection"
+    "phosphor-mode-scrolling": "collection",
+    "phosphor-mode-tiling": "collection"
   },
   "contributing": {
     "common": [["The configuration files, such as `.editorconfig` and `lefthook.yml`", "CC0-1.0"]],
@@ -193,7 +196,8 @@
       },
       "Mullion": "app",
       "Lanthorn": "app",
-      "phosphor-mode-scrolling": "library"
+      "phosphor-mode-scrolling": "library",
+      "phosphor-mode-tiling": "library"
     }
   },
   "ref": "v15",
