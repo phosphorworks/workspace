@@ -17,11 +17,20 @@ body:
         - Afterglow
         - Facet
         - Phosphor
+        - Lumen
+        - Mullion
+        - Lanthorn
+        - Stria
         - phosphor-libs
         - phosphor-engine-libs
         - phosphor-shell-libs
         - phosphor-components
+        - phosphor-mode-scrolling
         - phosphor-shader-packs
+        - afterglow-packages
+        - afterglow-agent-fleet
+        - stria-pkgs
+        - stria-rw
         - packaging
         - workspace
         - design-language
