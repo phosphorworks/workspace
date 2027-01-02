@@ -12,10 +12,10 @@ name: Templates
 
 on:
   pull_request:
-    paths: ["templates/**", "tools/new-repo", "tools/new-package", "tools/test_new_package.py", "tools/sync", "sync/**", ".github/workflows/templates.yml"]
+    paths: ["templates/**", "tools/new-repo", "tools/new-package", "tools/test_new_package.py", "tools/test_new_repo.py", ".github/ISSUE_TEMPLATE/**", "workspace.repos", "tools/sync", "sync/**", ".github/workflows/templates.yml"]
   push:
     branches: [main]
-    paths: ["templates/**", "tools/new-repo", "tools/new-package", "tools/test_new_package.py", "tools/sync", "sync/**", ".github/workflows/templates.yml"]
+    paths: ["templates/**", "tools/new-repo", "tools/new-package", "tools/test_new_package.py", "tools/test_new_repo.py", ".github/ISSUE_TEMPLATE/**", "workspace.repos", "tools/sync", "sync/**", ".github/workflows/templates.yml"]
   workflow_dispatch:
 
 permissions:
@@ -51,6 +51,7 @@ jobs:
       - name: Generate a library repository and an app
         run: |
           set -euo pipefail
+          python3 -I workspace/tools/test_new_repo.py
           workspace/tools/new-repo phosphor-sample-libs --kind library --lib phosphor-sample \
             --description "Sample libraries that check the repository template."
           workspace/tools/new-repo Sample --kind app --description "A sample program that checks the repository template."
