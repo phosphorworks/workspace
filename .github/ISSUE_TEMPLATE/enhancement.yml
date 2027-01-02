@@ -26,6 +26,7 @@ body:
         - phosphor-shell-libs
         - phosphor-components
         - phosphor-mode-scrolling
+        - phosphor-mode-tiling
         - phosphor-shader-packs
         - afterglow-packages
         - afterglow-agent-fleet

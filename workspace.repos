@@ -33,6 +33,10 @@ repositories:
     type: git
     url: git@github.com:phosphorworks/phosphor-mode-scrolling.git
     version: main
+  phosphor-mode-tiling:
+    type: git
+    url: git@github.com:phosphorworks/phosphor-mode-tiling.git
+    version: main
   # Apps
   PlasmaZones:
     type: git
