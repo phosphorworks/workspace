@@ -44,6 +44,7 @@ jobs:
           - phosphor-engine-libs
           - phosphor-shell-libs
           - phosphor-components
+          - phosphor-mode-scrolling
     steps:
       - name: Get the bot token
         id: token
